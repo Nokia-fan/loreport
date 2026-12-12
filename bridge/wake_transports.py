@@ -581,30 +581,59 @@ def _public_game(game, seat=None, *, me=None, audience=None, budget=16000, publi
     if visible_rolls:
         summary["rolls"] = visible_rolls
 
-    raw_requests = game.get("requests")
-    if not public_only and isinstance(raw_requests, list):
-        is_req_gm = _has_perm(me, "cards")
-        relevant = [
-            _fields(
-                req,
-                ("id", "seat", "card", "change", "kind", "label", "summary", "detail", "status"),
-            )
-            for req in raw_requests
-            if isinstance(req, dict)
-            and (
-                is_req_gm
-                or (isinstance(seat, str) and bool(seat) and req.get("seat") == seat)
-            )
-        ][-10:]
+    if not public_only:
+        relevant = _select_requests(game.get("requests"), me, seat, limit=10, budget=4000)
         if relevant:
-            if len(_encode(relevant)) > 4000:
-                relevant = [
-                    {k: v for k, v in item.items() if k != "change"}
-                    for item in relevant
-                ]
-            if len(_encode(relevant)) <= 4000:
-                summary["requests"] = relevant
+            summary["requests"] = relevant
     return summary
+
+
+def _select_requests(raw_requests, me, seat, *, limit=10, budget=4000):
+    if not isinstance(raw_requests, list):
+        return []
+    is_req_gm = _has_perm(me, "cards")
+    filtered = [
+        _fields(
+            req,
+            ("id", "seat", "card", "change", "kind", "label", "summary", "detail", "status"),
+        )
+        for req in raw_requests
+        if isinstance(req, dict)
+        and (
+            is_req_gm
+            or (isinstance(seat, str) and bool(seat) and req.get("seat") == seat)
+        )
+    ]
+    if not filtered:
+        return []
+    pending = [item for item in filtered if item.get("status") == "pending"][-limit:]
+    rem = max(0, limit - len(pending))
+    history = (
+        [item for item in filtered if item.get("status") != "pending"][-rem:]
+        if rem
+        else []
+    )
+    selected = pending + history
+    if len(_encode(selected)) <= budget:
+        return selected
+    # Preserve pending requests with full `change` payload first; drop/trim history before pending.
+    if history:
+        slim_history = [{k: v for k, v in item.items() if k != "change"} for item in history]
+        selected = pending + slim_history
+        if len(_encode(selected)) <= budget:
+            return selected
+        while slim_history and len(_encode(pending + slim_history)) > budget:
+            slim_history.pop(0)
+        selected = pending + slim_history
+        if len(_encode(selected)) <= budget:
+            return selected
+    selected = list(pending)
+    if len(_encode(selected)) <= budget:
+        return selected
+    slim_pending = [{k: v for k, v in item.items() if k != "change"} for item in selected]
+    while slim_pending and len(_encode(slim_pending)) > budget:
+        slim_pending.pop(0)
+    return slim_pending
 
 
 def _project_scene(scenes, me, *, budget=6000, public_only=False):

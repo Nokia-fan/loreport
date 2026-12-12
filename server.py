@@ -258,14 +258,60 @@ class App:
         return public_user(row) if row else None
 
     def poll_target(self, room, token):
+        need_maintain = False
         with self.db.transaction() as con:
             if room is None:
                 # The lease check applies the same owner, assignment and archive
                 # rules used to project bridge state.
                 state, seat = self.key(con, token, "lease")
+                if scheduler.needs_clean(state):
+                    need_maintain = True
+                else:
+                    key = con.execute(
+                        "SELECT expires FROM keys WHERE key=?", (digest(token),)
+                    ).fetchone()
+                    expires = key["expires"]
+                    job_exp = scheduler.next_expiry(state)
+                    if job_exp is not None:
+                        expires = min(expires, job_exp)
+                    return PollTarget(
+                        state["id"],
+                        seat["id"],
+                        tuple(dict.fromkeys((seat["owner"], seat["admin"]))),
+                        digest(token),
+                        True,
+                        state["revision"],
+                        expires,
+                    )
+            else:
+                session = self.session(con, token)
+                row = con.execute(
+                    """SELECT m.seat,r.revision FROM members m JOIN rooms r ON r.id=m.room
+                       WHERE m.room=? AND m.user=?""",
+                    (room, session["id"]),
+                ).fetchone()
+                rooms.allow(row, "尚未加入房间")
+                return PollTarget(
+                    room,
+                    row["seat"],
+                    (session["id"],),
+                    digest(token),
+                    False,
+                    row["revision"],
+                    session["expires"],
+                )
+        if need_maintain:
+            with self.db.transaction(True) as con:
+                state, seat = self.key(con, token, "lease")
+                if scheduler.maintain(state):
+                    save(con, state)
                 key = con.execute(
                     "SELECT expires FROM keys WHERE key=?", (digest(token),)
                 ).fetchone()
+                expires = key["expires"]
+                job_exp = scheduler.next_expiry(state)
+                if job_exp is not None:
+                    expires = min(expires, job_exp)
                 return PollTarget(
                     state["id"],
                     seat["id"],
@@ -273,24 +319,8 @@ class App:
                     digest(token),
                     True,
                     state["revision"],
-                    key["expires"],
+                    expires,
                 )
-            session = self.session(con, token)
-            row = con.execute(
-                """SELECT m.seat,r.revision FROM members m JOIN rooms r ON r.id=m.room
-                   WHERE m.room=? AND m.user=?""",
-                (room, session["id"]),
-            ).fetchone()
-            rooms.allow(row, "尚未加入房间")
-            return PollTarget(
-                room,
-                row["seat"],
-                (session["id"],),
-                digest(token),
-                False,
-                row["revision"],
-                session["expires"],
-            )
 
     def seat(self, con, room, user):
         row = con.execute(
@@ -1105,6 +1135,16 @@ class Handler:
             return self.send(200, result)
         if path.startswith("/api/bridge/"):
             command = path.removeprefix("/api/bridge/")
+            if not post and command == "state":
+                need_maintain = False
+                with app.db.transaction(False) as con:
+                    state, _seat = app.key(con, bearer, "lease")
+                    need_maintain = scheduler.needs_clean(state)
+                if need_maintain:
+                    with app.db.transaction(True) as con:
+                        state, _seat = app.key(con, bearer, "lease")
+                        if scheduler.maintain(state):
+                            save(con, state)
             with app.db.transaction(post) as con:
                 if post and command in ("identify", "connect"):
                     result = app.bridge_connect(con, command, data)
@@ -1198,6 +1238,21 @@ class Handler:
         mime = "application/json; charset=utf-8"
         headers = {}
         status_code = 200
+        if match and match[2] is None and not post:
+            need_room_maintain = False
+            with app.db.transaction(False) as con:
+                user = app.user(con, session, True)
+                state = load_room(con, match[1])
+                app.seat(con, state, user)
+                if not admin.room_is_archived(con, state["id"]):
+                    need_room_maintain = scheduler.needs_clean(state)
+            if need_room_maintain:
+                with app.db.transaction(True) as con:
+                    user = app.user(con, session, True)
+                    state = load_room(con, match[1])
+                    app.seat(con, state, user)
+                    if not admin.room_is_archived(con, state["id"]) and scheduler.maintain(state):
+                        save(con, state)
         with app.db.transaction(post) as con:
             if bearer and match and (match[2] or "").startswith("maps/") and not post:
                 state, ai = app.key(con, bearer, "lease")
@@ -1299,6 +1354,7 @@ class Handler:
                     seat = app.seat(con, state, user)
                     rooms.seen(con, state, seat)
                     if not post and match[2] is None:
+                        site_archived = admin.room_is_archived(con, state["id"])
                         after = int(params.get("after", ["-1"])[0])
                         delta = (
                             state.get("accessRevision", 0) <= after <= state["revision"]
@@ -1307,9 +1363,7 @@ class Handler:
                             con, state, seat, after if delta else None
                         )
                         result["eventsDelta"] = delta
-                        result["siteArchived"] = admin.room_is_archived(
-                            con, state["id"]
-                        )
+                        result["siteArchived"] = site_archived
                         if result["siteArchived"]:
                             result["archived"] = True
                     elif post and match[2] == "action":

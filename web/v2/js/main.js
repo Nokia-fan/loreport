@@ -194,6 +194,8 @@ async function routeFromLocation() {
     await refreshMe().catch(() => {});
     if (state.user) enterLobby("campaigns");
     else enterAuth();
+  } else if (typeof state.activeView.setTab === "function") {
+    state.activeView.setTab("campaigns");
   }
 }
 
@@ -238,6 +240,9 @@ async function boot() {
   applyTheme(getStoredTheme());
 
   window.addEventListener("hashchange", () => {
+    void routeFromLocation();
+  });
+  window.addEventListener("popstate", () => {
     void routeFromLocation();
   });
 

@@ -1,6 +1,7 @@
 """Comprehensive regression tests for all bridge/AI gameplay UX audit fixes."""
 
 import argparse
+import contextlib
 import io
 import json
 import os
@@ -1833,6 +1834,184 @@ class BlindReviewBridgeP2Tests(unittest.TestCase):
             self.assertEqual(worker2._reset_target, ("room-A", "seat-A"))
             with self.assertRaisesRegex(client.BridgeError, "Memory restore required"):
                 worker2.attach(target_b)
+
+    def test_pr8_round2_run_switch_before_step_fail_retry_and_pending_request_priority(self):
+        # 1. P1-1: Real local server + portable.run() starting from pairing snapshot for Room A,
+        #    then switching AI to existing Room B (fresh=False, generation=2) AFTER redeem and BEFORE
+        #    first worker.step() -> Room B MUST NOT receive resetMemory=True and MUST keep generation=2!
+        import sys
+        import server as srv_mod
+
+        tests_dir = str(Path(__file__).resolve().parent)
+        if tests_dir not in sys.path:
+            sys.path.insert(0, tests_dir)
+        from test_room import Player
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            fake_home = root / "home"
+            fake_home.mkdir(parents=True)
+            svc = srv_mod.make_server("127.0.0.1", 0, root / "p1_run.sqlite3")
+            thread = threading.Thread(target=svc.serve_forever, daemon=True)
+            thread.start()
+            try:
+                origin = f"http://127.0.0.1:{svc.server_address[1]}"
+                kp = Player(origin)
+                kp.api("/api/register", {"name": "KP_RunReset", "password": "audit-password-1"})
+                room_a = kp.api("/api/rooms", {"name": "RoomA"})["id"]
+                room_b = kp.api("/api/rooms", {"name": "RoomB"})["id"]
+                agent = kp.api("/api/agents", {"name": "SwitchBot", "requestId": "req-a-" + "1" * 16})
+                aid = agent["id"]
+
+                # First seat the agent in Room B with generation=2 (fresh=False) on server.
+                kp.api(f"/api/agents/{aid}/room", {"room": room_b})
+                pair0 = kp.api(f"/api/agents/{aid}/pair", {"requestId": "req-p0-" + "1" * 16})
+                tok0 = kp.api("/api/bridge/agent-pair", {"code": pair0["code"]})["token"]
+                tgt_b0 = kp.api("/api/bridge/agent-target", token=tok0)["target"]
+                kp.api(
+                    "/api/bridge/agent-enter",
+                    {
+                        "room": tgt_b0["room"],
+                        "seat": tgt_b0["seat"],
+                        "generation": tgt_b0["generation"],
+                        "manifest": tgt_b0,
+                    },
+                    token=tok0,
+                )
+                # Bump Room B's seat generation to 2 via a second enter on Room B.
+                tgt_b1 = kp.api("/api/bridge/agent-target", token=tok0)["target"]
+                kp.api(
+                    "/api/bridge/agent-enter",
+                    {
+                        "room": tgt_b1["room"],
+                        "seat": tgt_b1["seat"],
+                        "generation": tgt_b1["generation"],
+                        "manifest": tgt_b1,
+                    },
+                    token=tok0,
+                )
+                b_seat_before = next(
+                    s for s in kp.api(f"/api/rooms/{room_b}")["seats"] if s["id"] == tgt_b0["seat"]
+                )
+                self.assertEqual(b_seat_before["generation"], 2)
+
+                # Now switch agent to Room A and issue a fresh pairing code for a new device with --reset-memory.
+                kp.api(f"/api/agents/{aid}/room", {"room": room_a})
+                pair1 = kp.api(f"/api/agents/{aid}/pair", {"requestId": "req-p1-" + "1" * 16})
+                seen_enter = []
+                real_enter = client.Server.enter_agent
+
+                def spy_enter(srv_self, token, target, manifest, *, reset_memory=False):
+                    seen_enter.append((target["room"], reset_memory))
+                    return real_enter(srv_self, token, target, manifest, reset_memory=reset_memory)
+
+                step_status = {}
+
+                def fake_serve(worker, _stack, _ready, _mcp):
+                    # Switch agent to Room B AFTER redeem() and BEFORE first worker.step()!
+                    kp.api(f"/api/agents/{aid}/room", {"room": room_b})
+                    step_status["res"] = worker.step(allow_wait=False)
+                    step_status["reason"] = worker.reason
+                    step_status["ready"] = worker.ready
+                    return 0
+
+                with (
+                    patch.object(Path, "home", return_value=fake_home),
+                    patch.object(client.Server, "enter_agent", new=spy_enter),
+                    patch.object(portable, "serve", side_effect=fake_serve),
+                ):
+                    rc = portable.run(
+                        client.Server(origin),
+                        pair1["code"],
+                        None,
+                        None,
+                        lambda _info: None,
+                        lambda _ex: ["mcp"],
+                        reset_memory=True,
+                    )
+                self.assertEqual(rc, 0)
+                self.assertFalse(step_status["ready"])
+                self.assertIn("Memory restore required", step_status["reason"])
+                self.assertEqual(seen_enter, [])
+                b_seat_after = next(
+                    s for s in kp.api(f"/api/rooms/{room_b}")["seats"] if s["id"] == tgt_b0["seat"]
+                )
+                self.assertEqual(b_seat_after["generation"], 2)
+            finally:
+                svc.shutdown()
+                thread.join(5)
+                svc.server_close()
+
+        # 2. P2-9: HTTPAdapter 3 failures + transient bridge.fail transport error retries bridge.fail
+        #    with the same idempotency ID on subsequent polls without re-running inference!
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mem = client.Memory(root / "mem")
+            mem.root.mkdir()
+            mem.initialize({"room": "r1", "seat": "s1", "owner": "o", "persona": "p"})
+            adapter = client.HTTPAdapter("http://127.0.0.1:1/v1/chat/completions", "m")
+            job = {"id": "job-fail-retry", "seat": "s1", "channel": "ic", "text": "hi"}
+            state = {
+                "cursor": 1,
+                "view": {"id": "r1", "me": {"id": "s1", "role": "pl", "admin": "o"}, "events": [], "settings": {}},
+                "jobs": [job],
+                "control": [],
+            }
+            srv = client.Server("http://127.0.0.1:1")
+            srv.lease = "lease-1"
+            fail_calls = []
+
+            def fake_action(op, data, action_id, **_kw):
+                fail_calls.append((op, data["job"], action_id))
+                if len(fail_calls) <= 2:
+                    raise client.TransportError("network down")
+                return {"released": True, "job": data["job"]}
+
+            with (
+                patch.object(adapter, "respond", side_effect=client.BridgeError("model 502")) as mock_resp,
+                patch.object(srv, "action", side_effect=fake_action),
+                patch.object(client, "heartbeat_keepalive", return_value=contextlib.nullcontext()),
+            ):
+                for _ in range(6):
+                    client.process_once(srv, mem, adapter, "o", client.HostPolicy({}), state=state)
+            self.assertEqual(mock_resp.call_count, 3)
+            self.assertEqual(
+                fail_calls,
+                [
+                    ("bridge.fail", "job-fail-retry", "fail:job-fail-retry"),
+                    ("bridge.fail", "job-fail-retry", "fail:job-fail-retry"),
+                    ("bridge.fail", "job-fail-retry", "fail:job-fail-retry"),
+                ],
+            )
+
+        # 3. P2-10: Pending card_delete request is NOT crowded out by 10 newer rejected requests!
+        kp_turn = _rich_turn(role="kp", seat="kp-1")
+        reqs = [
+            {
+                "id": "req-del-pending",
+                "seat": "seat-1",
+                "card": "card-1",
+                "status": "pending",
+                "change": {"kind": "card_delete"},
+            }
+        ] + [
+            {
+                "id": f"req-rej-{i}",
+                "seat": "seat-1",
+                "card": "card-1",
+                "status": "rejected",
+                "change": {"kind": "core", "key": "HP", "action": "delta", "value": -1},
+            }
+            for i in range(10)
+        ]
+        kp_turn["context"]["snapshot"]["game"]["requests"] = reqs
+        wt_reqs = json.loads(wake_transports._prompt(kp_turn, omit_trigger=True))["context"]["snapshot"]["game"]["requests"]
+        tc_reqs = turn_context.project(kp_turn, {})["context"]["snapshot"]["game"]["requests"]
+        for label, projected_reqs in (("wake_transports", wt_reqs), ("turn_context", tc_reqs)):
+            with self.subTest(projection=label):
+                pending_items = [r for r in projected_reqs if r["id"] == "req-del-pending"]
+                self.assertEqual(len(pending_items), 1)
+                self.assertEqual(pending_items[0]["change"], {"kind": "card_delete"})
 
 
 if __name__ == "__main__":

@@ -641,8 +641,11 @@ function renderMap(container, ctx, scene, send, isManager, canPlay, roomId) {
         } finally {
           workspace.resettingFog = false;
           if (resetFogBtn.isConnected) resetFogBtn.disabled = false;
+          const liveBtn = container.querySelector('[data-action="fog-reset"]');
+          if (liveBtn) liveBtn.disabled = false;
         }
       });
+      resetFogBtn.dataset.action = "fog-reset";
       resetFogBtn.disabled = workspace.resettingFog;
       tools.append(resetFogBtn);
     }

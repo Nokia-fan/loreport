@@ -1396,6 +1396,7 @@ class Commands:
                         },
                         from_reaction=True,
                     )
+        scheduler.on_seat_removed(r, sid)
 
     def membership(self, op, d):
         r, s = self.room, self.seat

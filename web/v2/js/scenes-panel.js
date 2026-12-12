@@ -949,6 +949,7 @@ export function createScenesPanel({ roomId, act }) {
         const resetFogBtn = el("button", {
           type: "button",
           class: "btn-xs btn-danger",
+          "data-action": "fog-reset",
           disabled: resettingFog,
           onClick: async () => {
             if (resettingFog || resetFogBtn.disabled) return;
@@ -963,6 +964,8 @@ export function createScenesPanel({ roomId, act }) {
             } finally {
               resettingFog = false;
               if (resetFogBtn.isConnected) resetFogBtn.disabled = false;
+              const liveBtn = mapToolBarHost.querySelector('[data-action="fog-reset"]');
+              if (liveBtn) liveBtn.disabled = false;
             }
           },
         }, "重置迷雾");

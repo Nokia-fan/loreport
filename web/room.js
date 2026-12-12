@@ -1445,6 +1445,7 @@ export function mountRoom(root, ctx) {
   );
   let composerChannel = null;
   const channelDrafts = new Map();
+  const channelDraftSeq = new Map();
   const draftStorageKey = (ch) => `loreport_draft:${ctx.roomId || "room"}:${ch}`;
   const readDraft = (ch) => {
     if (!ch) return "";
@@ -1472,7 +1473,13 @@ export function mountRoom(root, ctx) {
     }
   };
   const onComposerInput = () => {
-    if (composerChannel) writeDraft(composerChannel, composerTextarea.value);
+    if (composerChannel) {
+      channelDraftSeq.set(
+        composerChannel,
+        (channelDraftSeq.get(composerChannel) || 0) + 1,
+      );
+      writeDraft(composerChannel, composerTextarea.value);
+    }
   };
   const onCompositionStart = () => {
     composing = true;
@@ -2564,6 +2571,7 @@ export function mountRoom(root, ctx) {
       const text = String(data.text || "").trim();
       if (!text || sending || isStandby(terminalSeat())) return;
       const sentChannel = channel;
+      const sentDraftSeq = channelDraftSeq.get(sentChannel) || 0;
       const payload = { channel, text };
       if (data.as) payload.as = data.as;
       if (data.mention) payload.mentions = [data.mention];
@@ -2571,10 +2579,20 @@ export function mountRoom(root, ctx) {
       sendBtn.disabled = true;
       try {
         await run("chat.send", payload);
-        writeDraft(sentChannel, "");
+        const draftChanged =
+          (channelDraftSeq.get(sentChannel) || 0) !== sentDraftSeq;
+        const savedDraft = readDraft(sentChannel);
+        if (!draftChanged && (!savedDraft || savedDraft.trim() === text)) {
+          writeDraft(sentChannel, "");
+        }
         const current = q("[data-composer] textarea");
-        if (channel === sentChannel && current?.value.trim() === text)
+        if (
+          !draftChanged &&
+          channel === sentChannel &&
+          current?.value.trim() === text
+        ) {
           current.value = "";
+        }
         if (channel === sentChannel) {
           mention = "";
           mentionSelect.value = "";

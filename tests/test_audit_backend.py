@@ -4,6 +4,7 @@ import base64
 import http.client
 import io
 import json
+import math
 import os
 import socket
 import tempfile
@@ -25,7 +26,7 @@ import server
 from room_runtime import PRESENCE_TTL, RoomRuntime
 from runtime_bus import AppRuntime
 from server import make_server
-from storage import load_map_image, load_room, uid
+from storage import load_map_image, load_room, save, uid
 from test_room import Player
 
 
@@ -1486,6 +1487,91 @@ class SchedulerRoomAndAgentAuditTests(unittest.TestCase):
         self.assertEqual(len(resumed), 1)
         self.assertEqual(resumed[0]["decision"], "combat")
 
+    def test_expired_ooc_handoff_persists_stable_combat_job_id_across_reads_and_accepts_reply(self):
+        bot_a, lease_a = self._connect_legacy_ai(self.kp, "BotA", role="pl")
+        pl_seat = self.pl.api(f"/api/rooms/{self.rid}")["me"]["id"]
+
+        self.kp.action(self.rid, "game.mode", {"mode": "combat"})
+        self.kp.action(self.rid, "game.unit", {"id": "uA", "name": "BotA", "seat": bot_a, "score": 20})
+        self.kp.action(self.rid, "game.unit", {"id": "uB", "name": "Alice", "seat": pl_seat, "score": 10})
+        self.kp.action(self.rid, "game.next", {})
+
+        # Interrupt BotA with a reaction, wake BotA in OOC, then Alice finishes reaction (queues handoff).
+        self.kp.action(self.rid, "game.reaction", {"seat": pl_seat, "reason": "闪避"})
+        ooc = self.kp.action(self.rid, "ai.wake", {"seat": bot_a, "channel": "ooc"})
+        self.assertTrue(ooc["woken"])
+        self.pl.action(self.rid, "game.end_turn", {})
+
+        # Expire the OOC job naturally in storage with ZERO subsequent room writes.
+        with self.svc.app.db.transaction(True) as con:
+            st = load_room(con, self.rid)
+            ooc_job = st["scheduler"]["jobs"][ooc["job"]]
+            self.assertIn("handoff", ooc_job)
+            ooc_job["expires"] = time.time() - 5
+            ooc_job["deadline"] = time.monotonic() - 5
+            save(con, st)
+
+        # Two independent HTTP GET /api/bridge/state calls MUST return the EXACT SAME persisted job ID!
+        state1 = self.kp.api("/api/bridge/state", token=lease_a)
+        state2 = self.kp.api("/api/bridge/state", token=lease_a)
+        self.assertEqual(len(state1["jobs"]), 1)
+        self.assertEqual(len(state2["jobs"]), 1)
+        self.assertEqual(state1["jobs"][0]["id"], state2["jobs"][0]["id"])
+        self.assertNotEqual(state1["jobs"][0]["id"], ooc["job"])
+        self.assertEqual(state1["jobs"][0]["decision"], "combat")
+        self.assertEqual(state1["cursor"], state2["cursor"])
+
+        # Immediately replying with the second read's job ID MUST succeed with HTTP 200!
+        reply_res = self.kp.api(
+            "/api/bridge/action",
+            {
+                "id": uid(),
+                "op": "bridge.reply",
+                "data": {"job": state2["jobs"][0]["id"], "text": "接续战斗行动完成"},
+            },
+            token=lease_a,
+        )
+        self.assertIn("eventId", reply_res)
+        self.assertEqual(self.kp.api("/api/bridge/state", token=lease_a)["jobs"], [])
+
+    def test_reaction_completed_then_responder_leaves_preserves_deferred_handoff(self):
+        bot_a, lease_a = self._connect_legacy_ai(self.kp, "BotA", role="pl")
+        pl_seat = self.pl.api(f"/api/rooms/{self.rid}")["me"]["id"]
+
+        self.kp.action(self.rid, "game.mode", {"mode": "combat"})
+        self.kp.action(self.rid, "game.unit", {"id": "uA", "name": "BotA", "seat": bot_a, "score": 20})
+        self.kp.action(self.rid, "game.unit", {"id": "uB", "name": "Alice", "seat": pl_seat, "score": 10})
+        self.kp.action(self.rid, "game.next", {})
+
+        # BotA is busy in OOC; Alice completes reaction AND THEN immediately leaves the room.
+        self.kp.action(self.rid, "game.reaction", {"seat": pl_seat, "reason": "临时格挡"})
+        ooc = self.kp.action(self.rid, "ai.wake", {"seat": bot_a, "channel": "ooc"})
+        self.assertTrue(ooc["woken"])
+        self.pl.action(self.rid, "game.end_turn", {})
+        self.pl.action(self.rid, "room.leave", {})
+
+        # When BotA finishes its OOC reply, the deferred combat handoff MUST still wake BotA!
+        self.kp.api(
+            "/api/bridge/action",
+            {"id": uid(), "op": "bridge.reply", "data": {"job": ooc["job"], "text": "OOC结束"}},
+            token=lease_a,
+        )
+        resumed1 = self.kp.api("/api/bridge/state", token=lease_a)["jobs"]
+        resumed2 = self.kp.api("/api/bridge/state", token=lease_a)["jobs"]
+        self.assertEqual(len(resumed1), 1)
+        self.assertEqual(resumed1[0]["id"], resumed2[0]["id"])
+        self.assertEqual(resumed1[0]["decision"], "combat")
+        reply_res = self.kp.api(
+            "/api/bridge/action",
+            {
+                "id": uid(),
+                "op": "bridge.reply",
+                "data": {"job": resumed2[0]["id"], "text": "继续战斗回合"},
+            },
+            token=lease_a,
+        )
+        self.assertIn("eventId", reply_res)
+
 
 class GameAndScenesAuditTests(unittest.TestCase):
     def setUp(self):
@@ -2126,6 +2212,153 @@ class GameAndScenesAuditTests(unittest.TestCase):
             {"card": "bag-card", "change": {"kind": "item", "action": "remove", "item": "- Torch"}},
         )
         self.assertEqual(self.room["game"]["cards"]["bag-card"]["archive"]["背包"], "Torch")
+
+    def test_pr8_round2_coc_macro_resume_skip_st_glued_stack_fog_and_board_note(self):
+        # P2-1: Public macro named "1d20" MUST NOT hijack default CoC roll when expression is omitted.
+        self.act(self.kp, "macro", {"name": "1d20", "expression": "2d6", "visibility": "public"})
+        r_coc = self.act(self.a, "roll", {"system": "coc", "bonus": 0})
+        self.assertEqual(r_coc["expression"], "CoC 百分骰")
+        r_macro = self.act(self.a, "roll", {"system": "coc", "expression": "1d20"})
+        self.assertEqual(r_macro["expression"], "2d6")
+
+        # P2-2: Removing current unit A(20) and adding D(15) runs D, B, C in Round 1, then D in Round 2.
+        self.act(self.kp, "mode", {"mode": "combat"})
+        self.act(
+            self.kp,
+            "unit_batch",
+            {
+                "units": [
+                    {"id": "A", "name": "A", "score": 20},
+                    {"id": "B", "name": "B", "score": 10},
+                    {"id": "C", "name": "C", "score": 5},
+                ]
+            },
+        )
+        self.act(self.kp, "next")
+        self.assertEqual((self.room["game"]["round"], self.room["game"]["current"]), (1, "A"))
+        self.act(self.kp, "unit_remove", {"id": "A"})
+        self.act(self.kp, "unit", {"id": "D", "name": "D", "score": 15})
+        seq = []
+        for _ in range(4):
+            self.act(self.kp, "next")
+            seq.append((self.room["game"]["round"], self.room["game"]["current"]))
+        self.assertEqual(seq, [(1, "D"), (1, "B"), (1, "C"), (2, "D")])
+
+        # P2-3: Space-separated value glued to next attribute parses cleanly alongside mixed formats.
+        for cmd, expected in (
+            (".st 力量 60敏捷50 HP12", [("力量", 60), ("敏捷", 50), ("HP", 12)]),
+            (".st 力量 60敏捷:50 HP12", [("力量", 60), ("敏捷", 50), ("HP", 12)]),
+            (".st 力量 -2敏捷50", [("力量", -2), ("敏捷", 50)]),
+            (".st Model MK-2: 40", [("Model MK-2", 40)]),
+            (".st Level 2: 5", [("Level 2", 5)]),
+            (".st 1环 法术位 3", [("1环 法术位", 3)]),
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(game._parse_st(cmd[4:]), expected)
+
+        # P2-4: Exact stacked line removal decrements `- Potion ×2` without touching bare `Potion`.
+        self.act(self.kp, "card_create", {"id": "stack-card", "seat": "a", "name": "堆叠卡"})
+        self.act(
+            self.kp,
+            "change",
+            {
+                "card": "stack-card",
+                "change": {"kind": "archive", "key": "背包", "value": "- Potion ×2\nPotion"},
+            },
+        )
+        self.act(
+            self.a,
+            "change",
+            {"card": "stack-card", "change": {"kind": "item", "action": "remove", "item": "- Potion ×2"}},
+        )
+        self.assertEqual(
+            self.room["game"]["cards"]["stack-card"]["archive"]["背包"],
+            "- Potion ×1\nPotion",
+        )
+        self.act(
+            self.a,
+            "change",
+            {"card": "stack-card", "change": {"kind": "item", "action": "remove", "item": "- Potion ×1"}},
+        )
+        self.assertEqual(
+            self.room["game"]["cards"]["stack-card"]["archive"]["背包"],
+            "Potion",
+        )
+
+        # P2-5: Fog compaction does NOT discard non-subsumed circles while under MAX_ITEMS (500).
+        sid = scenes.apply(
+            self.room,
+            self.kp,
+            "scene.create",
+            {"kind": "map", "name": "SnakeFog"},
+            lambda text, audience=None: self.events.append((text, audience)),
+        )["id"]
+        scenes.apply(
+            self.room,
+            self.kp,
+            "scene.token",
+            {"scene": sid, "name": "Scout", "seat": "a", "x": 20, "y": 20, "sight": 10},
+            lambda text, audience=None: self.events.append((text, audience)),
+        )
+        scene = next(s for s in self.room["scenes"]["items"] if s["id"] == sid)
+        tid = scene["tokens"][0]["id"]
+        waypoints = [
+            (25, 20), (925, 20), (925, 70), (25, 70),
+            (25, 120), (925, 120), (925, 170), (25, 170),
+            (25, 220), (925, 220),
+        ]
+        for wx, wy in waypoints:
+            scenes.apply(
+                self.room,
+                self.a,
+                "scene.move",
+                {"scene": sid, "id": tid, "x": wx, "y": wy},
+                lambda text, audience=None: self.events.append((text, audience)),
+            )
+        self.assertLessEqual(len(scene["explored"]["a"]), scenes.MAX_ITEMS)
+        # (11, 20) lies inside initial (20, 20, r=10) and outside (25, 20, r=10) — MUST stay explored!
+        self.assertTrue(
+            any(
+                math.hypot(11 - c["x"], 20 - c["y"]) <= c["r"]
+                for c in scene["explored"]["a"]
+            )
+        )
+
+        # P2-7: Player moving a KP-published board note preserves visibility="all".
+        bsid = scenes.apply(
+            self.room,
+            self.kp,
+            "scene.create",
+            {"kind": "board", "name": "ClueBoard"},
+            lambda text, audience=None: self.events.append((text, audience)),
+        )["id"]
+        scenes.apply(
+            self.room,
+            self.a,
+            "scene.node",
+            {"scene": bsid, "title": "玩家便笺", "x": 100, "y": 100},
+            lambda text, audience=None: self.events.append((text, audience)),
+        )
+        board = next(s for s in self.room["scenes"]["items"] if s["id"] == bsid)
+        nid = board["nodes"][0]["id"]
+        scenes.apply(
+            self.room,
+            self.kp,
+            "scene.node",
+            {"scene": bsid, "id": nid, "visibility": "all"},
+            lambda text, audience=None: self.events.append((text, audience)),
+        )
+        self.assertEqual(len(scenes.project(self.room, self.b)["items"][-1]["nodes"]), 1)
+        # Author drags the note -> third player b MUST still see it!
+        scenes.apply(
+            self.room,
+            self.a,
+            "scene.node",
+            {"scene": bsid, "id": nid, "x": 320, "y": 240},
+            lambda text, audience=None: self.events.append((text, audience)),
+        )
+        self.assertEqual(board["nodes"][0]["visibility"], "all")
+        self.assertEqual(len(scenes.project(self.room, self.b)["items"][-1]["nodes"]), 1)
 
 
 if __name__ == "__main__":

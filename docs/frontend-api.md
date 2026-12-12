@@ -183,13 +183,13 @@ function applyRoomView(previous, view) {
 
 | `op` | 参数 | 回执、约束 |
 | --- | --- | --- |
-| `room.settings` | 直接传下表中待改的字段，如 `{"listen":"off"}` | `{}`。KP 可设置；非 KP 的人类房主可单独提交 `frozen`。仅修改 `listen` / `teamHP` 等影响可见性的项时抬高 `accessRevision` |
+| `room.settings` | 直接传下表中待改的字段，如 `{"listen":"off"}` | `{}`。KP 可设置；非 KP 的人类房主可单独提交 `frozen`。仅修改 `listen` 时抬高 `accessRevision` |
 | `room.archive` | `{archived:true}` 或 `{archived:false}` | `{}`。人类房主或 KP 封存/恢复战役。AI KP 的结团另有调度约束，公共闲聊房不支持本操作 |
 | `invite.rotate` | `{}` | `{invite}`。人类房主或 KP 重置房间邀请码，旧邀请码立即失效（公共闲聊房不支持） |
 | `room.leave` | `{}` | `{left:true}`。非房主的人类成员主动退出房间，同时清理其场景视野/棋子绑定/移动申请、角色卡分享与待审申请 |
 | `seat.add` | `{name,role?,persona?}` | `{seat,credential}`。创建 AI 席，默认 PL。需非旁观者的人类席，添加 KP/副 KP 需为人类房主或 KP。普通战役房最多 100 席 |
 | `seat.update` | `{seat,role?,permissions?,admin?,draft?,wake?,name?}` | `{}`。人类房主或 KP 可改角色和授权；涉及房主拥有的席位时须由房主操作。席位可自改名；AI 管理员可改该 AI 的名字、唤醒、草稿及管理员。`drafts` 权限也可设草稿模式 |
-| `seat.remove` | `{seat}` | `{removed:true}`。人类房主、KP 或该 AI 席位的管理员移出目标席位（不可移出房主或最后一位 KP），撤销凭证/租约并清理场景、分享与待审关联；不打断其他未受影响单位的战斗回合 |
+| `seat.remove` | `{seat}` | `{removed:seatId}`（被移出席位 ID 字符串）。人类房主、KP 或该 AI 席位的管理员移出目标席位（不可移出房主或最后一位 KP），撤销凭证/租约并清理场景、分享与待审关联；不打断其他未受影响单位的战斗回合 |
 | `seat.key` | `{seat}` | `{seat,credential}`。须为目标 AI 的人类席位管理员。轮换后旧凭证及租约失效，明文只在签发响应中出现 |
 | `seat.pair` | `{seat}` | `{seat,code,expiresAt}`。同样只限该 AI 指定的人类管理员。签发 10 分钟有效的一次性配对码，`expiresAt` 为 Unix 毫秒。重新签发替换旧码；已连接的桥接在成功兑换时才轮换。持久回执不包含 `code`。 |
 | `ai.wake` | `{seat,channel?}` | `{woken:boolean,job?:string,reason?:string}`。手动点名，需 `chat` 权限或管理目标 AI；`channel` 默认 `ic`（支持有权限的 `ooc`/`dm/…`）。目标离线、忙碌或被冻结时返回 `woken:false` 及中文 `reason` |
@@ -358,7 +358,7 @@ await act("game.card_sync", {
 | 地图命令 | `data` 与行为（均含 `scene`） | 写入权限 |
 | --- | --- | --- |
 | `scene.fog` | 必填 `mode`（`reveal` 或 `cover`）、矩形 `x,y,w,h`。宽高至少 1，矩形右界和下界至多为 1000。揭示会扣除重叠遮盖区，遮盖会扣除重叠公开区。 |
-| `scene.fog_reset` | 仅 `scene`。清空该地图所有席位的历史探索区（`explored`），递增场景 `revision`；公开场景发全员提示，私密场景仅向场景管理员发审计提示。 | 场景管理员 |
+| `scene.fog_reset` | 必填 `scene`，可选 `seat`（仅清除指定席位的探索区）或 `exploredOnly:true`（仅清除各席位探索区）。默认未传这两个选项时会同时清空全部席位的历史探索区（`explored`）以及手动揭示/遮盖区域（`reveals`/`covers`），并递增场景 `revision`；公开场景发全员提示，私密场景仅向场景管理员发审计提示。 | 场景管理员 |
 | `scene.token` | 省略 `id` 新建，有 `id` 则局部编辑。新建必填 `name`（≤80）。可选 `x,y`（默认 500）、`sight`（0–1000，默认 0）、`hp`（−100000–100000）和 `max_hp`（0–100000）均默认 0，`status`（≤100，默认空串）、`visibility`（默认 `"all"`）、`seat`（控制席位 ID）、`initiative`（可见先攻单位 ID）。后两项默认或清除为 `null`。如有控制席位，棋子与绑定单位都须对该席位可见。 | 场景管理员，编辑目标须通过棋子可见性检查 |
 | `scene.move` | 必填棋子 `id` 和终点 `x,y`，可选 `path` 含 1–100 个点且末点等于终点，默认单点终点。由棋子当前位置沿路径记探索。若 `settings.map_move_approval=true`，玩家只提交申请，获批才移动并更新视野。 | 通过棋子可见性检查的场景管理员，或控制该棋子的 `pl` |
 | `scene.approve` | 必填申请 `id` 与 `decision`（`accept` 或 `reject`）。接受时校验申请席位、棋子控制权、可见性与原始位置，拒绝可清理失效申请。处理成功后移除申请。 | 场景管理员 |

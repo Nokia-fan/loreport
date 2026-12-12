@@ -1060,9 +1060,7 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
                 { class: "status-chips" },
                 bagLines.map((line) => {
                   const stackMatch = line.match(/^\s*(?:[-*•]\s*)?(.+?)\s*[:：×xX]\s*[0-9]{1,7}\s*$/);
-                  const stackName = stackMatch ? stackMatch[1].trim() : "";
-                  const itemToRemove = stackName || line;
-                  const displayName = stackName || line.replace(/^\s*[-*•]\s*/, "").trim() || line;
+                  const displayName = (stackMatch ? stackMatch[1].trim() : line.replace(/^\s*[-*•]\s*/, "").trim()) || line;
                   const rmItemBtn = canEdit
                     ? el("button", {
                         type: "button",
@@ -1071,7 +1069,7 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
                         title: `消耗或移除 ${displayName}`,
                         onClick: () => runGuarded(rmItemBtn, async () => {
                           try {
-                            const res = await act("game.change", { card: card.id, change: { kind: "item", action: "remove", item: itemToRemove } });
+                            const res = await act("game.change", { card: card.id, change: { kind: "item", action: "remove", item: line } });
                             notifyChangeOutcome(res, `已消耗/移除「${displayName}」`);
                           } catch (err) {
                             toast(err.message || "移除物品失败", "error");

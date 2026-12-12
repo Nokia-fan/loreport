@@ -305,31 +305,23 @@ def _game(game, seat, detail, audience, *, me=None):
                 row.setdefault("omitted", []).append(field)
         result["cards"].append(row)
     if detail:
-        for name in ("macros", "requests"):
-            if name in game and len(wake._encode(game[name])) <= 16000:
-                result[name] = game[name]
+        if "macros" in game and len(wake._encode(game["macros"])) <= 16000:
+            result["macros"] = game["macros"]
+        if isinstance(game.get("requests"), list):
+            if len(wake._encode(game["requests"])) <= 16000:
+                result["requests"] = game["requests"]
+            else:
+                relevant = wake._select_requests(
+                    game["requests"], me, seat, limit=50, budget=16000
+                )
+                if relevant:
+                    result["requests"] = relevant
     elif isinstance(game.get("requests"), list):
-        is_req_gm = wake._has_perm(me, "cards")
-        relevant = [
-            wake._fields(
-                req,
-                ("id", "seat", "card", "change", "kind", "label", "summary", "detail", "status"),
-            )
-            for req in game["requests"]
-            if isinstance(req, dict)
-            and (
-                is_req_gm
-                or (isinstance(seat, str) and bool(seat) and req.get("seat") == seat)
-            )
-        ][-10:]
+        relevant = wake._select_requests(
+            game["requests"], me, seat, limit=10, budget=4000
+        )
         if relevant:
-            if len(wake._encode(relevant)) > 4000:
-                relevant = [
-                    {k: v for k, v in item.items() if k != "change"}
-                    for item in relevant
-                ]
-            if len(wake._encode(relevant)) <= 4000:
-                result["requests"] = relevant
+            result["requests"] = relevant
     result["rolls"] = [
         wake._fields(roll, ("id", "seat", "label", "expression", "total", "result"))
         for roll in game.get("rolls", [])

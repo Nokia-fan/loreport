@@ -195,6 +195,103 @@ def _clean(room):
     return state
 
 
+def _can_activate(room, state, job):
+    channel = job["channel"]
+    limit = _limit(room, channel)
+    if limit <= 0:
+        return False
+    scope = _scope(channel)
+    chains = state.get("chains", {})
+    if scope in chains:
+        count = chains[scope].get("count", 0)
+    else:
+        count = sum(
+            item.get("count", 0)
+            for key, item in chains.items()
+            if key not in ("public", "private") and _scope(key) == scope
+        )
+    if count < limit:
+        return True
+    return _human_ooc_mention(job) and not _campaign_closed(room)
+
+
+def needs_clean(room):
+    state = room.get("scheduler")
+    if not isinstance(state, dict):
+        return False
+    now = time.time()
+    monotonic = time.monotonic()
+    jobs_map = state.get("jobs", {})
+    mentions_map = state.get("mentions", {})
+    drafts_map = state.get("drafts", {})
+    for lane, mapping in (("jobs", jobs_map), ("mentions", mentions_map)):
+        for job in mapping.values():
+            seat = room["seats"].get(job["seat"])
+            if (
+                job.get("expires", 0) <= now
+                or (
+                    job.get("process") == _PROCESS
+                    and job.get("deadline", 0) <= monotonic
+                )
+                or not _valid(room, job, seat)
+                or (
+                    lane == "mentions"
+                    and (
+                        _closed(room, job["channel"])
+                        or not accepts_jobs(seat)
+                        or seat.get("wake") == "manual"
+                    )
+                )
+            ):
+                return True
+    for draft in drafts_map.values():
+        seat = room["seats"].get(draft["seat"])
+        if not _valid(room, draft, seat) or not _has_reviewer(room, seat, draft):
+            return True
+    if mentions_map:
+        busy_seats = {
+            work["seat"]
+            for mapping in (jobs_map, drafts_map)
+            for work in mapping.values()
+        }
+        for seat_id, job in mentions_map.items():
+            if seat_id not in busy_seats and _can_activate(room, state, job):
+                return True
+    return False
+
+
+def next_expiry(room):
+    state = room.get("scheduler")
+    if not isinstance(state, dict):
+        return None
+    now = time.time()
+    monotonic = time.monotonic()
+    earliest = None
+    for job in state.get("jobs", {}).values():
+        exp = job.get("expires")
+        if isinstance(exp, (int, float)):
+            earliest = exp if earliest is None else min(earliest, exp)
+        if job.get("process") == _PROCESS and isinstance(job.get("deadline"), (int, float)):
+            est = now + max(0.0, job["deadline"] - monotonic)
+            earliest = est if earliest is None else min(earliest, est)
+    return earliest
+
+
+def maintain(room):
+    if not needs_clean(room):
+        return False
+    before = (
+        json.dumps(room.get("scheduler"), sort_keys=True, ensure_ascii=False),
+        json.dumps(room.get("seats"), sort_keys=True, ensure_ascii=False),
+    )
+    _clean(room)
+    after = (
+        json.dumps(room.get("scheduler"), sort_keys=True, ensure_ascii=False),
+        json.dumps(room.get("seats"), sort_keys=True, ensure_ascii=False),
+    )
+    return after != before
+
+
 def combat_changed(room):
     state = _state(room)
     state["turn"] = state.get("turn", 0) + 1
@@ -450,23 +547,87 @@ def _wake_combat(room, actor, seat_id, event, kind, *, from_reaction=False):
     return None
 
 
+def _fallback_combat_actor(room, *, exclude_seat=None):
+    import room as rooms
+
+    seats = [
+        s
+        for s in room.get("seats", {}).values()
+        if exclude_seat is None or s["id"] != exclude_seat
+    ]
+    for predicate in (
+        lambda s: s.get("kind") == "human" and s.get("role") == "kp",
+        lambda s: s.get("kind") == "human" and rooms.can(s, "combat"),
+        lambda s: rooms.can(s, "combat"),
+        lambda s: s.get("kind") == "human",
+        lambda _s: True,
+    ):
+        found = next((s for s in seats if predicate(s)), None)
+        if found is not None:
+            return found
+    return None
+
+
+def on_seat_removed(room, sid):
+    state = room.get("scheduler")
+    if not isinstance(state, dict):
+        return
+    current_turn = _turn(room)
+    for lane in ("jobs", "drafts"):
+        for work in state.get(lane, {}).values():
+            handoff = work.get("handoff")
+            if not isinstance(handoff, dict):
+                continue
+            if handoff.get("turn") != current_turn:
+                work.pop("handoff", None)
+                continue
+            event = handoff.get("event")
+            if isinstance(event, dict) and event.get("seat") == sid:
+                exclude = work["seat"] if handoff.get("kind") == "referee" else None
+                fallback = _fallback_combat_actor(room, exclude_seat=exclude)
+                if fallback is not None:
+                    event["seat"] = fallback["id"]
+                    event["speakerId"] = (
+                        fallback["owner"]
+                        if fallback.get("kind") == "human"
+                        else fallback["id"]
+                    )
+
+
 def _release_handoff(room, work):
     handoff = work.get("handoff")
-    if not handoff or handoff["turn"] != _turn(room):
+    if not handoff or handoff.get("turn") != _turn(room):
         return
-    event = handoff["event"]
-    actor = room["seats"].get(event["seat"])
-    if actor:
-        if handoff["kind"] == "referee":
-            wake_referee(room, actor, work["seat"], event)
-        else:
-            wake_turn(
-                room,
-                actor,
-                work["seat"],
-                event,
-                from_reaction=bool(handoff.get("fromReaction")),
-            )
+    game = combat_state(room)
+    if game.get("mode") != "combat":
+        return
+    if handoff.get("kind") == "referee":
+        if not game.get("ended"):
+            return
+    else:
+        if game.get("ended") or _turn_seat(game) != work["seat"]:
+            return
+    event = copy.deepcopy(handoff["event"])
+    actor = room["seats"].get(event.get("seat"))
+    if actor is None:
+        exclude = work["seat"] if handoff.get("kind") == "referee" else None
+        actor = _fallback_combat_actor(room, exclude_seat=exclude)
+        if actor is None:
+            return
+        event["seat"] = actor["id"]
+        event["speakerId"] = (
+            actor["owner"] if actor.get("kind") == "human" else actor["id"]
+        )
+    if handoff["kind"] == "referee":
+        wake_referee(room, actor, work["seat"], event)
+    else:
+        wake_turn(
+            room,
+            actor,
+            work["seat"],
+            event,
+            from_reaction=bool(handoff.get("fromReaction")),
+        )
 
 
 def wake_turn(room, actor, seat_id, event, *, from_reaction=False):

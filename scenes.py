@@ -199,10 +199,10 @@ def _compact_explored(circles, limit=MAX_ITEMS):
             if not (math.hypot(other["x"] - x, other["y"] - y) + other["r"] <= r + 0.5)
         ]
         kept.append(circle)
-    # Pass 2: if still approaching limit, progressively collapse closely overlapping circles.
-    if len(kept) > int(limit * 0.85):
-        for overlap in (0.35, 0.6, 0.85):
-            if len(kept) <= int(limit * 0.85):
+    # Pass 2: only when still over the hard limit, progressively collapse closely overlapping circles.
+    if len(kept) > limit:
+        for overlap in (0.15, 0.35, 0.6, 0.85):
+            if len(kept) <= limit:
                 break
             compacted = []
             for circle in reversed(kept):
@@ -235,7 +235,7 @@ def _explore(scene, token):
         ):
             return False
         circles.append(circle)
-        if len(circles) >= int(MAX_ITEMS * 0.85):
+        if len(circles) > MAX_ITEMS:
             explored[token["seat"]] = _compact_explored(circles, MAX_ITEMS)
         return True
     return False
@@ -714,7 +714,11 @@ def _board_apply(room, seat, scene, action, data, emit):
                 else _existing_visibility(room, node["visibility"] if node else "all")
             )
             if manager
-            else [_seat_id(seat)]
+            else (
+                _existing_visibility(room, node["visibility"])
+                if node
+                else [_seat_id(seat)]
+            )
         )
         if node:
             node.update(values)

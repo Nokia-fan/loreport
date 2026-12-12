@@ -48,7 +48,7 @@ export function mountLobbyView(root, { user, rooms, settings, initialTab = "camp
   function syncTabHash() {
     const nextHash = activeTab === "agents" ? "#agents" : "";
     if (window.location.hash !== nextHash) {
-      history.replaceState(null, "", `${window.location.pathname}${window.location.search}${nextHash}`);
+      history.pushState(null, "", `${window.location.pathname}${window.location.search}${nextHash}`);
     }
   }
 

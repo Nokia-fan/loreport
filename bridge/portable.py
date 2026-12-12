@@ -312,6 +312,7 @@ class Worker:
         persona_dir,
         *,
         reset_memory=False,
+        reset_target=None,
     ):
         self.server = server
         self.identity = identity
@@ -321,7 +322,7 @@ class Worker:
         self.restore = restore
         self.persona_dir = persona_dir
         self.reset_memory = bool(reset_memory)
-        self._reset_target = None
+        self._reset_target = reset_target if self.reset_memory else None
         self.policy = client.HostPolicy({})
         self.lock = threading.RLock()
         self.state_changed = threading.Condition(self.lock)
@@ -1533,6 +1534,7 @@ def run(server, code, restore, persona_dir, ready, mcp_command, *,
                 exchange,
                 {"identity": root.name, "kind": "portable"},
             )
+        target = snapshot["target"]
         worker = Worker(
             server,
             identity,
@@ -1542,6 +1544,11 @@ def run(server, code, restore, persona_dir, ready, mcp_command, *,
             restore,
             persona_dir,
             reset_memory=reset_memory,
+            reset_target=(
+                (target["room"], target["seat"])
+                if reset_memory and target is not None
+                else None
+            ),
         )
         worker.recovery, worker.host, worker.wake_config = recovery, host, wake_config
         # Only dsh_stage has completed a live nonce and cross-process restore.
@@ -1553,7 +1560,6 @@ def run(server, code, restore, persona_dir, ready, mcp_command, *,
         worker.reason = "Completing local Agent pairing."
         stack.enter_context(listen(exchange, worker.tool, stack))
         policy = client.HostPolicy({})
-        target = snapshot["target"]
         try:
             with contextlib.ExitStack() as preflight, worker.lock:
                 if target is not None:

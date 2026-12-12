@@ -368,6 +368,7 @@ def _parse_st(text):
             while (
                 j < n
                 and tokens[j][0] == "chunk"
+                and not tokens[j][1][0].isdigit()
                 and _ST_KEY_WORD.fullmatch(tokens[j][1])
             ):
                 words.append(tokens[j][1])
@@ -393,6 +394,13 @@ def _parse_st(text):
                 if i < n and tokens[i][0] == "pct":
                     i += 1
                 continue
+            if j < n and tokens[j][0] == "chunk":
+                lead = _ST_LEAD_INT.fullmatch(tokens[j][1])
+                if lead and lead.group(2):
+                    result.append((" ".join(words), _num(int(lead.group(1)))))
+                    tokens[j] = ("chunk", lead.group(2))
+                    i = j
+                    continue
             if (
                 j + 1 < n
                 and tokens[j][0] == "chunk"
@@ -817,9 +825,23 @@ def _validate_change(card, change):
         raise ValueError("未知变更类型")
 
 
+_STACK_LINE = re.compile(
+    r"(\s*(?:[-*•]\s*)?.+?\s*(?:[:：×xX]\s*))([0-9]{1,7})(\s*)"
+)
+
+
 def _consume_item(lines, item):
     if item in lines:
-        lines.remove(item)
+        index = lines.index(item)
+        match = _STACK_LINE.fullmatch(lines[index])
+        if match and int(match[2]) > 0:
+            remaining = int(match[2]) - 1
+            if remaining:
+                lines[index] = match[1] + str(remaining) + match[3]
+            else:
+                lines.pop(index)
+            return
+        lines.pop(index)
         return
     # Imports commonly describe stacks as "药水：2" or "药水 ×2".
     stack = re.compile(
@@ -1100,6 +1122,7 @@ def apply(room, seat, op, data, emit):
         was_mode = g.get("mode", "free")
         g.update(mode=mode, proxy=None, reaction=None)
         g.pop("resumeAfter", None)
+        g.pop("resumeSkip", None)
         if mode == "combat" and (was_mode != "combat" or not g["round"]):
             g.update(round=1, current=None, ended=False)
         elif mode == "free":
@@ -1109,7 +1132,7 @@ def apply(room, seat, op, data, emit):
         raw_expr = data.get("expression")
         explicit_expr = isinstance(raw_expr, str) and bool(raw_expr.strip())
         expr = str(raw_expr) if explicit_expr else "1d20"
-        macro = g["macros"].get(expr)
+        macro = g["macros"].get(expr) if explicit_expr else None
         private_macro = False
         if macro:
             if isinstance(macro, dict):
@@ -1147,7 +1170,7 @@ def apply(room, seat, op, data, emit):
         dnd_chat_detail = None
         if system == "coc":
             if (
-                (explicit_expr or macro)
+                explicit_expr
                 and not is_coc_percentile_expr
                 and attribute_value is None
                 and target in (None, "")
@@ -1403,7 +1426,8 @@ def apply(room, seat, op, data, emit):
                 -1,
             )
             if cur_idx >= 0:
-                g["resumeAfter"] = [u["id"] for u in active_before[cur_idx + 1 :]]
+                g["resumeSkip"] = [u["id"] for u in active_before[:cur_idx]]
+                g.pop("resumeAfter", None)
             g.update(current=None, ended=False)
             if g.get("proxy") and g["proxy"].get("unit") == existing["id"]:
                 g["proxy"] = None
@@ -1574,7 +1598,8 @@ def apply(room, seat, op, data, emit):
                 -1,
             )
             if cur_idx >= 0:
-                g["resumeAfter"] = [item["id"] for item in active_before[cur_idx + 1 :]]
+                g["resumeSkip"] = [item["id"] for item in active_before[:cur_idx]]
+                g.pop("resumeAfter", None)
             g["current"] = None
             g["proxy"] = None
             g["ended"] = False
@@ -1611,6 +1636,17 @@ def apply(room, seat, op, data, emit):
         if current >= 0:
             next_i = (current + 1) % len(active)
             wrapped = next_i == 0
+        elif "resumeSkip" in g:
+            acted_ids = set(g.pop("resumeSkip") or ())
+            g.pop("resumeAfter", None)
+            resume_i = next(
+                (i for i, u in enumerate(active) if u["id"] not in acted_ids), None
+            )
+            if resume_i is not None:
+                next_i = resume_i
+            else:
+                next_i = 0
+                wrapped = True
         elif "resumeAfter" in g:
             remaining_ids = set(g.pop("resumeAfter") or ())
             resume_i = next(
@@ -1637,6 +1673,7 @@ def apply(room, seat, op, data, emit):
                             )
         u = active[next_i]
         g.pop("resumeAfter", None)
+        g.pop("resumeSkip", None)
         g.update(current=u["id"], reaction=None, proxy=None, ended=False)
         emit(
             f"第 {g['round']} 轮：{u['name']} 行动",
@@ -1650,6 +1687,7 @@ def apply(room, seat, op, data, emit):
         if not u["active"]:
             raise ValueError("单位已退场")
         g.pop("resumeAfter", None)
+        g.pop("resumeSkip", None)
         g.update(current=u["id"], reaction=None, proxy=None, ended=False)
         emit(f"点名 {u['name']} 行动", _gm_ids(room, "combat") if u["hidden"] else None)
     elif op == "game.end_turn":

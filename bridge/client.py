@@ -2393,7 +2393,7 @@ class Server:
 
     def fail_job(self, job_id, reason, *, stage="generate", timeout=10):
         if not self.lease or not job_id:
-            return None
+            return False
         clean_reason = sanitize_failure_reason(reason, limit=200) or "AI turn failed"
         if stage not in ("wake", "generate", "parse", "policy", "submit"):
             stage = "generate"
@@ -2407,7 +2407,7 @@ class Server:
             )
         except HTTPFailure as exc:
             if exc.status in BUSINESS_REFUSALS:
-                return None
+                return False
             return None
         except (TransportError, BridgeError, OSError):
             return None
@@ -3607,6 +3607,26 @@ def process_once(
     for job in jobs:
         identifier = str(job["id"])
         result = _read_turn(memory, job)
+        if isinstance(result, dict) and result.get("_bridge_pending_fail"):
+            fail_fn = getattr(server, "fail_job", None)
+            if callable(fail_fn):
+                outcome = fail_fn(
+                    identifier,
+                    result.get("reason", "AI turn failed"),
+                    stage=result.get("stage", "generate"),
+                )
+                if outcome is not None:
+                    _save_turn(
+                        memory,
+                        job,
+                        {
+                            "_bridge_failed_reported": True,
+                            "attempts": result.get("attempts", 3),
+                        },
+                    )
+            continue
+        if isinstance(result, dict) and result.get("_bridge_failed_reported"):
+            continue
         pending = (
             result
             if isinstance(result, dict) and result.get("_bridge_pending_generation")
@@ -3650,11 +3670,45 @@ def process_once(
                             if any(tok in str(exc) for tok in ("本机资料", "绝对路径", "附带资料"))
                             else "parse"
                         )
-                        fail_fn(identifier, str(exc), stage=stage)
+                        outcome = fail_fn(identifier, str(exc), stage=stage)
+                        if outcome is None:
+                            _save_turn(
+                                memory,
+                                job,
+                                {
+                                    "_bridge_pending_fail": True,
+                                    "attempts": 1,
+                                    "reason": str(exc),
+                                    "stage": stage,
+                                },
+                            )
                 elif isinstance(adapter, HTTPAdapter) and attempts + 1 >= 3:
                     fail_fn = getattr(server, "fail_job", None)
-                    if callable(fail_fn):
+                    outcome = (
                         fail_fn(identifier, str(exc), stage="generate")
+                        if callable(fail_fn)
+                        else False
+                    )
+                    if outcome is None:
+                        _save_turn(
+                            memory,
+                            job,
+                            {
+                                "_bridge_pending_fail": True,
+                                "attempts": attempts + 1,
+                                "reason": str(exc),
+                                "stage": "generate",
+                            },
+                        )
+                    else:
+                        _save_turn(
+                            memory,
+                            job,
+                            {
+                                "_bridge_failed_reported": True,
+                                "attempts": attempts + 1,
+                            },
+                        )
                 continue
             if result is not None:
                 result = {
