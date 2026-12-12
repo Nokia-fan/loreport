@@ -5,12 +5,13 @@ import asyncio
 import hashlib
 import html
 import io
+import ipaddress
 import json
 import mimetypes
+import os
 import re
 import time
 from functools import lru_cache
-from http.cookies import SimpleCookie
 from os import PathLike
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -79,6 +80,73 @@ ROOM_ROUTE = re.compile(
     r"/api/rooms/([0-9a-f]+)(?:/(action|export|maps/[^/]+|audio/[0-9a-f]{64}))?"
 )
 ADMIN_ACCOUNT = re.compile(r"/api/admin/users/([0-9a-f]{24})(?:/(password|sessions))?")
+FAIL_STAGES = frozenset({"wake", "generate", "parse", "policy", "submit", "unknown"})
+
+
+def _env_bool(name):
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def parse_trusted_proxies(value):
+    if not value:
+        return ()
+    if isinstance(value, str):
+        items = [part.strip() for part in value.split(",") if part.strip()]
+    else:
+        items = [str(part).strip() for part in value if str(part).strip()]
+    networks = []
+    for item in items:
+        try:
+            networks.append(ipaddress.ip_network(item, strict=False))
+        except ValueError as exc:
+            raise ValueError(f"无效的可信代理地址：{item}") from exc
+    return tuple(networks)
+
+
+def _origin_matches_host(origin, host):
+    if not host or any(ch in host for ch in "/?#@ \t\r\n"):
+        return False
+    try:
+        parsed = urlsplit(origin)
+        if (
+            parsed.scheme not in ("http", "https")
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            return False
+        default_port = 443 if parsed.scheme == "https" else 80
+        origin_host = parsed.hostname.lower()
+        origin_port = parsed.port or default_port
+        host_parsed = urlsplit(f"{parsed.scheme}://{host.strip()}")
+        if (
+            not host_parsed.hostname
+            or host_parsed.path
+            or host_parsed.query
+            or host_parsed.fragment
+            or host_parsed.username is not None
+            or host_parsed.password is not None
+        ):
+            return False
+        host_name = host_parsed.hostname.lower()
+        host_port = host_parsed.port or default_port
+        return origin_host == host_name and origin_port == host_port
+    except ValueError:
+        return False
+
+
+def _etag_matches(header_value, etag):
+    if not header_value or not etag:
+        return False
+    for candidate in header_value.split(","):
+        tag = candidate.strip()
+        if tag == "*":
+            return True
+        if tag.startswith("W/"):
+            tag = tag[2:].strip()
+        if tag == etag:
+            return True
+    return False
 
 
 def _resolve_ui_asset(version, sub):
@@ -301,6 +369,9 @@ class App:
         seat["status"] = "online" if ok else "handover"
         if ok:
             rooms.seen(con, state, seat)
+            runtime = getattr(con, "runtime", None)
+            if runtime:
+                runtime.save_seat_health(state["id"], seat["id"], "ok")
         save(con, state)
         return dict(
             identity, lease=rooms.issue_key(con, state, seat, "lease"), state="ready"
@@ -377,6 +448,25 @@ class App:
                     return {"accepted": True}
                 return result
         cmd = rooms.Commands(con, state, seat)
+        access_before = None
+        if not bridge:
+            if op == "room.settings":
+                access_before = state["settings"].get("listen")
+            elif op == "seat.update" and isinstance(data.get("seat"), str):
+                subj = state["seats"].get(data["seat"])
+                if subj:
+                    access_before = (
+                        subj.get("role"),
+                        tuple(sorted(subj.get("permissions", []))),
+                        subj.get("admin"),
+                    )
+            elif op == "timeline.edit":
+                row = con.execute(
+                    "SELECT body FROM events WHERE id=? AND room=?",
+                    (data.get("event"), state["id"]),
+                ).fetchone()
+                if row:
+                    access_before = json.loads(row["body"]).get("hidden", False)
         if bridge:
             if op == "bridge.control_result":
                 item = rooms.private_record(con, state["id"], data.get("request"))
@@ -418,12 +508,55 @@ class App:
                     _roomRevision=state["revision"] + 1,
                     awaiting=False,
                 )
+                if seat.get("status") == "thinking":
+                    seat["status"] = "online"
+                runtime = getattr(con, "runtime", None)
+                if runtime:
+                    runtime.save_seat_health(state["id"], seat["id"], "ok")
             elif op == "bridge.status":
                 status = data.get("status")
                 if status not in ("online", "thinking", "idle", "offline"):
                     raise ValueError("状态无效")
                 seat["status"] = status
                 result = {}
+            elif op == "bridge.fail":
+                job_id = rooms.string(data.get("job"), "任务 ID", 120)
+                reason = agent_accounts.sanitize_reason(data.get("reason", ""), 200)
+                stage = data.get("stage", "generate")
+                if not isinstance(stage, str) or stage not in FAIL_STAGES:
+                    raise ValueError("失败阶段无效")
+                released = False
+                if job_id.startswith("local-"):
+                    item = rooms.private_record(con, state["id"], job_id)
+                    if (
+                        item
+                        and item.get("awaiting")
+                        and item["seat"] == seat["id"]
+                        and item["admin"] == seat["admin"]
+                        and rooms.current_agent_work(seat, item)
+                    ):
+                        rooms.update_private(
+                            con,
+                            state["id"],
+                            item["id"],
+                            _roomRevision=state["revision"] + 1,
+                            awaiting=False,
+                        )
+                        released = True
+                else:
+                    released = scheduler.fail_job(state, seat["id"], job_id)
+                if seat.get("status") == "thinking":
+                    seat["status"] = "online"
+                runtime = getattr(con, "runtime", None)
+                if runtime:
+                    runtime.save_seat_health(
+                        state["id"],
+                        seat["id"],
+                        "failed",
+                        reason=reason or "AI 响应失败",
+                        stage=stage,
+                    )
+                result = {"released": bool(released), "job": job_id}
             elif (
                 op == "game.card_sync"
                 and body.get("job") is None
@@ -462,11 +595,26 @@ class App:
                     result = {"draftPending": True} if resolution is None else {}
                     if isinstance(resolution, dict) and resolution.get("discarded"):
                         result = {"discarded": True, "reason": "no_reviewer"}
+                        notice_audience = list(
+                            dict.fromkeys(
+                                s["id"]
+                                for s in state["seats"].values()
+                                if rooms.channel_access(state, s, active["channel"])
+                                or rooms.manages(s, seat)
+                            )
+                        )
+                        cmd.emit(
+                            f"{seat['name']} 的一条待审核回复因当前频道缺少可见审核人已自动放弃（可关闭草稿模式或开启私聊旁听）",
+                            notice_audience,
+                        )
                     elif (
                         isinstance(resolution, dict)
                         and type(resolution.get("id")) is int
                     ):
                         result = {"eventId": resolution["id"]}
+                    runtime = getattr(con, "runtime", None)
+                    if runtime and ("eventId" in result or "draftPending" in result):
+                        runtime.save_seat_health(state["id"], seat["id"], "ok")
                     if "draftPending" in result:
                         agent_accounts.record_reply(con, state, seat, "draft_pending", draft=job_id)
                     elif "discarded" in result:
@@ -509,7 +657,28 @@ class App:
                         "published" if data["approve"] else "rejected",
                         draft=data["id"], review=True,
                     )
-        if op in ("room.settings", "seat.update", "timeline.edit"):
+        access_changed = False
+        if not bridge:
+            if op == "room.settings":
+                access_changed = state["settings"].get("listen") != access_before
+            elif op == "seat.update" and access_before is not None:
+                subj = state["seats"].get(data.get("seat"))
+                if subj:
+                    access_after = (
+                        subj.get("role"),
+                        tuple(sorted(subj.get("permissions", []))),
+                        subj.get("admin"),
+                    )
+                    access_changed = access_after != access_before
+            elif op == "timeline.edit" and access_before is not None:
+                row = con.execute(
+                    "SELECT body FROM events WHERE id=? AND room=?",
+                    (data.get("event"), state["id"]),
+                ).fetchone()
+                if row:
+                    after_hidden = json.loads(row["body"]).get("hidden", False)
+                    access_changed = after_hidden != access_before
+        if access_changed:
             state["accessRevision"] = state["revision"] + 1
         if not isinstance(result, dict):
             result = {}
@@ -525,7 +694,9 @@ class App:
                 "INSERT INTO receipts VALUES(?,?,?,?,?)",
                 (state["id"], seat["id"], cid, sig, encode(receipt)),
             )
-        if op == "seat.update" or (not was_archived and state.get("archived")):
+        if op in ("seat.update", "seat.remove", "room.leave") or (
+            not was_archived and state.get("archived")
+        ):
             affected = agent_accounts.room_changed(con, state)
             if changed is not None:
                 changed.update(affected)
@@ -585,24 +756,31 @@ def export(con, state, seat, mode):
 
 
 def response(code, value, mime="application/json; charset=utf-8", headers=None):
-    if not isinstance(value, bytes):
-        value = encode(value).encode("utf-8")
-    return Response(
-        code,
-        [
+    extra = dict(headers or {})
+    extra_keys = {k.lower() for k in extra}
+    if code in (204, 304):
+        body = b""
+        base_headers = []
+    else:
+        body = value if isinstance(value, bytes) else encode(value).encode("utf-8")
+        base_headers = [
             ("Content-Type", mime),
-            ("Content-Length", str(len(value))),
-            ("Cache-Control", "no-store"),
+            ("Content-Length", str(len(body))),
+        ]
+    if "cache-control" not in extra_keys:
+        base_headers.append(("Cache-Control", "no-store"))
+    base_headers.extend(
+        [
             ("X-Content-Type-Options", "nosniff"),
             ("Referrer-Policy", "no-referrer"),
             (
                 "Content-Security-Policy",
                 "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'",
             ),
-            *(headers or {}).items(),
-        ],
-        value,
+            *extra.items(),
+        ]
     )
+    return Response(code, base_headers, body)
 
 
 async def wait_for_change(event, peer_closed, timeout):
@@ -627,24 +805,72 @@ class Handler:
         self.headers = request.headers
         self.client_address = request.client_address
 
+    def client_ip(self):
+        peer_ip = self.client_address[0]
+        trusted = getattr(self.server, "trusted_proxies", ())
+        if not trusted:
+            return peer_ip
+        try:
+            peer = ipaddress.ip_address(peer_ip)
+        except ValueError:
+            return peer_ip
+        if not any(peer in net for net in trusted):
+            return peer_ip
+        hops = [
+            part.strip()
+            for header in self.headers.get_all("X-Forwarded-For", [])
+            for part in header.split(",")
+            if part.strip()
+        ]
+        if hops:
+            leftmost_valid = None
+            for raw in reversed(hops):
+                try:
+                    addr = ipaddress.ip_address(raw)
+                except ValueError:
+                    break
+                leftmost_valid = str(addr)
+                if not any(addr in net for net in trusted):
+                    return str(addr)
+            return leftmost_valid or peer_ip
+        real_ip = (self.headers.get("X-Real-IP") or "").strip()
+        if real_ip:
+            try:
+                return str(ipaddress.ip_address(real_ip))
+            except ValueError:
+                pass
+        return peer_ip
+
+    def _session_cookie(self, token, *, max_age=2592000):
+        cookie = f"byoh={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}"
+        if self.server.secure_cookie:
+            cookie += "; Secure"
+        return cookie
+
     def tokens(self):
-        jar = SimpleCookie()
-        jar.load(self.headers.get("Cookie", ""))
-        session = jar["byoh"].value if "byoh" in jar else ""
+        session = ""
+        for header in self.headers.get_all("Cookie", []):
+            for part in header.split(";"):
+                if "=" not in part:
+                    continue
+                name, _, value = part.partition("=")
+                if name.strip() == "byoh":
+                    val = value.strip()
+                    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+                        val = val[1:-1]
+                    if val and not session:
+                        session = val
         auth = self.headers.get("Authorization", "")
         return session, auth[7:] if auth.startswith("Bearer ") else ""
 
     def body(self):
         if self.headers.get_content_type() != "application/json":
             raise ValueError("请求须使用 JSON")
-        length = int(self.headers.get("Content-Length", "0"))
+        length = len(self.request.body)
         if not 2 <= length <= MAX_REQUEST_BODY:
             raise ValueError("请求大小无效")
         origin = self.headers.get("Origin")
-        if origin and (
-            urlsplit(origin).netloc != self.headers.get("Host")
-            or urlsplit(origin).scheme not in ("http", "https")
-        ):
+        if origin and not _origin_matches_host(origin, self.headers.get("Host")):
             raise PermissionError("来源不匹配")
         data = json.loads(self.request.body)
         if not isinstance(data, dict):
@@ -755,18 +981,19 @@ class Handler:
                         )
             return self.send(200, result)
         if post and path == "/api/password-reset":
-            app.throttle(self.client_address[0])
+            app.throttle(self.client_ip())
             app.db.consume_password_reset(data.get("token"), data.get("password"))
             return self.send(200, {})
         if post and path in ("/api/login", "/api/register"):
-            app.throttle(self.client_address[0])
+            app.throttle(self.client_ip())
             token, user = app.db.authenticate(
                 data.get("name"), data.get("password"), path.endswith("register")
             )
-            cookie = f"byoh={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000"
-            if self.server.secure_cookie:
-                cookie += "; Secure"
-            return self.send(200, {"user": user}, headers={"Set-Cookie": cookie})
+            return self.send(
+                200,
+                {"user": user},
+                headers={"Set-Cookie": self._session_cookie(token, max_age=2592000)},
+            )
         if post and path == "/api/logout":
             with app.db.transaction(True) as con:
                 key = digest(session)
@@ -775,11 +1002,11 @@ class Handler:
             return self.send(
                 200,
                 {},
-                headers={
-                    "Set-Cookie": "byoh=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
-                },
+                headers={"Set-Cookie": self._session_cookie("", max_age=0)},
             )
-        agent = re.fullmatch(r"/api/agents/([0-9a-f]{24})/(pair|room|disconnect)", path)
+        agent = re.fullmatch(
+            r"/api/agents/([0-9a-f]{24})/(pair|room|disconnect|reset-seat)", path
+        )
         if path == "/api/agents" or agent:
             with app.db.transaction(post) as con:
                 user = app.user(con, session)
@@ -793,6 +1020,8 @@ class Handler:
                         result = agent_accounts.issue_pair(con, account, data, session)
                     elif agent[2] == "disconnect":
                         result, _ = agent_accounts.disconnect(con, account, data)
+                    elif agent[2] == "reset-seat":
+                        result, _ = agent_accounts.reset_seat(con, account, data)
                     else:
                         result, _ = agent_accounts.move(con, account, user, data)
                 else:
@@ -947,13 +1176,24 @@ class Handler:
         match = ROOM_ROUTE.fullmatch(path)
         mime = "application/json; charset=utf-8"
         headers = {}
+        status_code = 200
         with app.db.transaction(post) as con:
             if bearer and match and (match[2] or "").startswith("maps/") and not post:
                 state, ai = app.key(con, bearer, "lease")
                 rooms.allow(state["id"] == match[1])
-                load_map_image(con, state, match[2][5:])
-                result = scenes.image(state, ai, match[2][5:])
-                mime = "image/png"
+                scene_id = match[2][5:]
+                etag = scenes.image_etag(state, ai, scene_id)
+                headers["ETag"] = etag
+                headers["Vary"] = "Cookie, Authorization"
+                if "v" in params:
+                    headers["Cache-Control"] = "private, max-age=60"
+                if _etag_matches(self.headers.get("If-None-Match"), etag):
+                    status_code = 304
+                    result = b""
+                else:
+                    load_map_image(con, state, scene_id)
+                    result = scenes.image(state, ai, scene_id)
+                    mime = "image/png"
             else:
                 user = app.user(con, session, not (path == "/api/me" and not post))
                 if not post and path == "/api/me":
@@ -1015,6 +1255,8 @@ class Handler:
                         "SELECT 1 FROM members WHERE room=? AND user=?",
                         (row[0], user["id"]),
                     ).fetchone():
+                        if state.get("archived"):
+                            raise PermissionError("该房间已结团封存，无法凭邀请码加入")
                         if len(state["seats"]) >= 100:
                             raise ValueError("房间席位已满")
                         s = rooms.make_seat(
@@ -1060,9 +1302,19 @@ class Handler:
                             'attachment; filename="byoh-transcript.html"'
                         )
                     elif not post and (match[2] or "").startswith("maps/"):
-                        load_map_image(con, state, match[2][5:])
-                        result = scenes.image(state, seat, match[2][5:])
-                        mime = "image/png"
+                        scene_id = match[2][5:]
+                        etag = scenes.image_etag(state, seat, scene_id)
+                        headers["ETag"] = etag
+                        headers["Vary"] = "Cookie, Authorization"
+                        if "v" in params:
+                            headers["Cache-Control"] = "private, max-age=60"
+                        if _etag_matches(self.headers.get("If-None-Match"), etag):
+                            status_code = 304
+                            result = b""
+                        else:
+                            load_map_image(con, state, scene_id)
+                            result = scenes.image(state, seat, scene_id)
+                            mime = "image/png"
                     elif not post and (match[2] or "").startswith("audio/"):
                         asset = con.execute(
                             "SELECT mime,body FROM audio_assets WHERE room=? AND key=?",
@@ -1076,18 +1328,18 @@ class Handler:
                         raise LookupError()
                 else:
                     raise LookupError()
-        return self.send(200, result, mime, headers)
+        return self.send(status_code, result, mime, headers)
 
     async def dispatch(self):
         try:
             method = self.request.method
-            if method not in ("GET", "POST"):
+            if method not in ("GET", "HEAD", "POST"):
                 return self.send(501, {"error": "HTTP 方法不受支持"})
             post = method == "POST"
             url = urlsplit(self.path)
             path, params = url.path, parse_qs(url.query)
             session, bearer = self.tokens()
-            if not post:
+            if method == "GET":
                 match = ROOM_ROUTE.fullmatch(path)
                 if match and match[2] is None and "after" in params:
                     after = int(params["after"][0])
@@ -1134,8 +1386,11 @@ async def dispatch(server, request):
     return await Handler(server, request).dispatch()
 
 
-def make_server(host, port, database, secure_cookie=False, *, runtime=None):
+def make_server(
+    host, port, database, secure_cookie=False, *, runtime=None, trust_proxy=()
+):
     """Create a server that closes its database on normal shutdown."""
+    trusted_proxies = parse_trusted_proxies(trust_proxy)
     owns_db = isinstance(database, (str, PathLike))
     db = Database(database, pool_size=WORKERS) if owns_db else database
     try:
@@ -1145,6 +1400,7 @@ def make_server(host, port, database, secure_cookie=False, *, runtime=None):
             dispatch,
             response,
             secure_cookie=secure_cookie,
+            trusted_proxies=trusted_proxies,
         )
     except BaseException:
         if owns_db:
@@ -1160,10 +1416,24 @@ if __name__ == "__main__":
         "--db", default=str(Path(__file__).resolve().parent / "data" / "byoh.sqlite3")
     )
     parser.add_argument(
-        "--secure-cookie", action="store_true", help="用于 HTTPS 反向代理"
+        "--secure-cookie",
+        action="store_true",
+        default=_env_bool("BYOH_SECURE_COOKIE"),
+        help="用于 HTTPS 反向代理（也可通过 BYOH_SECURE_COOKIE=1 开启）",
+    )
+    parser.add_argument(
+        "--trust-proxy",
+        default=os.environ.get("BYOH_TRUST_PROXY", ""),
+        help="可信反向代理 IP/CIDR（逗号分隔，也可通过 BYOH_TRUST_PROXY 设置）",
     )
     args = parser.parse_args()
-    with make_server(args.host, args.port, args.db, args.secure_cookie) as server:
+    with make_server(
+        args.host,
+        args.port,
+        args.db,
+        args.secure_cookie,
+        trust_proxy=args.trust_proxy,
+    ) as server:
         print(f"BYOH http://{args.host}:{server.server_port}/", flush=True)
         try:
             server.serve_forever()

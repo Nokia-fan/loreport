@@ -10,4 +10,7 @@ COPY integrations/deepseek_qq/host.mjs integrations/deepseek_qq/qq-bridge.patch 
 USER byoh
 EXPOSE 18765
 VOLUME ["/app/data"]
+# Behind an HTTPS reverse proxy, set BYOH_SECURE_COOKIE=1 and BYOH_TRUST_PROXY=<proxy_ip_or_cidr>.
+ENV BYOH_SECURE_COOKIE="0" \
+    BYOH_TRUST_PROXY=""
 CMD ["python","server.py","--host","0.0.0.0","--port","18765"]

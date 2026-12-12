@@ -190,6 +190,10 @@ class AgentAccountTests(unittest.TestCase):
 
         seat = target["seat"]
         self.owner.action(campaign, "seat.update", {"seat": seat, "draft": True})
+        self.assertEqual(self.target(token)["accessRevision"], target["accessRevision"])
+        self.owner.action(
+            campaign, "seat.update", {"seat": seat, "permissions": ["chat"]}
+        )
         revised = self.target(token)
         self.assertGreater(revised["accessRevision"], target["accessRevision"])
         self.assertEqual(revised["generation"], target["generation"])
@@ -289,10 +293,13 @@ class AgentAccountTests(unittest.TestCase):
         self.owner.action(
             rid, "chat.send", {"channel": "ic", "text": "old room history"}
         )
-        self.owner.action(rid, "room.archive", {"archived": True})
         other = Player(self.origin)
         other_id = self.auth(other, "Other")["id"]
         self.join(rid, other)
+        self.owner.action(rid, "room.archive", {"archived": True})
+        outsider = Player(self.origin)
+        self.auth(outsider, "Outsider")
+        self.expect_http(403, self.join, rid, outsider)
         delegated = self.owner.action(rid, "seat.add", {"name": "Delegated"})["seat"]
         self.owner.action(rid, "seat.update", {"seat": delegated, "admin": other_id})
         self.assertEqual(other.api("/api/agents")["legacy"], [])
@@ -475,22 +482,27 @@ class AgentAccountTests(unittest.TestCase):
 
                 self.owner.action(rid, "timeline.edit", {"event": event, **edit})
                 current = self.target(token)
-                self.assertGreater(
-                    current["accessRevision"], before_send["accessRevision"]
-                )
                 self.assertEqual(current["generation"], before_send["generation"])
                 cursor = previous["cursor"]
-                self.assertEqual(
-                    self.bridge.api(
-                        f"/api/bridge/events?through={cursor}&after=0", token=lease
-                    ),
-                    {"restart": True},
-                )
+                if edit.get("hide"):
+                    self.assertGreater(
+                        current["accessRevision"], before_send["accessRevision"]
+                    )
+                    self.assertEqual(
+                        self.bridge.api(
+                            f"/api/bridge/events?through={cursor}&after=0", token=lease
+                        ),
+                        {"restart": True},
+                    )
+                else:
+                    self.assertEqual(
+                        current["accessRevision"], before_send["accessRevision"]
+                    )
                 self.expect_http(403, self.reply, lease, job["id"])
                 refreshed = self.bridge.api(
                     f"/api/bridge/state?since={cursor}", token=lease
                 )
-                self.assertTrue(refreshed["view"]["eventsComplete"])
+                self.assertEqual(refreshed["view"]["eventsComplete"], bool(edit.get("hide")))
                 self.assertEqual(refreshed["jobs"], [])
                 self.assertNotIn(original, json.dumps(refreshed))
 

@@ -645,7 +645,6 @@ class GameTests(unittest.TestCase):
                 {
                     "system": "dnd",
                     "attribute": "STR",
-                    "modifier": 99,
                     "expression": "999",
                 },
             )
@@ -656,6 +655,23 @@ class GameTests(unittest.TestCase):
         self.assertEqual(base["id"], roll["id"])
         self.assertEqual(15, roll["target"])
         self.assertEqual(3, roll["detail"][0]["modifier"])
+        with patch("game.secrets.randbelow", return_value=10):
+            stacked = self.act(
+                self.a,
+                "roll",
+                {
+                    "system": "dnd",
+                    "attribute": "STR",
+                    "modifier": 2,
+                },
+            )
+        self.assertEqual(
+            (16, "成功", "1d20"),
+            (stacked["total"], stacked["result"], stacked["expression"]),
+        )
+        self.assertEqual(
+            5, game.project(self.room, self.a)["rolls"][-1]["detail"][0]["modifier"]
+        )
         with patch("game.secrets.randbelow", side_effect=[8, 15]):
             skill = self.act(
                 self.a,
@@ -670,7 +686,7 @@ class GameTests(unittest.TestCase):
                 },
             )
         self.assertEqual((20, "成功"), (skill["total"], skill["result"]))
-        self.assertEqual(1, len(game.project(self.room, self.b)["rolls"]))
+        self.assertEqual(2, len(game.project(self.room, self.b)["rolls"]))
         with patch("game.secrets.randbelow", side_effect=[4, 3]):
             coc = self.act(
                 self.a, "roll", {"system": "coc", "attribute": "侦查", "target": 1}

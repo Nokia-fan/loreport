@@ -102,7 +102,15 @@ def _access(room, seat, channel, event):
 
 
 def accepts_jobs(seat):
-    return seat.get("status") not in ("handover", "waiting", "standby")
+    return seat.get("status") not in ("offline", "handover", "waiting", "standby")
+
+
+def _reset_thinking(room, seat_id):
+    seat = room["seats"].get(seat_id)
+    if seat and seat.get("status") == "thinking":
+        state = _state(room)
+        if not any(j["seat"] == seat_id for j in state.get("jobs", {}).values()):
+            seat["status"] = "online"
 
 
 def _valid(room, work, seat):
@@ -130,6 +138,7 @@ def _valid(room, work, seat):
 def _clean(room):
     state = _state(room)
     now, monotonic = time.time(), time.monotonic()
+    cleared_seats = set()
     for lane in ("jobs", "mentions"):
         jobs = state.get(lane, {})
         for key, job in list(jobs.items()):
@@ -148,6 +157,10 @@ def _clean(room):
                 )
             ):
                 del jobs[key]
+                if lane == "jobs":
+                    cleared_seats.add(job["seat"])
+    for seat_id in cleared_seats:
+        _reset_thinking(room, seat_id)
     for draft_id, draft in list(state["drafts"].items()):
         seat = room["seats"].get(draft["seat"])
         if not _valid(room, draft, seat) or not _has_reviewer(room, seat, draft):
@@ -173,6 +186,9 @@ def timeline_changed(room, event):
     import room as rooms
 
     state = _state(room)
+    event_id = event.get("id")
+    is_hidden = bool(event.get("hidden"))
+    cleared_seats = set()
     for lane in ("jobs", "drafts", "mentions"):
         works = state.get(lane, {})
         for work_id, work in list(works.items()):
@@ -180,8 +196,17 @@ def timeline_changed(room, event):
                 work["channel"] == event["channel"]
                 and (seat := room["seats"].get(work["seat"]))
                 and rooms.visible(room, seat, event)
+                and (
+                    is_hidden
+                    or event_id is None
+                    or (work.get("event") or {}).get("id") == event_id
+                )
             ):
                 del works[work_id]
+                if lane == "jobs":
+                    cleared_seats.add(work["seat"])
+    for seat_id in cleared_seats:
+        _reset_thinking(room, seat_id)
 
 
 def cancel(room, seat_id):
@@ -191,6 +216,24 @@ def cancel(room, seat_id):
         for work_id, work in list(state[lane].items()):
             if work["seat"] == seat_id:
                 del state[lane][work_id]
+    _reset_thinking(room, seat_id)
+
+
+def fail_job(room, seat_id, job_id):
+    state = _clean(room)
+    job = state["jobs"].get(job_id)
+    if job is not None:
+        if job["seat"] != seat_id:
+            raise PermissionError("无权取消其他席位的任务")
+        del state["jobs"][job_id]
+        chain = state["chains"].get(_scope(job["channel"]))
+        if chain and chain.get("epoch") == job.get("epoch") and chain["count"] > 0:
+            chain["count"] -= 1
+        _reset_thinking(room, seat_id)
+        _clean(room)
+        return True
+    _reset_thinking(room, seat_id)
+    return False
 
 
 def seat_activity(room, seat_id):
@@ -367,8 +410,12 @@ def _wake_combat(room, actor, seat_id, event, kind):
     human = actor.get("kind") == "human"
     event = dict(event, speakerId=actor["owner"] if human else actor["id"])
     identifier = _wake(room, seat_id, event, manual=human, reason="turn")
-    if identifier or _closed(room, "ic"):
+    if identifier:
+        if identifier in _state(room)["jobs"]:
+            _state(room)["jobs"][identifier]["combatKind"] = kind
         return identifier
+    if _closed(room, "ic"):
+        return None
     state = _state(room)
     for lane in ("jobs", "drafts"):
         for work in state[lane].values():
@@ -498,19 +545,38 @@ def jobs(room, seat_id):
         return []
     game = combat_state(room)
     current_unit = game.get("currentUnit") or {}
-    public_player_turn = (
-        seat.get("role") == "pl"
-        and seat.get("status") in ("online", "idle", "thinking")
+    combat_ready = (
+        seat.get("status") in ("online", "idle", "thinking")
         and seat.get("wake") != "manual"
         and not _campaign_closed(room)
+        and game.get("mode") == "combat"
+    )
+    public_player_turn = (
+        combat_ready
+        and seat.get("role") == "pl"
         and _turn_seat(game) == seat_id
         and not current_unit.get("hidden")
     )
+    gm_combat = combat_ready and rooms.can(seat, "combat")
+
+    def is_combat_decision(job):
+        if job.get("wakeReason") != "turn" or job.get("channel") != "ic":
+            return False
+        if public_player_turn:
+            return True
+        if gm_combat:
+            if job.get("combatKind") == "referee":
+                return bool(game.get("ended") and current_unit)
+            return _turn_seat(game) == seat_id or bool(
+                game.get("ended") and current_unit
+            )
+        return False
+
     return [
         {
             **{key: job[key] for key in ("id", "seat", "channel", "text", "expires")},
             **{key: job[key] for key in ("wakeReason", "wakeBy") if key in job},
-            **({"decision": "combat"} if public_player_turn and job.get("wakeReason") == "turn" else {}),
+            **({"decision": "combat"} if is_combat_decision(job) else {}),
             "event": rooms.public_event(
                 {**copy.deepcopy(job["event"]), "hidden": False}
             ),
@@ -566,13 +632,20 @@ def defer_end_turn(room, seat, job_id, data):
     check_intent(room, seat, "game.end_turn", data)
     game = combat_state(room)
     unit = game.get("currentUnit")
-    if game.get("mode") != "combat" or not unit or game.get("ended"):
+    reaction = game.get("reaction")
+    if game.get("mode") != "combat":
         raise ValueError("当前没有可结束的行动")
-    if seat.get("role") == "observer" or (
-        not rooms.can(seat, "combat")
-        and seat["id"] not in (unit.get("seat"), unit.get("controller"))
-    ):
-        raise PermissionError("无权结束此单位的行动")
+    if reaction and reaction.get("seat") == seat["id"]:
+        if seat.get("role") == "observer":
+            raise PermissionError("无权结束此单位的行动")
+    else:
+        if not unit or game.get("ended"):
+            raise ValueError("当前没有可结束的行动")
+        if seat.get("role") == "observer" or (
+            not rooms.can(seat, "combat")
+            and seat["id"] not in (unit.get("seat"), unit.get("controller"))
+        ):
+            raise PermissionError("无权结束此单位的行动")
     if _pending_intent_count(job) >= MAX_INTENTS and "finishTurn" not in job:
         raise ValueError("草稿操作超过上限")
     job["finishTurn"] = copy.deepcopy(_turn(room))
@@ -595,12 +668,8 @@ def defer_archive(room, seat, job_id, data):
 def _send(room, state, seat, work, text, emit_chat):
     channel = work["channel"]
     check_chat(room, seat, channel, text)
-    chain = _chain(state, channel)
-    pending = state.get("mentions", {}).get(seat["id"])
-    # Finish already reserved work without using the waiting human request's budget.
-    has_followup = pending and _scope(pending["channel"]) == _scope(channel)
-    if work["epoch"] != chain["epoch"] and not has_followup:
-        _claim(room, chain, channel)
+    # Scheduled jobs and drafts already reserved their reply slot when activated;
+    # concurrent human messages advancing chain.epoch must not reject them with 403.
     state["sending"] = (seat["id"], channel)
     try:
         return emit_chat(seat, channel, text)
@@ -620,7 +689,7 @@ def reply(room, seat, job_id, text, emit_chat, commit_intent=None):
     if seat.get("draft") or intents:
         event = {
             key: job["event"][key]
-            for key in ("channel", "audience", "acl", "hidden")
+            for key in ("id", "channel", "audience", "acl", "hidden")
             if key in job["event"]
         }
         if finish_turn and not any(
@@ -648,6 +717,7 @@ def reply(room, seat, job_id, text, emit_chat, commit_intent=None):
         if "handoff" in job:
             draft["handoff"] = job["handoff"]
         del state["jobs"][job_id]
+        _reset_thinking(room, seat["id"])
         if not _has_reviewer(room, seat, draft):
             _release_handoff(room, job)
             _clean(room)
@@ -664,6 +734,7 @@ def reply(room, seat, job_id, text, emit_chat, commit_intent=None):
     if finish_archive:
         commit_intent(seat, archive_intent["op"], archive_intent["data"])
     state["jobs"].pop(job_id, None)
+    _reset_thinking(room, seat["id"])
     _release_handoff(room, job)
     _clean(room)
     return result
@@ -677,7 +748,7 @@ def _reviewer(room, actor, seat, draft):
         actor.get("kind") == "human"
         and (actor.get("role") != "observer" or channel == "ooc")
         and (rooms.manages(actor, seat) or rooms.can(actor, "drafts"))
-        and rooms.channel_access(room, actor, channel)
+        and rooms.channel_access(room, actor, channel, write=True)
         and (not draft.get("event") or rooms.visible(room, actor, draft["event"]))
     )
 
@@ -730,6 +801,9 @@ def freeze(room):
         draft.pop("handoff", None)
     state["chains"].clear()
     state.pop("sending", None)
+    for seat in room["seats"].values():
+        if seat.get("status") == "thinking":
+            seat["status"] = "online"
 
 
 def project(room, actor):

@@ -306,7 +306,9 @@ class AsyncRoomHTTP(unittest.TestCase):
         self.assert_parked(0)
         self.api("/api/me", token=self.token)
 
-    def test_half_closed_request_can_read_authorized_poll_response(self):
+    def test_graceful_fin_cancels_parked_poll_without_projecting_or_refreshing_presence(
+        self,
+    ):
         room = self.room()
         revision = self.api(room, token=self.token)["revision"]
         conn = self.client()
@@ -317,10 +319,8 @@ class AsyncRoomHTTP(unittest.TestCase):
         )
         self.assert_parked(1)
         conn.sock.shutdown(socket.SHUT_WR)
-        status, body, headers = self.read(conn)
-        self.assertEqual(200, status)
-        self.assertEqual(revision, body["revision"])
-        self.assertEqual("close", headers["Connection"])
+        with self.assertRaises(http.client.RemoteDisconnected):
+            self.read(conn)
         self.assert_parked(0)
 
     def test_timeout_future_cursor_and_logout_revocation(self):

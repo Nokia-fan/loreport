@@ -16,6 +16,7 @@ import h11
 
 MAX_REQUEST_BODY = 9 * 1024 * 1024
 IO_TIMEOUT = 30
+BODY_TIMEOUT = 300
 WORKERS = 8
 
 
@@ -58,7 +59,7 @@ class SocketInput:
 
     @contextmanager
     def watch(self):
-        """Resolve True on socket failure and False on a peer half-close."""
+        """Resolve True on socket failure or peer EOF (TCP FIN)."""
         peer_closed = self.loop.create_future()
 
         def finished(task):
@@ -66,10 +67,11 @@ class SocketInput:
                 try:
                     data = task.result()
                 except OSError:
-                    peer_closed.set_result(True)
+                    if not peer_closed.done():
+                        peer_closed.set_result(True)
                 else:
-                    if not data:
-                        peer_closed.set_result(False)
+                    if not data and not peer_closed.done():
+                        peer_closed.set_result(True)
 
         if self.pending is None:
             self.pending = asyncio.create_task(self.loop.sock_recv(self.sock, 1))
@@ -91,11 +93,21 @@ class AsyncHTTPServer:
 
     request_queue_size = 128
 
-    def __init__(self, address, app, handler, error_response, *, secure_cookie=False):
+    def __init__(
+        self,
+        address,
+        app,
+        handler,
+        error_response,
+        *,
+        secure_cookie=False,
+        trusted_proxies=(),
+    ):
         self.app = app
         self.handler = handler
         self.error_response = error_response
         self.secure_cookie = secure_cookie
+        self.trusted_proxies = tuple(trusted_proxies)
         self._lifecycle = threading.Lock()
         self._stopped = threading.Event()
         self._stopped.set()
@@ -229,8 +241,7 @@ class AsyncHTTPServer:
         try:
             while True:
                 try:
-                    async with asyncio.timeout(IO_TIMEOUT):
-                        request = await self._read(conn, stream, address)
+                    request = await self._read(conn, stream, address)
                 except h11.RemoteProtocolError as exc:
                     await self._reject(
                         conn, sock, exc.error_status_hint, "HTTP 请求格式无效"
@@ -244,7 +255,7 @@ class AsyncHTTPServer:
                 response = await self.handler(self, request)
                 if response is None:
                     return
-                async with asyncio.timeout(IO_TIMEOUT):
+                async with asyncio.timeout(BODY_TIMEOUT):
                     await self._send(
                         conn, sock, response, head=request.method == "HEAD"
                     )
@@ -260,32 +271,64 @@ class AsyncHTTPServer:
             await stream.cancel()
 
     async def _read(self, conn, stream, address):
+        loop = asyncio.get_running_loop()
         headers = Message()
         body = bytearray()
+        got_request = False
+        header_deadline = loop.time() + IO_TIMEOUT
+        body_deadline = None
         while True:
             event = conn.next_event()
             if event is h11.NEED_DATA:
-                conn.receive_data(await stream.read())
+                now = loop.time()
+                if not got_request:
+                    remaining = header_deadline - now
+                else:
+                    remaining = min(IO_TIMEOUT, body_deadline - now)
+                if remaining <= 0:
+                    raise TimeoutError()
+                async with asyncio.timeout(remaining):
+                    conn.receive_data(await stream.read())
             elif isinstance(event, h11.Request):
+                got_request = True
+                body_deadline = loop.time() + BODY_TIMEOUT
                 if len(event.target) > 8192 or not event.target.isascii():
                     raise RequestRejected(400, "HTTP 请求路径无效")
                 for name, value in event.headers:
                     headers[name.decode("ascii")] = value.decode("latin-1")
-                # The service accepts length-delimited request bodies.
-                if headers.get("Transfer-Encoding") is not None:
-                    raise RequestRejected(400, "请求大小无效")
-                if int(headers.get("Content-Length", "0")) > MAX_REQUEST_BODY:
-                    raise RequestRejected(400, "请求大小无效")
+                te_headers = headers.get_all("Transfer-Encoding", [])
+                cl_headers = headers.get_all("Content-Length", [])
+                if te_headers:
+                    if cl_headers:
+                        raise RequestRejected(400, "请求大小无效")
+                    encodings = [
+                        part.strip().lower()
+                        for header in te_headers
+                        for part in header.split(",")
+                        if part.strip()
+                    ]
+                    if encodings != ["chunked"]:
+                        raise RequestRejected(400, "请求大小无效")
+                elif cl_headers:
+                    try:
+                        content_length = int(cl_headers[0])
+                    except ValueError as exc:
+                        raise RequestRejected(400, "请求大小无效") from exc
+                    if content_length < 0 or content_length > MAX_REQUEST_BODY:
+                        raise RequestRejected(400, "请求大小无效")
                 method = event.method.decode("ascii")
                 path = event.target.decode("ascii")
                 if conn.client_is_waiting_for_100_continue:
-                    await stream.loop.sock_sendall(
-                        stream.sock,
-                        conn.send(
-                            h11.InformationalResponse(status_code=100, headers=[])
-                        ),
-                    )
+                    async with asyncio.timeout(IO_TIMEOUT):
+                        await stream.loop.sock_sendall(
+                            stream.sock,
+                            conn.send(
+                                h11.InformationalResponse(status_code=100, headers=[])
+                            ),
+                        )
             elif isinstance(event, h11.Data):
+                if len(body) + len(event.data) > MAX_REQUEST_BODY:
+                    raise RequestRejected(413, "请求体过大")
                 body.extend(event.data)
             elif isinstance(event, h11.EndOfMessage):
                 return Request(
@@ -318,12 +361,15 @@ class AsyncHTTPServer:
         )
         loop = asyncio.get_running_loop()
         packet = conn.send(event)
-        if not head:
+        no_body = head or response.status in (204, 304)
+        if not no_body:
             for offset in range(0, len(response.body), 65536):
                 chunk = response.body[offset : offset + 65536]
                 packet += conn.send(h11.Data(data=chunk))
-                await loop.sock_sendall(sock, packet)
+                async with asyncio.timeout(IO_TIMEOUT):
+                    await loop.sock_sendall(sock, packet)
                 packet = b""
         packet += conn.send(h11.EndOfMessage())
         if packet:
-            await loop.sock_sendall(sock, packet)
+            async with asyncio.timeout(IO_TIMEOUT):
+                await loop.sock_sendall(sock, packet)

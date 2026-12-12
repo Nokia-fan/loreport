@@ -10,6 +10,7 @@ from threading import RLock
 PRESENCE_TTL = 45
 AGENT_REPORT_TTL = 90
 AGENT_REPLY_TTL = 3600
+SEAT_HEALTH_TTL = 1800
 
 
 class RoomRuntime:
@@ -22,6 +23,7 @@ class RoomRuntime:
         self._presence = {}
         self._agent_reports = {}
         self._agent_replies = {}
+        self._seat_health = {}
         self._next_purge = 0
 
     def transaction(self, *, write=False):
@@ -45,7 +47,7 @@ class RoomRuntime:
         for key, expires in list(self._presence.items()):
             if expires < now:
                 del self._presence[key]
-        for bucket in (self._agent_reports, self._agent_replies):
+        for bucket in (self._agent_reports, self._agent_replies, self._seat_health):
             for key, value in list(bucket.items()):
                 if value[0] <= now:
                     del bucket[key]
@@ -61,6 +63,7 @@ class RuntimeTransaction:
         self._presence = {}
         self._agent_reports = {}
         self._agent_replies = {}
+        self._seat_health = {}
 
     @contextmanager
     def _private_guard(self):
@@ -186,8 +189,33 @@ class RuntimeTransaction:
                 {"result": result, "at": int(self._runtime.clock() * 1000), "draft": draft},
             )
 
+    def seat_health(self, rid, sid):
+        return self._agent_value(
+            self._seat_health, self._runtime._seat_health, (rid, sid)
+        )
+
+    def save_seat_health(self, rid, sid, state, *, reason="", stage=None):
+        self._require_write()
+        payload = {"state": state, "at": int(self._runtime.clock() * 1000)}
+        if reason:
+            payload["reason"] = reason
+        if stage:
+            payload["stage"] = stage
+        with self._private_guard():
+            self._seat_health[(rid, sid)] = (
+                self._runtime.monotonic() + SEAT_HEALTH_TTL,
+                payload,
+            )
+
     def commit(self):
-        if not (self._records or self._receipts or self._presence or self._agent_reports or self._agent_replies):
+        if not (
+            self._records
+            or self._receipts
+            or self._presence
+            or self._agent_reports
+            or self._agent_replies
+            or self._seat_health
+        ):
             return
         runtime = self._runtime
         with runtime._lock:
@@ -197,6 +225,7 @@ class RuntimeTransaction:
             runtime._receipts.update(self._receipts)
             runtime._agent_reports.update(self._agent_reports)
             runtime._agent_replies.update(self._agent_replies)
+            runtime._seat_health.update(self._seat_health)
             for key, expires in self._presence.items():
                 runtime._presence[key] = max(expires, runtime._presence.get(key, -1))
 
@@ -206,6 +235,7 @@ class RuntimeTransaction:
         self._presence.clear()
         self._agent_reports.clear()
         self._agent_replies.clear()
+        self._seat_health.clear()
         if self._locked:
             self._locked = False
             self._runtime._lock.release()

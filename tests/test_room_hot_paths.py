@@ -29,6 +29,7 @@ class RoomHotPathTests(unittest.TestCase):
             self.ai = ai["id"]
             ai.update(status="online", wake="free")
             state["seats"][self.ai] = ai
+            room.seen(con, state, ai)
             kp = state["seats"][self.kp]
 
             def ignore_event(text, audience=None):

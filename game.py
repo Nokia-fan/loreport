@@ -18,6 +18,12 @@ import unicodedata
 import uuid
 
 
+MAX_ROLLS = 500
+MAX_LEDGER = 500
+MAX_PENDING_REQUESTS = 200
+MAX_HISTORY_REQUESTS = 200
+
+
 def _id():
     return uuid.uuid4().hex
 
@@ -303,22 +309,53 @@ def _coc_roll(bonus):
     ]
 
 
+_ST_ENTRY = re.compile(
+    r"""
+    \s*[,，;；]?\s*
+    (?:
+        # 1) Explicit separator (:：=)
+        (?P<k1>(?:(?:\d+[^\W\d_]|[^\W\d_])[^\d\s,，;；:：=]*|(?:\d+[^\W\d_]|[^\W\d_])[^\s,，;；:：=]*\d+(?=\s*[:：=]))(?:\s+(?:(?:\d+[^\W\d_]|[^\W\d_])[^\d\s,，;；:：=]*|\d+(?=\s+[^\W\d_])))*)\s*[:：=]\s*(?P<v1>[+-]?\d+)
+        |
+        # 2a) Space-separated multi-word name (no trailing digits on intermediate words) + value
+        (?P<k2>(?:\d+[^\W\d_]|[^\W\d_])[^\d\s,，;；:：=+-]*(?:\s+(?:\d+[^\W\d_]|[^\W\d_])[^\d\s,，;；:：=+-]*)*)\s+(?P<v2>[+-]?\d+)(?![^\W\d_])
+        |
+        # 2b) Single-token name with trailing/internal digits + space + value (e.g. MK2 50)
+        (?P<k2b>(?:\d+[^\W\d_]|[^\W\d_])[^\s,，;；:：=+-]*)\s+(?P<v2b>[+-]?\d+)(?![^\W\d_])
+        |
+        # 3) Compact glued name + value (e.g. 力量60, 1环法术位3, HP12)
+        (?P<k3>(?:\d+[^\W\d_]|[^\W\d_])[^\d\s,，;；:：=+-]*?)(?P<v3>[+-]?\d+)
+    )
+    \s*[%％]?
+    """,
+    re.UNICODE | re.VERBOSE,
+)
+
+
 def _parse_st(text):
     text = _text(text, "录卡指令", 4000)
     text = re.sub(r"^\.st\s*", "", text, flags=re.I)
     result = []
-    pattern = re.compile(
-        r"\s*[,，;；]?\s*([^\W\d_][^\d\s,，;；:：=]*?)\s*[:：=]?\s*([+-]?\d+)\s*[%％]?",
-        re.UNICODE,
-    )
     pos = 0
     while pos < len(text):
-        match = pattern.match(text, pos)
+        match = _ST_ENTRY.match(text, pos)
         if not match:
             if not text[pos:].strip():
                 break
             raise ValueError("录卡格式错误，请使用 .st 力量60敏捷50 HP12")
-        result.append((match.group(1), _num(int(match.group(2)))))
+        raw_key = (
+            match.group("k1")
+            or match.group("k2")
+            or match.group("k2b")
+            or match.group("k3")
+        )
+        raw_val = (
+            match.group("v1")
+            or match.group("v2")
+            or match.group("v2b")
+            or match.group("v3")
+        )
+        key = re.sub(r"\s+", " ", raw_key.strip())
+        result.append((key, _num(int(raw_val))))
         pos = match.end()
     if not result or len(result) > 100 or any(len(key) > 80 for key, _ in result):
         raise ValueError("录卡需要 1 至 100 个数值")
@@ -395,6 +432,58 @@ _RESOURCE_KEYS = {
 }
 
 
+_HP_MAX_ALIASES = (
+    "HP_MAX",
+    "HPmax",
+    "HP MAX",
+    "最大生命值",
+    "最大生命",
+    "生命上限",
+    "生命值上限",
+    "max_hp",
+    "maxhp",
+)
+
+
+def _hp_keys(card):
+    hp_key = _resource_shortcuts(card).get("hp")
+    keys = {key.casefold(): key for key in card["core"]}
+    candidates = []
+    if hp_key:
+        candidates.extend(
+            (hp_key + "_MAX", hp_key + "max", hp_key + "上限", "最大" + hp_key)
+        )
+    candidates.extend(_HP_MAX_ALIASES)
+    max_key = next(
+        (keys[label.casefold()] for label in candidates if label.casefold() in keys),
+        None,
+    )
+    return hp_key, max_key
+
+
+def _parse_d20_expr(expression):
+    """If expression is a single d20 +/- integer modifiers, return total modifier; else None."""
+    compact = re.sub(r"\s+", "", str(expression).lower())
+    if not compact:
+        return 0
+    match = re.fullmatch(r"1?d20((?:[+-]\d+)*)", compact)
+    if not match:
+        return None
+    mod = 0
+    for term in re.findall(r"[+-]\d+", match.group(1)):
+        mod += _num(int(term), "检定修正")
+    if abs(mod) > 1000000:
+        raise ValueError("检定修正超出范围")
+    return mod
+
+
+def _hp_warning(old, new, max_hp):
+    note = ""
+    if new <= 0:
+        note += "（生命归零，请裁决）"
+    if max_hp > 0 and old - new >= max_hp / 2:
+        note += "（单次失血至少一半，请裁决）"
+    return note
 def _resource_shortcuts(card):
     keys = {key.casefold(): key for key in card["core"]}
     custom = card.get("resourceKeys", {})
@@ -570,10 +659,83 @@ def _record(room, game, card, actor, action, detail, emit):
         "detail": detail,
     }
     game["ledger"].append(entry)
-    emit(
-        "角色卡变更：" + card["name"] + " · " + action,
-        _audience(room, card.get("seat")),
-    )
+    if len(game["ledger"]) > MAX_LEDGER:
+        del game["ledger"][:-MAX_LEDGER]
+    if emit is not None:
+        emit(
+            "角色卡变更：" + card["name"] + " · " + action,
+            _audience(room, card.get("seat")),
+        )
+
+
+def _enqueue_requests(g, new_requests):
+    pending_count = sum(1 for r in g["requests"] if r["status"] == "pending")
+    if pending_count + len(new_requests) > MAX_PENDING_REQUESTS:
+        raise ValueError(
+            f"待审核角色卡申请已达上限（{MAX_PENDING_REQUESTS} 条），请先由主持处理"
+        )
+    g["requests"].extend(new_requests)
+    done = [r for r in g["requests"] if r["status"] != "pending"]
+    if len(done) > MAX_HISTORY_REQUESTS:
+        drop = set(r["id"] for r in done[:-MAX_HISTORY_REQUESTS])
+        g["requests"] = [r for r in g["requests"] if r["id"] not in drop]
+
+
+def _validate_change(card, change):
+    if not isinstance(change, dict):
+        raise ValueError("缺少变更内容")
+    kind = change.get("kind")
+    if kind == "core":
+        _text(change.get("key"), "数值名称", 80)
+        action = change.get("action", "set")
+        if action in ("set", "delta"):
+            _num(change.get("value"))
+        elif action != "half":
+            raise ValueError("未知数值操作")
+    elif kind == "st_batch":
+        entries = change.get("entries")
+        if (
+            not isinstance(entries, list)
+            or not 1 <= len(entries) <= 100
+            or any(not isinstance(item, dict) for item in entries)
+        ):
+            raise ValueError("批量录卡格式无效")
+        keys = [_text(item.get("key"), "数值名称", 80) for item in entries]
+        for item in entries:
+            _num(item.get("value"))
+        if len(set(keys)) != len(keys):
+            raise ValueError("批量录卡包含重复数值名称")
+    elif kind == "archive":
+        _text(change.get("key"), "栏目", 80)
+        if not change.get("remove"):
+            if len(str(change.get("value", ""))) > 20000:
+                raise ValueError("栏目内容过长")
+    elif kind == "item":
+        item = _text(change.get("item"), "物品名称", 120)
+        if "\n" in item or "\r" in item:
+            raise ValueError("物品名称不能换行")
+        if change.get("action") not in ("add", "remove"):
+            raise ValueError("未知物品操作")
+    elif kind == "archive_sync":
+        if not isinstance(change.get("base"), str):
+            raise ValueError("角色卡版本无效")
+        _archive_fields(change.get("archive"))
+    elif kind == "import":
+        _core_fields(change.get("core"))
+        _archive_fields(change.get("archive"))
+    elif kind == "appearance":
+        _appearance(change.get("value"))
+    elif kind == "resource_key":
+        resource = change.get("resource")
+        if not isinstance(resource, str) or resource not in _RESOURCE_KEYS:
+            raise ValueError("资源类型无效")
+        value = change.get("key", "")
+        if not isinstance(value, str) or len(value) > 80:
+            raise ValueError("资源数值名称无效")
+    elif kind == "status":
+        _status(change)
+    else:
+        raise ValueError("未知变更类型")
 
 
 def _consume_item(lines, item):
@@ -614,19 +776,49 @@ def _change(room, game, card, actor, change, emit):
             raise ValueError("数值超出范围")
         card["core"][key] = new
         note = f"{key}: {old} → {new}"
-        if key.upper() == "HP":
-            max_hp = card["core"].get("HP_MAX", card["core"].get("HPmax", 0))
-            if new <= 0:
-                note += "（生命归零，请裁决）"
-            if max_hp > 0 and old - new >= max_hp / 2:
-                note += "（单次失血至少一半，请裁决）"
+        hp_key, hp_max_key = _hp_keys(card)
+        if hp_key and key == hp_key:
+            max_hp = card["core"].get(hp_max_key, 0) if hp_max_key else 0
+            note += _hp_warning(old, new, max_hp)
+    elif kind == "st_batch":
+        entries = change.get("entries")
+        if (
+            not isinstance(entries, list)
+            or not 1 <= len(entries) <= 100
+            or any(not isinstance(item, dict) for item in entries)
+        ):
+            raise ValueError("批量录卡格式无效")
+        pairs = [
+            (_text(item.get("key"), "数值名称", 80), _num(item.get("value")))
+            for item in entries
+        ]
+        if len({k for k, _ in pairs}) != len(pairs):
+            raise ValueError("批量录卡包含重复数值名称")
+        old_core = dict(card["core"])
+        parts = []
+        for key, new in pairs:
+            card["core"][key] = new
+            parts.append(f"{key}:{new}")
+        preview = "、".join(parts[:6]) + (
+            f" 等 {len(parts)} 项" if len(parts) > 6 else ""
+        )
+        note = f"批量录卡（{preview}）"
+        hp_key, hp_max_key = _hp_keys(card)
+        if hp_key and any(k == hp_key for k, _ in pairs) and hp_key in old_core:
+            max_hp = card["core"].get(hp_max_key, 0) if hp_max_key else 0
+            note += _hp_warning(old_core[hp_key], card["core"][hp_key], max_hp)
     elif kind == "archive":
         key = _text(change.get("key"), "栏目", 80)
-        value = str(change.get("value", ""))
-        if len(value) > 20000:
-            raise ValueError("栏目内容过长")
-        card["archive"][key] = value
-        note = key + " 已更新"
+        if change.get("remove"):
+            card["archive"].pop(key, None)
+            card["shares"].pop(key, None)
+            note = key + " 已移除"
+        else:
+            value = str(change.get("value", ""))
+            if len(value) > 20000:
+                raise ValueError("栏目内容过长")
+            card["archive"][key] = value
+            note = key + " 已更新"
     elif kind == "item":
         item = _text(change.get("item"), "物品名称", 120)
         if "\n" in item or "\r" in item:
@@ -697,21 +889,30 @@ def _change(room, game, card, actor, change, emit):
 
 
 def _submit_changes(room, g, card, seat, changes, pending_message, emit):
+    for change in changes:
+        _validate_change(card, change)
     if not _gm(seat, "cards") and room.get("settings", {}).get("cardApproval", False):
-        g["requests"].extend(
+        created = [
             {
                 "id": _id(),
                 "card": card["id"],
                 "seat": seat["id"],
-                "change": change,
+                "change": copy.deepcopy(change),
                 "status": "pending",
             }
             for change in changes
-        )
+        ]
+        _enqueue_requests(g, created)
         emit(pending_message, _audience(room, seat["id"]))
-    else:
-        for change in changes:
-            _change(room, g, card, seat, change, emit)
+        return {
+            "status": "pending",
+            "pending": True,
+            "requestId": created[0]["id"],
+            "requestIds": [item["id"] for item in created],
+        }
+    for change in changes:
+        _change(room, g, card, seat, change, emit)
+    return None
 
 
 def _spawn_template(room, g, seat, data, emit):
@@ -777,12 +978,18 @@ def apply(room, seat, op, data, emit):
         mode = data.get("mode")
         if mode not in ("free", "combat"):
             raise ValueError("未知模式")
+        was_mode = g.get("mode", "free")
         g.update(mode=mode, proxy=None, reaction=None)
-        if mode == "combat" and not g["round"]:
-            g["round"] = 1
+        g.pop("resumeAfter", None)
+        if mode == "combat" and (was_mode != "combat" or not g["round"]):
+            g.update(round=1, current=None, ended=False)
+        elif mode == "free":
+            g.update(current=None, ended=False)
         emit("进入" + ("战斗轮" if mode == "combat" else "自由叙事"))
     elif op == "game.roll":
-        expr = str(data.get("expression", "1d20"))
+        raw_expr = data.get("expression")
+        explicit_expr = isinstance(raw_expr, str) and bool(raw_expr.strip())
+        expr = str(raw_expr) if explicit_expr else "1d20"
         macro = g["macros"].get(expr)
         private_macro = False
         if macro:
@@ -796,6 +1003,9 @@ def apply(room, seat, op, data, emit):
         system = data.get("system", "generic")
         if system not in ("generic", "coc", "dnd"):
             raise ValueError("未知规则")
+        if g["collecting"] and data.get("initiative") is True:
+            if sid in g.get("collectedSeats", []):
+                raise ValueError("本轮先攻收集已提交过先攻骰，不能重复掷骰")
         target = data.get("target")
         card_id = data.get("card", sid)
         attribute_value = None
@@ -807,53 +1017,90 @@ def apply(room, seat, op, data, emit):
             if key not in card["core"]:
                 raise ValueError("属性不存在")
             attribute_value = card["core"][key]
-        if system == "coc":
-            total, detail = _coc_roll(data.get("bonus", 0))
-            expr = "CoC 百分骰"
-        elif system == "dnd" and (
-            attribute_value is not None
-            or data.get("advantage", "normal") != "normal"
-            or (not macro and "modifier" in data and expr.strip().lower() in ("d20", "1d20"))
+        raw_bonus = data.get("bonus")
+        has_nonzero_bonus = False
+        if raw_bonus not in (None, "") and not (
+            isinstance(raw_bonus, str) and not raw_bonus.strip()
         ):
+            has_nonzero_bonus = _num(raw_bonus, "奖惩骰") != 0
+        expr_compact = re.sub(r"\s+", "", expr.lower())
+        dnd_chat_detail = None
+        if system == "coc":
+            if (
+                (explicit_expr or macro)
+                and expr_compact not in ("1d100", "d100")
+                and attribute_value is None
+                and target in (None, "")
+                and not has_nonzero_bonus
+            ):
+                total, detail = _dice(expr)
+            else:
+                total, detail = _coc_roll(data.get("bonus", 0))
+                expr = "CoC 百分骰"
+        elif system == "dnd":
             advantage = data.get("advantage", "normal")
             if advantage not in ("normal", "advantage", "disadvantage"):
                 raise ValueError("优势状态无效")
-            if attribute_value is None:
-                raw_modifier = data.get("modifier", 0)
+            expr_d20_mod = _parse_d20_expr(expr)
+            use_dnd_d20 = attribute_value is not None or (
+                expr_d20_mod is not None
+                and (advantage != "normal" or (not macro and "modifier" in data))
+            )
+            if use_dnd_d20:
+                raw_modifier = data.get("modifier")
                 if raw_modifier in (None, "") or (
                     isinstance(raw_modifier, str) and not raw_modifier.strip()
                 ):
-                    modifier = 0
+                    extra_mod = 0
                 else:
-                    modifier = _num(raw_modifier, "检定修正")
+                    extra_mod = _num(raw_modifier, "检定修正")
+                if attribute_value is None:
+                    modifier = (expr_d20_mod or 0) + extra_mod
+                else:
+                    mode = data.get("attributeMode", "score")
+                    if mode not in ("score", "modifier"):
+                        raise ValueError("角色数值类型无效")
+                    attr_mod = (
+                        (attribute_value - 10) // 2
+                        if mode == "score"
+                        else attribute_value
+                    )
+                    modifier = attr_mod + extra_mod
+                if abs(modifier) > 1000000:
+                    raise ValueError("检定修正超出范围")
+                if target in (None, ""):
+                    target = room.get("settings", {}).get("dndDC")
+                values = [
+                    secrets.randbelow(20) + 1
+                    for _ in range(1 if advantage == "normal" else 2)
+                ]
+                chosen = min(values) if advantage == "disadvantage" else max(values)
+                total = chosen + modifier
+                detail = [
+                    {
+                        "dice": f"{len(values)}d20",
+                        "values": values,
+                        "chosen": chosen,
+                        "modifier": modifier,
+                    }
+                ]
+                expr = {
+                    "normal": "1d20",
+                    "advantage": "优势 2d20",
+                    "disadvantage": "劣势 2d20",
+                }[advantage]
+                dnd_chat_detail = (values, chosen, modifier, advantage)
             else:
-                mode = data.get("attributeMode", "score")
-                if mode not in ("score", "modifier"):
-                    raise ValueError("角色数值类型无效")
-                modifier = (
-                    (attribute_value - 10) // 2 if mode == "score" else attribute_value
-                )
-            if target in (None, ""):
-                target = room.get("settings", {}).get("dndDC")
-            values = [
-                secrets.randbelow(20) + 1
-                for _ in range(1 if advantage == "normal" else 2)
-            ]
-            chosen = min(values) if advantage == "disadvantage" else max(values)
-            total = chosen + modifier
-            detail = [
-                {
-                    "dice": f"{len(values)}d20",
-                    "values": values,
-                    "chosen": chosen,
-                    "modifier": modifier,
-                }
-            ]
-            expr = {
-                "normal": "1d20",
-                "advantage": "优势 2d20",
-                "disadvantage": "劣势 2d20",
-            }[advantage]
+                total, detail = _dice(expr)
+                if (
+                    len(detail) >= 1
+                    and detail[0].get("dice") in ("1d20", "d20")
+                    and detail[0].get("sign") == 1
+                    and all("modifier" in d for d in detail[1:])
+                ):
+                    nat = detail[0]["values"][0]
+                    mod_sum = sum(d["modifier"] for d in detail[1:])
+                    dnd_chat_detail = ([nat], nat, mod_sum, "normal")
         else:
             total, detail = _dice(expr)
         if system != "dnd" and attribute_value is not None:
@@ -912,16 +1159,63 @@ def apply(room, seat, op, data, emit):
             else None,
         }
         g["rolls"].append(roll)
-        emit(
-            f"{seat['name']} 掷出 {expr} = {total}"
-            + (f"（{result}）" if result else ""),
-            audience,
-        )
+        if len(g["rolls"]) > MAX_ROLLS:
+            del g["rolls"][:-MAX_ROLLS]
+        if dnd_chat_detail is not None:
+            values, chosen, modifier, advantage = dnd_chat_detail
+            roll_part = (
+                f"{values[0]}/{values[1]}→{chosen}"
+                if advantage != "normal"
+                else f"d20={chosen}"
+            )
+            mod_part = f"{modifier:+d}" if modifier else ""
+            tags = []
+            if result:
+                tags.append(result)
+            if chosen == 20:
+                tags.append("自然20")
+            elif chosen == 1:
+                tags.append("自然1")
+            suffix = f"（{' · '.join(tags)}）" if tags else ""
+            emit(
+                f"{seat['name']} 掷出 {expr} [{roll_part}{mod_part}] = {total}{suffix}",
+                audience,
+            )
+        else:
+            emit(
+                f"{seat['name']} 掷出 {expr} = {total}"
+                + (f"（{result}）" if result else ""),
+                audience,
+            )
         if g["collecting"] and (data.get("initiative") is True):
+            collected = g.setdefault("collectedSeats", [])
             unit = next((u for u in g["initiative"] if u.get("seat") == sid), None)
-            if unit and (audience is None or unit["hidden"]):
+            if unit is None and audience is None:
+                own_card = next(
+                    (
+                        c
+                        for c in g["cards"].values()
+                        if not c.get("npc") and c.get("seat") == sid
+                    ),
+                    None,
+                )
+                unit = {
+                    "id": _id(),
+                    "name": own_card["name"] if own_card else seat["name"],
+                    "seat": sid,
+                    "score": total,
+                    "hidden": False,
+                    "active": True,
+                    "controller": None,
+                    "card": own_card["id"] if own_card else None,
+                }
+                g["initiative"].append(unit)
+                g["initiative"].sort(key=lambda u: u["score"], reverse=True)
+                collected.append(sid)
+            elif unit and (audience is None or unit["hidden"]):
                 unit["score"] = total
                 g["initiative"].sort(key=lambda u: u["score"], reverse=True)
+                collected.append(sid)
         if not _visible_roll(roll, seat):
             return {"accepted": True}
         return {key: roll[key] for key in ("id", "total", "result", "expression")}
@@ -945,6 +1239,7 @@ def apply(room, seat, op, data, emit):
     elif op == "game.collect":
         _require_gm(seat, "combat")
         g["collecting"] = bool(data.get("enabled"))
+        g["collectedSeats"] = []
         emit("先攻收集" + ("已开启" if g["collecting"] else "已结束"))
     elif op == "game.unit":
         _require_gm(seat, "combat")
@@ -966,11 +1261,31 @@ def apply(room, seat, op, data, emit):
             raise ValueError("代理席位不存在")
         if unit["card"] and unit["card"] not in g["cards"]:
             raise ValueError("角色卡不存在")
+        score_changed = existing is None or unit["score"] != existing["score"]
+        if (
+            existing
+            and existing.get("active", True)
+            and not unit["active"]
+            and g["current"] == existing["id"]
+        ):
+            active_before = [u for u in g["initiative"] if u["active"]]
+            cur_idx = next(
+                (i for i, u in enumerate(active_before) if u["id"] == existing["id"]),
+                -1,
+            )
+            if cur_idx >= 0:
+                g["resumeAfter"] = [u["id"] for u in active_before[cur_idx + 1 :]]
+            g.update(current=None, ended=False)
+            if g.get("proxy") and g["proxy"].get("unit") == existing["id"]:
+                g["proxy"] = None
+        elif not unit["active"] and g.get("proxy") and g["proxy"].get("unit") == uid:
+            g["proxy"] = None
         if existing:
             existing.update(unit)
         else:
             g["initiative"].append(unit)
-        g["initiative"].sort(key=lambda u: u["score"], reverse=True)
+        if score_changed:
+            g["initiative"].sort(key=lambda u: u["score"], reverse=True)
         emit(
             "先攻表已更新" if not unit["hidden"] else "隐藏先攻单位已更新",
             _gm_ids(room, "combat") if unit["hidden"] else None,
@@ -1069,17 +1384,37 @@ def apply(room, seat, op, data, emit):
             "极难成功": 4,
             "大成功": 5,
         }
-        if (
-            first["system"] == second["system"] == "coc"
-            and first["result"]
-            and second["result"]
-        ):
-            a, b = tiers[first["result"]], tiers[second["result"]]
+        if first["system"] == second["system"] == "coc":
+            if first["result"] and second["result"]:
+                a, b = tiers[first["result"]], tiers[second["result"]]
+                if a < 2 and b < 2:
+                    outcome = "双方均未成功，请主持裁决"
+                else:
+                    outcome = (
+                        "第一方胜出"
+                        if a > b
+                        else "第二方胜出"
+                        if b > a
+                        else "平局，请主持裁决"
+                    )
+            else:
+                a, b = first["total"], second["total"]
+                outcome = (
+                    "第一方胜出"
+                    if a < b
+                    else "第二方胜出"
+                    if b < a
+                    else "平局，请主持裁决"
+                )
         else:
             a, b = first["total"], second["total"]
-        outcome = (
-            "第一方胜出" if a > b else "第二方胜出" if b > a else "平局，请主持裁决"
-        )
+            outcome = (
+                "第一方胜出"
+                if a > b
+                else "第二方胜出"
+                if b > a
+                else "平局，请主持裁决"
+            )
         private = [r for r in (first, second) if r["audience"] is not None]
         audience = None
         if private:
@@ -1103,10 +1438,20 @@ def apply(room, seat, op, data, emit):
     elif op == "game.unit_remove":
         _require_gm(seat, "combat")
         u = _unit(g, data.get("id"))
-        g["initiative"].remove(u)
         if g["current"] == u["id"]:
+            active_before = [item for item in g["initiative"] if item["active"]]
+            cur_idx = next(
+                (i for i, item in enumerate(active_before) if item["id"] == u["id"]),
+                -1,
+            )
+            if cur_idx >= 0:
+                g["resumeAfter"] = [item["id"] for item in active_before[cur_idx + 1 :]]
             g["current"] = None
             g["proxy"] = None
+            g["ended"] = False
+        elif g.get("proxy") and g["proxy"].get("unit") == u["id"]:
+            g["proxy"] = None
+        g["initiative"].remove(u)
         emit("先攻单位已移除", _gm_ids(room, "combat") if u["hidden"] else None)
     elif op == "game.order":
         _require_gm(seat, "combat")
@@ -1133,8 +1478,23 @@ def apply(room, seat, op, data, emit):
         if not active:
             raise ValueError("没有可行动单位")
         current = next((i for i, u in enumerate(active) if u["id"] == g["current"]), -1)
-        next_i = (current + 1) % len(active)
-        if current >= 0 and next_i == 0:
+        wrapped = False
+        if current >= 0:
+            next_i = (current + 1) % len(active)
+            wrapped = next_i == 0
+        elif "resumeAfter" in g:
+            remaining_ids = set(g.pop("resumeAfter") or ())
+            resume_i = next(
+                (i for i, u in enumerate(active) if u["id"] in remaining_ids), None
+            )
+            if resume_i is not None:
+                next_i = resume_i
+            else:
+                next_i = 0
+                wrapped = True
+        else:
+            next_i = 0
+        if wrapped:
             g["round"] += 1
             for card in g["cards"].values():
                 for status in card["statuses"]:
@@ -1147,6 +1507,7 @@ def apply(room, seat, op, data, emit):
                                 _audience(room, card.get("seat")),
                             )
         u = active[next_i]
+        g.pop("resumeAfter", None)
         g.update(current=u["id"], reaction=None, proxy=None, ended=False)
         emit(
             f"第 {g['round']} 轮：{u['name']} 行动",
@@ -1159,10 +1520,18 @@ def apply(room, seat, op, data, emit):
         u = _unit(g, data.get("id"))
         if not u["active"]:
             raise ValueError("单位已退场")
+        g.pop("resumeAfter", None)
         g.update(current=u["id"], reaction=None, proxy=None, ended=False)
         emit(f"点名 {u['name']} 行动", _gm_ids(room, "combat") if u["hidden"] else None)
     elif op == "game.end_turn":
-        if g["mode"] != "combat" or not g["current"]:
+        if g["mode"] != "combat":
+            raise ValueError("当前没有行动单位")
+        reaction = g.get("reaction")
+        if reaction and reaction.get("seat") == sid:
+            g["reaction"] = None
+            emit(f"{seat['name']} 完成了临时响应")
+            return {"reactionEnded": True}
+        if not g["current"]:
             raise ValueError("当前没有行动单位")
         u = _unit(g, g["current"])
         if not _gm(seat, "combat") and sid not in (u.get("seat"), u.get("controller")):
@@ -1175,16 +1544,26 @@ def apply(room, seat, op, data, emit):
             _gm_ids(room, "combat") if u["hidden"] else None,
         )
     elif op == "game.reaction":
-        _require_gm(seat, "combat")
-        target = data.get("seat")
-        if target not in room["seats"]:
-            raise ValueError("席位不存在")
-        g["reaction"] = (
-            {"seat": target, "reason": str(data.get("reason", ""))[:300]}
-            if not data.get("complete")
-            else None
-        )
-        emit("临时响应已" + ("结束" if data.get("complete") else "点名"))
+        if data.get("complete"):
+            current_reaction = g.get("reaction")
+            if not _gm(seat, "combat") and (
+                not current_reaction or current_reaction.get("seat") != sid
+            ):
+                raise PermissionError("无权结束当前临时响应")
+            if data.get("seat") is not None and data.get("seat") not in room["seats"]:
+                raise ValueError("席位不存在")
+            g["reaction"] = None
+            emit("临时响应已结束")
+        else:
+            _require_gm(seat, "combat")
+            target = data.get("seat")
+            if target not in room["seats"]:
+                raise ValueError("席位不存在")
+            g["reaction"] = {
+                "seat": target,
+                "reason": str(data.get("reason", ""))[:300],
+            }
+            emit("临时响应已点名")
     elif op == "game.proxy":
         uid = data.get("id")
         if uid is None:
@@ -1224,6 +1603,41 @@ def apply(room, seat, op, data, emit):
         }
         g["cards"][key] = card
         _record(room, g, card, seat, "创建角色卡", {}, emit)
+    elif op == "game.card_rename":
+        card = _card(g, data.get("card", sid))
+        if not _read_card(seat, card):
+            raise PermissionError("无权修改角色卡")
+        new_name = _text(data.get("name"), "角色名", 100)
+        old_name = card["name"]
+        card["name"] = new_name
+        _record(
+            room,
+            g,
+            card,
+            seat,
+            f"角色改名：{old_name} → {new_name}",
+            {"kind": "card_rename", "from": old_name, "to": new_name},
+            emit,
+        )
+        return {"card": card["id"], "name": new_name}
+    elif op == "game.card_delete":
+        card = _card(g, data.get("card", sid))
+        if not _read_card(seat, card):
+            raise PermissionError("无权删除角色卡")
+        cid = card["id"]
+        name = card["name"]
+        owner_seat = card.get("seat")
+        del g["cards"][cid]
+        g["requests"] = [
+            r
+            for r in g["requests"]
+            if not (r["card"] == cid and r["status"] == "pending")
+        ]
+        for unit in g["initiative"]:
+            if unit.get("card") == cid:
+                unit["card"] = None
+        emit(f"角色卡已删除：{name}", _audience(room, owner_seat))
+        return {"deleted": cid}
     elif op == "game.card_visibility":
         _require_gm(seat, "cards")
         card = _card(g, data.get("card"))
@@ -1235,11 +1649,12 @@ def apply(room, seat, op, data, emit):
         card = _card(g, data.get("card", sid))
         if not _read_card(seat, card):
             raise PermissionError("无权修改角色卡")
-        changes = [
-            {"kind": "core", "key": key, "value": value}
-            for key, value in _parse_st(data.get("text"))
-        ]
-        _submit_changes(room, g, card, seat, changes, "批量录卡待审核", emit)
+        pairs = _parse_st(data.get("text"))
+        change = {
+            "kind": "st_batch",
+            "entries": [{"key": key, "value": value} for key, value in pairs],
+        }
+        return _submit_changes(room, g, card, seat, [change], "批量录卡待审核", emit)
     elif op == "game.card_sync":
         card = _card(g, data.get("card", sid))
         if not _read_card(seat, card):
@@ -1251,14 +1666,13 @@ def apply(room, seat, op, data, emit):
             "base": data["base"],
             "archive": _archive_fields(data.get("archive")),
         }
-        _submit_changes(room, g, card, seat, [change], "角色卡同步待审核", emit)
+        return _submit_changes(room, g, card, seat, [change], "角色卡同步待审核", emit)
     elif op in ("game.change", "game.request"):
         card = _card(g, data.get("card", sid))
         if not _read_card(seat, card):
             raise PermissionError("无权修改角色卡")
         change = data.get("change")
-        if not isinstance(change, dict):
-            raise ValueError("缺少变更内容")
+        _validate_change(card, change)
         if op == "game.request" or (
             not _gm(seat, "cards")
             and room.get("settings", {}).get("cardApproval", False)
@@ -1270,20 +1684,76 @@ def apply(room, seat, op, data, emit):
                 "change": copy.deepcopy(change),
                 "status": "pending",
             }
-            g["requests"].append(request)
+            _enqueue_requests(g, [request])
             emit("角色卡变更待审核", _audience(room, sid))
+            return {"status": "pending", "pending": True, "requestId": request["id"]}
         else:
             _change(room, g, card, seat, change, emit)
     elif op == "game.review":
         _require_gm(seat, "cards")
+        approve = data.get("approve")
+        if type(approve) is not bool:
+            raise ValueError("审批标识无效")
+        if data.get("all") is True or "ids" in data:
+            if data.get("all") is True:
+                targets = [r for r in g["requests"] if r["status"] == "pending"]
+                if not targets:
+                    raise ValueError("没有待处理的角色卡申请")
+            else:
+                ids = data.get("ids")
+                if (
+                    not isinstance(ids, list)
+                    or not 1 <= len(ids) <= MAX_PENDING_REQUESTS
+                    or any(not isinstance(x, str) for x in ids)
+                    or len(set(ids)) != len(ids)
+                ):
+                    raise ValueError("请选择有效的待审核申请列表")
+                by_id = {r["id"]: r for r in g["requests"]}
+                targets = []
+                for rid in ids:
+                    req = by_id.get(rid)
+                    if not req or req["status"] != "pending":
+                        raise ValueError("申请不存在或已处理")
+                    targets.append(req)
+            processed = []
+            failed = []
+            for req in targets:
+                if approve:
+                    try:
+                        _change(
+                            room,
+                            g,
+                            _card(g, req["card"]),
+                            seat,
+                            req["change"],
+                            None,
+                        )
+                    except (ValueError, PermissionError) as exc:
+                        failed.append({"id": req["id"], "error": str(exc)})
+                        continue
+                req["status"] = "approved" if approve else "rejected"
+                processed.append(req)
+            if not processed and failed:
+                raise ValueError(failed[0]["error"])
+            if processed:
+                suffix = f"（{len(failed)} 条失败）" if failed else ""
+                emit(
+                    f"已批量{'通过' if approve else '拒绝'} {len(processed)} 条角色卡申请{suffix}",
+                    _audience(room, *(r["seat"] for r in processed)),
+                )
+            return {
+                "processed": len(processed),
+                "ids": [r["id"] for r in processed],
+                "failed": failed,
+            }
         request = next((r for r in g["requests"] if r["id"] == data.get("id")), None)
         if not request or request["status"] != "pending":
             raise ValueError("申请不存在或已处理")
-        if data.get("approve"):
+        if approve:
             _change(room, g, _card(g, request["card"]), seat, request["change"], emit)
-        request["status"] = "approved" if data.get("approve") else "rejected"
+        request["status"] = "approved" if approve else "rejected"
         emit(
-            "角色卡申请已" + ("通过" if data.get("approve") else "拒绝"),
+            "角色卡申请已" + ("通过" if approve else "拒绝"),
             _audience(room, request["seat"]),
         )
     elif op == "game.share":
@@ -1306,7 +1776,7 @@ def apply(room, seat, op, data, emit):
             raise PermissionError("无权导入角色卡")
         source = _text(data.get("text"), "角色卡文本", 30000)
         change = _parse_import(source)
-        _submit_changes(room, g, card, seat, [change], "角色卡导入待审核", emit)
+        return _submit_changes(room, g, card, seat, [change], "角色卡导入待审核", emit)
     elif op == "game.settle":
         card = _card(g, data.get("card", sid))
         if not _read_card(seat, card):
@@ -1333,17 +1803,20 @@ def apply(room, seat, op, data, emit):
             "cardApproval", False
         ):
             request_id = _id()
-            g["requests"].append(
-                {
-                    "id": request_id,
-                    "card": card["id"],
-                    "seat": sid,
-                    "change": change,
-                    "status": "pending",
-                }
+            _enqueue_requests(
+                g,
+                [
+                    {
+                        "id": request_id,
+                        "card": card["id"],
+                        "seat": sid,
+                        "change": change,
+                        "status": "pending",
+                    }
+                ],
             )
             emit("骰点结算待审核", _audience(room, sid))
-            return {"status": "pending", "requestId": request_id}
+            return {"status": "pending", "pending": True, "requestId": request_id}
         else:
             before = card["core"].get(resource, 0)
             _change(room, g, card, seat, change, emit)
@@ -1403,14 +1876,13 @@ def project(room, seat):
                 if sid in card["shares"].get(k, [])
             }
             if not card["npc"]:
+                hp_key, hp_max_key = _hp_keys(card)
+                hp = card["core"].get(hp_key) if hp_key else None
+                maximum = card["core"].get(hp_max_key) if hp_max_key else None
                 if room.get("settings", {}).get("teamHP", "fuzzy") == "exact":
-                    result["hp"] = card["core"].get("HP")
-                    result["hpMax"] = card["core"].get(
-                        "HP_MAX", card["core"].get("HPmax")
-                    )
+                    result["hp"] = hp
+                    result["hpMax"] = maximum
                 else:
-                    hp = card["core"].get("HP")
-                    maximum = card["core"].get("HP_MAX", card["core"].get("HPmax"))
                     if hp is not None and maximum and maximum > 0:
                         result["condition"] = (
                             "濒死"
@@ -1435,10 +1907,12 @@ def project(room, seat):
                 "appearance": "更新公开外貌",
                 "archive": "修改档案",
                 "archive_sync": "同步档案",
+                "card_rename": "角色改名",
                 "core": "修改数值",
                 "import": "导入角色卡",
                 "item": "更新背包",
                 "resource_key": "更新资源快捷键",
+                "st_batch": "批量录卡",
                 "status": "更新状态",
             }
             ledger.append(
