@@ -139,6 +139,9 @@ def shared_persona(server, memory, target, registry, home, restore, *, reset_mem
         location = str(memory.shared.root)
     elif len(registered) == 1:
         if reset_memory and not Path(registered[0]).is_dir():
+            bindings = registry.get("bindings")
+            if isinstance(bindings, dict):
+                bindings.pop(registered[0], None)
             location = home / ".byoh-personas" / key
             memory.shared = client.SharedPersona(location, key)
             return False
@@ -188,6 +191,7 @@ def seat_files(
     )
 
     with contextlib.ExitStack() as stack:
+        created_dir = False
         if not memory.root.is_dir():
             if not reset_memory and (existing or use_restore or not target["fresh"]):
                 raise client.BridgeError(missing)
@@ -196,6 +200,7 @@ def seat_files(
             private_directory(memory.root.parent)
             try:
                 memory.root.mkdir(mode=0o700)
+                created_dir = True
             except FileExistsError:
                 # Another installer could have prepared the default directory.
                 pass
@@ -208,12 +213,36 @@ def seat_files(
         with client.directory_lock(registry_root, wait=5):
             registry = client.load_json(registry_file, {})
             registered = registry.get("paths", {}).get(key)
-            if reset_memory and registered and not Path(registered).is_dir():
+            registered_path = Path(registered).resolve() if registered else None
+            stale_registered = bool(
+                reset_memory
+                and not use_restore
+                and registered_path is not None
+                and (
+                    not registered_path.is_dir()
+                    or (created_dir and registered_path == memory.root)
+                    or (
+                        registered_path == memory.root
+                        and not memory.matches(target)
+                        and not any(
+                            (memory.root / f).exists()
+                            for f in ("persona.json", "campaign.json", "sync.json")
+                        )
+                    )
+                )
+            )
+            if stale_registered:
                 registry.get("paths", {}).pop(key, None)
                 bindings = registry.get("bindings")
                 if isinstance(bindings, dict):
                     for path_key in [
-                        p for p, b in bindings.items() if b == claim and not Path(p).is_dir()
+                        p
+                        for p, b in bindings.items()
+                        if b == claim
+                        and (
+                            not Path(p).is_dir()
+                            or Path(p).resolve() == memory.root
+                        )
                     ]:
                         bindings.pop(path_key, None)
                 registered = None
@@ -292,6 +321,7 @@ class Worker:
         self.restore = restore
         self.persona_dir = persona_dir
         self.reset_memory = bool(reset_memory)
+        self._reset_target = None
         self.policy = client.HostPolicy({})
         self.lock = threading.RLock()
         self.state_changed = threading.Condition(self.lock)
@@ -459,6 +489,12 @@ class Worker:
         return True
 
     def attach(self, target):
+        target_key = (target["room"], target["seat"])
+        allow_reset = self.reset_memory and (
+            self._reset_target is None or self._reset_target == target_key
+        )
+        if allow_reset and self._reset_target is None:
+            self._reset_target = target_key
         with contextlib.ExitStack() as stack:
             memory, adapter, pending = stack.enter_context(
                 seat_files(
@@ -469,10 +505,10 @@ class Worker:
                     self.restore,
                     self.persona_dir,
                     self.policy,
-                    reset_memory=self.reset_memory,
+                    reset_memory=allow_reset,
                 )
             )
-            if self.reset_memory and pending is not None:
+            if allow_reset and pending is not None:
                 result = self.server.enter_agent(
                     self.token, target, memory.manifest(), reset_memory=True
                 )
@@ -497,6 +533,9 @@ class Worker:
             client.prune_job_cache(memory, [])
             if pending is not None:
                 client.remove_file(pending)
+            if self.reset_memory:
+                self.reset_memory = False
+                self._reset_target = None
             self.resources = stack.pop_all()
             self.route = (memory, adapter)
 

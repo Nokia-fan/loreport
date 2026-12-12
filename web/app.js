@@ -553,33 +553,47 @@ async function enterRoom(id) {
         leaving = true;
         pollController?.abort();
       }
+      const recoverLeaveError = async (err) => {
+        if (!isLeave || epoch !== roomEpoch) throw err;
+        if (err instanceof ApiError && (err.status === 403 || err.status === 404)) {
+          try {
+            await api(roomPath(id), { signal: controller.signal });
+            if (epoch === roomEpoch) {
+              leaving = false;
+              wakePoll();
+            }
+          } catch (probeErr) {
+            if (
+              probeErr instanceof ApiError &&
+              (probeErr.status === 403 || probeErr.status === 404)
+            ) {
+              return { left: true };
+            }
+            if (epoch === roomEpoch && !(probeErr instanceof ApiError && probeErr.status === 401)) {
+              leaving = false;
+              wakePoll();
+            }
+            if (probeErr instanceof ApiError && probeErr.status === 401) {
+              throw probeErr;
+            }
+          }
+        } else if (!(err instanceof ApiError && err.status === 401)) {
+          leaving = false;
+          wakePoll();
+        }
+        throw err;
+      };
       try {
         return await post(`${roomPath(id)}/action`, body);
       } catch (error) {
         // A failed transport may have reached the server; reuse the same id once.
         if (error instanceof ApiError || epoch !== roomEpoch) {
-          if (
-            isLeave &&
-            epoch === roomEpoch &&
-            !(error instanceof ApiError && (error.status === 401 || error.status === 403 || error.status === 404))
-          ) {
-            leaving = false;
-            wakePoll();
-          }
-          throw error;
+          return await recoverLeaveError(error);
         }
         try {
           return await post(`${roomPath(id)}/action`, body);
         } catch (retryError) {
-          if (
-            isLeave &&
-            epoch === roomEpoch &&
-            !(retryError instanceof ApiError && (retryError.status === 401 || retryError.status === 403 || retryError.status === 404))
-          ) {
-            leaving = false;
-            wakePoll();
-          }
-          throw retryError;
+          return await recoverLeaveError(retryError);
         }
       }
     };

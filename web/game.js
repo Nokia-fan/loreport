@@ -1816,21 +1816,36 @@ export function renderGame(container, ctx) {
       const nodes = [];
       if (gmCards && writable && pendingItems.length > 0) {
         const bulkBar = el("div", null, "game-pending-bulk");
+        const notifyBulkReview = (res, approve, fallbackCount) => {
+          const verb = approve ? "通过" : "驳回";
+          const processed = Number(res?.processed ?? 0);
+          const failed = Array.isArray(res?.failed) ? res.failed : [];
+          if (failed.length) {
+            const detail = failed[0]?.error ? `（${failed[0].error}）` : "";
+            notify?.(
+              processed > 0
+                ? `已${verb} ${processed} 条，${failed.length} 条失败${detail}`
+                : `批量${verb}失败：${failed[0]?.error || `${failed.length} 条未处理`}`,
+              "error",
+            );
+          } else {
+            notify?.(
+              `已批量${verb} ${processed || fallbackCount} 条待审核变更。`,
+              approve ? "success" : "info",
+            );
+          }
+        };
         add(
           bulkBar,
           button("全部通过", async () => {
-            await run("review", {
-              ids: pendingItems.map((r) => r.id),
-              approve: true,
-            });
-            notify?.("已全部通过待审核变更。", "success");
+            const ids = pendingItems.map((r) => r.id);
+            const res = await run("review", { ids, approve: true });
+            notifyBulkReview(res, true, ids.length);
           }),
           button("全部驳回", async () => {
-            await run("review", {
-              ids: pendingItems.map((r) => r.id),
-              approve: false,
-            });
-            notify?.("已全部驳回待审核变更。", "info");
+            const ids = pendingItems.map((r) => r.id);
+            const res = await run("review", { ids, approve: false });
+            notifyBulkReview(res, false, ids.length);
           }),
         );
         nodes.push(bulkBar);

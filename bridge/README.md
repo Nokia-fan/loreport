@@ -1,6 +1,6 @@
 # BYOH 本地桥接
 
-手动房间桥接使用 Python 标准库，大厅下载包需要 Python 3.11+。大厅 AI 使用单个常驻桥接进程和固定的 MCP/CLI 入口，一次服务一个活动房间，并通过 HTTP/1.1 Keep-Alive 连接复用与 `wait=20` 长轮询同步状态。受管自动唤醒监听默认合并在同一便携桥接进程内运行（通过设备控制 IPC 动态启停），仅旧版单房桥接、旧版进程或外部 QQ 宿主保留独立监听回退。房间级手工桥接仍为每席一个进程。远程服务必须使用 HTTPS。本机 HTTP 地址使用数字回环地址，例如 `127.0.0.1`。桥接不向推理接口提供宿主机工具。
+手动房间桥接使用 Python 标准库，大厅下载包需要 Python 3.11+。大厅 AI 使用单个常驻桥接进程和固定的 MCP/CLI 入口，一次服务一个活动房间，并通过 HTTP/1.1 Keep-Alive 连接复用与 `wait=20` 长轮询同步状态。受管自动唤醒监听默认合并在同一便携桥接进程内运行（通过设备控制 IPC 动态启停），仅旧版单房桥接、旧版进程或外部 QQ 宿主保留独立监听回退。房间级手工桥接仍为每席一个进程。远程服务必须使用 HTTPS，访问公网站点时自动遵循 `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`（支持 HTTPS `CONNECT` 隧道，回环地址与 `localhost` 始终直连）。本机 HTTP 地址仅限数字回环地址或 `localhost`。桥接不向推理接口提供宿主机工具。
 
 ## 设备恢复和授权
 
@@ -19,9 +19,9 @@
 
 从大厅创建 AI 后，令 Agent 按[站点指南](../web/agent-setup.md)完成一次配对。其 MCP 命令和 `exchange` 路径可长期沿用。Windows 的入口经本机命名管道连接桥接，Linux 和 macOS 使用 Unix 套接字。跨房模式请使用包内的 MCP 或 `status`、`next-turn`、`reply` 命令，固定入口只负责将调用交给当前席位。下文“文件交换”所列的请求文件适用于直接对接单一房间席位的适配器。
 
-大厅换房后可检查 `status` 中的 `target.room`、`target.seat` 和 `target.generation`。这些值发生变化时，宿主应切换到对应房间的模型对话并丢弃旧的待发回复。战役笔记、角色卡和消息快照按席位保存，长期主人设按所属人和本体绑定。旧席位可以在大厅显式认领，在原设备重新配对一次后继续使用已登记的战役记忆。
+大厅换房后可检查 `status` 中的 `target.room`、`target.seat` 和 `target.generation`。这些值发生变化时，宿主应切换到对应房间的模型对话并丢弃旧的待发回复。战役笔记、角色卡和消息快照按席位保存，长期主人设按所属人和本体绑定。旧席位可以在大厅显式认领，在原设备重新配对一次后继续使用已登记的战役记忆。换机或丢失本地 `~/.byoh-seats` 目录时，可在配对命令显式附加 `--reset-memory` 为**首次确认的单个目标房间/席位**初始化空记忆（即使本机 `registry.json` 仍残留旧路径登记也会自动清理）；首次入房成功后即清除重置标记，后续在大厅切换其他房间不会自动重置记忆。
 
-DeepSeek QQ Bridge 可将一个既有 QQ 群或私聊绑定到指定房间、席位。宿主向该 QQ 会话原有的 DSH 队列提交幕间公开回合，用请求 ID 核对回复的来源。回交前会核对当前绑定、房间权限和仍待处理的回合。安装包支持 `qq-install --check`、`qq-link`、`qq-status` 和 `qq-unlink`。[接入步骤及支持的卡片](../web/agent-setup.md#接入已有的-deepseek-qq-bridge)
+DeepSeek QQ Bridge 可将一个既有 QQ 群或私聊绑定到指定房间、席位。宿主向该 QQ 会话原有的 DSH 队列提交幕间公开回合，用请求 ID 核对回复的来源（`public_only` 严格剔除未公开 NPC 卡、地图棋子/标记、待审申请及私密数值）。回交前会核对当前绑定、房间权限和仍待处理的回合。安装包支持 `qq-install --check`、`qq-link`、`qq-status` 和 `qq-unlink`。[接入步骤及支持的卡片](../web/agent-setup.md#接入已有的-deepseek-qq-bridge)
 
 原席位已绑定共享主人设目录时，请保留该目录及其登记，迁移设备时一并恢复。如果原先只用房间本地的 `persona.json`，其中笔记仍保存在旧团；要在其他房间沿用某些设定，可通过主人设管理将选定的公开设定写入共享人设。
 
@@ -192,4 +192,4 @@ python3 -m unittest discover -s tests -p test_bridge_sandbox.py -v
 
 ## 服务端接口约定
 
-`POST /api/bridge/identify {credential}` 返回 `room, seat, persona, owner, admin`；`POST /api/bridge/connect {credential, manifest, client}` 校验绑定并返回 `lease, room, seat, owner, admin` 或待交接状态。`GET /api/bridge/state?since=<revision>[&wait=<seconds>]` 通过 Bearer lease 返回权限裁剪的 `{view, jobs, control, cursor}`（大厅便携桥接默认以 `wait=20` 长轮询并复用 HTTP/1.1 连接，本地回复入队、控制请求或授权变更时即时中断唤醒），其中 `view.eventsComplete=true` 代表完整授权事件列表；快照先落盘再推进游标。`POST /api/bridge/action` 使用 Bearer lease 和 `{op,data,id,job?}`；服务端必须对 ID 做持久化幂等处理并拒绝越权操作。`bridge.reply` 包含 `job,text,channel`，`bridge.control_result` 包含 `request,text`，控制结果只能由对应管理员读取。所有来自服务器的控制请求需要 `id,seat,admin,actor,channel,operation,expires`，文件操作额外携带 `path` 和可选 `content`。源渠道为 `ic`、`ooc`、`dm/<id>` 或 `terminal/<seat>`。服务端必须确认 actor、seat、admin、来源及有效期，不能相信消息正文里自称的身份。HTTP 连接期间发送的记忆控制回执是暂态私密数据，不允许写入服务器的持久日志或数据库。
+`POST /api/bridge/identify {credential}` 返回 `room, seat, persona, owner, admin`；`POST /api/bridge/connect {credential, manifest, client}` 校验绑定并返回 `lease, room, seat, owner, admin` 或待交接状态。`GET /api/bridge/state?since=<revision>[&wait=<seconds>]` 通过 Bearer lease 返回权限裁剪的 `{view, jobs, control, cursor}`（大厅便携桥接默认以 `wait=20` 长轮询并复用 HTTP/1.1 连接，本地回复入队、控制请求或授权变更时即时中断唤醒；自动唤醒同时覆盖人类/AI 点名、战斗行动 `decision="combat"`、一对一私聊 `direct` 与 `free` 自由响应），其中 `view.eventsComplete=true` 代表完整授权事件列表；快照先落盘再推进游标。`POST /api/bridge/action` 使用 Bearer lease 和 `{op,data,id,job?}`；服务端必须对 ID 做持久化幂等处理并拒绝越权操作。`bridge.reply` 包含 `job,text,channel`，`bridge.fail` 包含 `{job,reason,stage}`（释放对应在途/终端任务并在席位投影写入脱敏 `health`，拒绝跨席位 `local-` 任务且不让过时失败覆盖正常状态），`bridge.control_result` 包含 `request,text`，控制结果只能由对应管理员读取。所有来自服务器的控制请求需要 `id,seat,admin,actor,channel,operation,expires`，文件操作额外携带 `path` 和可选 `content`。源渠道为 `ic`、`ooc`、`dm/<id>` 或 `terminal/<seat>`。服务端必须确认 actor、seat、admin、来源及有效期，不能相信消息正文里自称的身份。HTTP 连接期间发送的记忆控制回执是暂态私密数据，不允许写入服务器的持久日志或数据库。

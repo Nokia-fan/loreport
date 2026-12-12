@@ -5,6 +5,7 @@ import io
 import json
 import os
 import queue
+import shutil
 import tempfile
 import threading
 import time
@@ -1704,6 +1705,134 @@ class BlindReviewBridgeP2Tests(unittest.TestCase):
                     release_late_ok.set()
                     worker_thread.join(timeout=5)
             self.assertEqual(thread_errors, [])
+
+    def test_reset_memory_is_single_target_and_recovers_stale_default_registry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / "home"
+            agent_root = home / ".byoh-agents" / "agent-1"
+            home.mkdir(parents=True)
+            agent_root.mkdir(parents=True)
+            srv = Mock()
+            srv.origin = "http://127.0.0.1:8765"
+
+            target_a = {
+                "room": "room-A",
+                "seat": "seat-A",
+                "owner": "owner-1",
+                "persona": "persona-1",
+                "admin": "owner-1",
+                "fresh": False,
+                "generation": 1,
+                "accessRevision": 1,
+            }
+            target_b = {
+                "room": "room-B",
+                "seat": "seat-B",
+                "owner": "owner-1",
+                "persona": "persona-1",
+                "admin": "owner-1",
+                "fresh": False,
+                "generation": 2,
+                "accessRevision": 1,
+            }
+
+            # 1. P2-5: registry.json still records the default memory dir AND a missing persona dir
+            #    after those directories were deleted from disk -> seat_files(..., reset_memory=True)
+            #    cleans stale entries and initializes cleanly instead of failing with Memory restore required.
+            reg_root = home / ".byoh"
+            reg_root.mkdir(parents=True)
+            key_a = client.registry_identity(srv, target_a)
+            pkey = client.shared_persona_key(srv, target_a)
+            default_mem_a = (home / ".byoh-seats" / key_a / "memory").resolve()
+            stale_persona = (root / "deleted-persona").resolve()
+            client.atomic_json(
+                reg_root / "registry.json",
+                {
+                    "paths": {key_a: str(default_mem_a)},
+                    "bindings": {
+                        str(default_mem_a): {"identity": key_a, "kind": "memory"},
+                        str(stale_persona): {"identity": pkey, "kind": "persona"},
+                    },
+                },
+            )
+            with portable.seat_files(
+                srv,
+                target_a,
+                home,
+                agent_root,
+                None,
+                None,
+                client.HostPolicy({}),
+                reset_memory=True,
+            ) as (mem, _adapter, pending):
+                self.assertTrue(mem.matches(target_a))
+                self.assertIsNotNone(pending)
+                self.assertTrue(pending.is_file())
+                reg_after = client.load_json(reg_root / "registry.json")
+                persona_bindings = [
+                    p
+                    for p, b in reg_after.get("bindings", {}).items()
+                    if b == {"identity": pkey, "kind": "persona"}
+                ]
+                self.assertEqual(len(persona_bindings), 1)
+                self.assertNotIn(str(stale_persona), persona_bindings)
+
+            # 2. P1-3: Worker --reset-memory only applies to the first confirmed (room, seat)
+            #    and is cleared after successful attach so a later room switch cannot wipe Room B!
+            shutil.rmtree(default_mem_a)
+            enter_calls = []
+
+            def fake_enter(_token, target, _manifest, *, reset_memory=False):
+                enter_calls.append((target["room"], target["seat"], reset_memory))
+                return {**target, "state": "ready", "lease": "lease-" + target["room"]}
+
+            srv.enter_agent.side_effect = fake_enter
+            worker = portable.Worker(
+                srv,
+                {"owner": "owner-1", "persona": "persona-1"},
+                "at1_" + "a" * 43,
+                home,
+                agent_root,
+                None,
+                None,
+                reset_memory=True,
+            )
+            worker.attach(target_a)
+            try:
+                self.assertEqual(enter_calls, [("room-A", "seat-A", True)])
+                self.assertFalse(worker.reset_memory)
+                self.assertIsNone(worker._reset_target)
+            finally:
+                worker.detach()
+
+            # Switching to Room B (fresh=False, missing local memory) MUST NOT auto-reset!
+            with self.assertRaisesRegex(client.BridgeError, "Memory restore required"):
+                worker.attach(target_b)
+            self.assertEqual(enter_calls, [("room-A", "seat-A", True)])
+
+            # 3. Even if initial attach to Room A fails transiently before succeeding,
+            #    switching to Room B before Room A completes MUST NOT auto-reset Room B.
+            shutil.rmtree(default_mem_a)
+            srv2 = Mock()
+            srv2.origin = "http://127.0.0.1:8765"
+            srv2.enter_agent.side_effect = client.BridgeError("transient network error")
+            worker2 = portable.Worker(
+                srv2,
+                {"owner": "owner-1", "persona": "persona-1"},
+                "at1_" + "b" * 43,
+                home,
+                agent_root,
+                None,
+                None,
+                reset_memory=True,
+            )
+            with self.assertRaisesRegex(client.BridgeError, "transient network error"):
+                worker2.attach(target_a)
+            self.assertTrue(worker2.reset_memory)
+            self.assertEqual(worker2._reset_target, ("room-A", "seat-A"))
+            with self.assertRaisesRegex(client.BridgeError, "Memory restore required"):
+                worker2.attach(target_b)
 
 
 if __name__ == "__main__":

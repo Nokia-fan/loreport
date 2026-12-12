@@ -1059,17 +1059,20 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
                 "div",
                 { class: "status-chips" },
                 bagLines.map((line) => {
-                  const baseName = line.replace(/^\s*[-*•]\s*/, "").replace(/\s*[:：×xX]\s*\d+\s*$/, "").trim() || line;
+                  const stackMatch = line.match(/^\s*(?:[-*•]\s*)?(.+?)\s*[:：×xX]\s*[0-9]{1,7}\s*$/);
+                  const stackName = stackMatch ? stackMatch[1].trim() : "";
+                  const itemToRemove = stackName || line;
+                  const displayName = stackName || line.replace(/^\s*[-*•]\s*/, "").trim() || line;
                   const rmItemBtn = canEdit
                     ? el("button", {
                         type: "button",
                         class: "btn-ghost btn-xs",
                         style: { padding: "0 3px" },
-                        title: `消耗或移除 ${baseName}`,
+                        title: `消耗或移除 ${displayName}`,
                         onClick: () => runGuarded(rmItemBtn, async () => {
                           try {
-                            const res = await act("game.change", { card: card.id, change: { kind: "item", action: "remove", item: baseName } });
-                            notifyChangeOutcome(res, `已消耗/移除「${baseName}」`);
+                            const res = await act("game.change", { card: card.id, change: { kind: "item", action: "remove", item: itemToRemove } });
+                            notifyChangeOutcome(res, `已消耗/移除「${displayName}」`);
                           } catch (err) {
                             toast(err.message || "移除物品失败", "error");
                           }
@@ -1151,9 +1154,25 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
           const runBulk = async (approve) => {
             if (approveAllBtn.disabled || rejectAllBtn.disabled) return;
             approveAllBtn.disabled = rejectAllBtn.disabled = true;
+            const targetIds = pending.map((r) => r.id);
+            const verb = approve ? "通过" : "驳回";
             try {
-              await act("game.review", { all: true, approve });
-              toast(approve ? `已批量通过 ${pending.length} 条改卡申请` : `已批量驳回 ${pending.length} 条改卡申请`, approve ? "ok" : "info");
+              const res = await act("game.review", { ids: targetIds, approve });
+              const processed = Number(res?.processed ?? 0);
+              const failed = Array.isArray(res?.failed) ? res.failed : [];
+              if (failed.length) {
+                const detail = failed[0]?.error ? `（${failed[0].error}）` : "";
+                toast(
+                  processed > 0
+                    ? `已${verb} ${processed} 条，${failed.length} 条失败${detail}`
+                    : `批量${verb}失败：${failed[0]?.error || `${failed.length} 条未处理`}`,
+                  processed > 0 ? "warn" : "error"
+                );
+                if (approveAllBtn.isConnected) approveAllBtn.disabled = false;
+                if (rejectAllBtn.isConnected) rejectAllBtn.disabled = false;
+              } else {
+                toast(`已批量${verb} ${processed || targetIds.length} 条改卡申请`, approve ? "ok" : "info");
+              }
             } catch (err) {
               toast(err.message || "批量审批失败", "error");
               if (approveAllBtn.isConnected) approveAllBtn.disabled = false;

@@ -2,9 +2,9 @@
 
 **接手位置**　当前位于仓库根目录。这是一个多人联机跑团工作台，人类和 AI 都能担任 KP 或 PL。Python 服务管理房间、骰点与持久化数据，浏览器呈现当前席位获准看到的内容，AI 通过独立的本地 Harness 接入。
 
-## 当前交接点 · 2026-12-12（全栈跑团体验缺陷修复与三轮独立复审收口）
+## 当前交接点 · 2026-12-12（全栈跑团体验缺陷修复、三轮复审与 PR #8 审查收口）
 
-基于 `main`（`d6c9ede`）新建分支 `fix/gameplay-ux-audit`，本轮未合并至 `main`、未推送远端、未部署。共覆盖后端引擎与公网反代、AI 桥接与多宿主记忆投影、V3/V2/经典版三端前端与大厅 AI 管理，并完成三轮独立复审与全量回归验收。
+基于 `main`（`d6c9ede`）新建分支 `fix/gameplay-ux-audit` 并已开启 PR #8（未合并至 `main`、未部署）。共覆盖后端引擎与公网反代、AI 桥接与多宿主记忆投影、V3/V2/经典版三端前端与大厅 AI 管理，完成三轮独立复审、PR #8 审查意见全部修复及全量回归验收。
 
 - **后端、公网反代与规则引擎**（`async_http.py`、`server.py`、`room.py`、`room_runtime.py`、`scheduler.py`、`game.py`、`scenes.py`、`agent_accounts.py`、`loreport_cli/context.py`、`Dockerfile`）　加固流式/分块请求体 413 截断与连接关闭、头/体超时与 EOF 感知、`X-Forwarded-For` 右向左可信反代校验、Cookie 解析与 `SameSite=Lax`、`_origin_matches_host` 及 `accessRevision` 精确缩窄；`/maps/` 按观察者与迷雾生成 `image_etag` 并使用 `Cache-Control: private, no-cache`。修复私聊历史 ACL 与 `_ai_online` 在线态判定；新增 `bridge.fail` 席位健康态上报、结构化 `ai.wake` 与频道校验、战斗 `resumeAfter`/`game.reaction` 完成信号/`game.review` 批量审批、`game.card_rename`/`game.card_delete`、`invite.rotate`、`room.leave`、`seat.remove`、`scene.fog_reset` 及 `POST /api/agents/<id>/reset-seat`；统一 CoC/D&D 掷骰与 `.st` 录卡解析，并在 `loreport_cli/context.py` 同步注册新操作。
 - **AI 桥接、多宿主与记忆投影**（`bridge/*.py`、`integrations/mcp_stdio.py`、`integrations/deepseek_qq/host.mjs`、`web/agent-setup.md`）　补齐战斗状态、角色卡与待审变更（`game.requests.change`）及场景投影，保持私聊与场外隔离，约束 `resetMemory` 仅作用于首次新建记忆；补全 `bridge.fail` 失败回传、`wake.reason` 大厅诊断与 HTTP 代理回环直连/`CONNECT` TLS 隧道；Windows 下 `codex.cmd` 直接解析 `node.exe` 与入口脚本以消除 `cmd.exe` 命令注入风险；剥离模型 `<think>` 思考块及空可选字段，完善 DSH 与 `deepseek_qq` 失败回执及并发超时隔离。
@@ -19,11 +19,16 @@
    - *桥接*：`bridge/wake_transports._read_reply()` 非 JSON 回落改为已剥离思考块的 `candidate` 防止 `<think>` 泄露（P2-2）；`bridge/dsh.py` 与 `bridge/wake.py` 透传 `verify=force`（兼容旧 worker 降级）并将未提交前异常统一走 `listener.fail()` 避免席位挂死 `thinking`（P2-3）；`bridge/agent_setup.py` 为 `dsh_stage` 引入按请求私有队列与状态锁消除超时串扰与并发重入（P2-4）。
    - *前端*：`web/v2/js/sheet-panel.js` 与 `web/game.js` 正确处理 `card_delete`/`card_rename` 待审回执、原子 `archive.remove` 删除栏目与审批摘要并核验 NPC `public` 徽章切换（P1-1 / P2-1 / P2-6）；`web/v2/js/dice-panel.js` 放宽多加减项 d20 优劣势正则（P1-5）；集成阶段新增三端 `room.leave` 前置中止长轮询修复（`web/app.js`、`web/v2/js/api.js`、`web/v2/js/room.js`、`web/v3/table.js`）。
 
+4. **PR #8 独立审查收口（6.3astra 3 P1 + 7 P2 + 文档同步）**：
+   - *P1*：V2/V3 批量审批改传显式可见 `ids`（避免 `{all:true}` 误批并发到达的 `card_delete` 等申请）（`web/v2/js/sheet-panel.js`）；响应方经 `game.end_turn` 或 `game.reaction {complete:true}` 结束临时响应后自动恢复被打断 AI 的战斗回合（含忙碌 `handoff` 顺延，且不误唤醒 AI 裁判）（`room.py`、`scheduler.py`）；`--reset-memory` 绑定首个确认的目标 `(room, seat)` 并在首次成功入房后清除，防止后续换房静默清空其他房间记忆（`bridge/portable.py`）。
+   - *P2*：`_remove_seat` 仅在实际变更当前行动单位或反应/代理状态时触发 `scheduler.combat_changed`，移除非当前席位不再取消当前 AI 战斗回合，移除响应席位时自动恢复被打断 AI（`room.py`）；`bridge/portable.py` 修复 `registry.json` 残留默认记忆/人设路径时 `--reset-memory` 仍报 `Memory restore required` 的竞态；`game.py` 收紧 `_ST_SINGLE_KEY` 并逐段剥离混写 `.st`（如 `.st 力量60敏捷:50 HP12`）防止粘连误解析；V2/V3 与经典版批量审批如实展示 `processed` 与 `failed` 计数及首条失败原因（`web/v2/js/sheet-panel.js`、`web/game.js`）；三端 `room.leave` 在丢响应重试收到 `403`/`404` 时探测房间成员资格，已离房则干净返回大厅（`web/v2/js/room.js`、`web/v3/table.js`、`web/app.js`）；V2 多标签登录收到 `BroadcastChannel("loreport-account")` 变更前先卸载当前 Auth 视图再重路由（`web/v2/js/main.js`）；V2 快捷背包移除非堆叠项保留原行文本（如 `- Torch`），避免误删裸 `Torch` 或后端报未找到（`web/v2/js/sheet-panel.js`）。
+   - *文档与回归*：同步更新 `docs/frontend-api.md`、`bridge/README.md`、`web/agent-setup.md`，在 `tests/test_audit_backend.py` 与 `tests/test_audit_bridge.py` 新增 5 项覆盖全部分支的回归测试。
+
 **最终验证证据**
 
-- **静态与打包**：`git diff --check main...HEAD` 通过；Python 3.14 `python -W error::SyntaxWarning -m compileall -q .` 0 警告；Python 3.11 全部变动 `.py` 的 `py_compile` 与全部变动 `.js`/`.mjs` 的 `node --check` 全部通过；`server.agent_download()` `.pyz` 站点包（154,257 字节）20 项 CRC 校验通过、18 份磁盘源码逐字节一致；已运行 `codegraph sync`。
-- **单元测试**：Python 3.11 + OpenSSL + `PYTHONUTF8=1` 执行 `py -3.11 -W default -B -m unittest discover -s tests`，共 **533 项，525 通过、8 项按环境跳过、0 失败、0 `ResourceWarning`**；`node --test integrations/deepseek_qq/host.test.mjs` **22/22 通过**。
-- **浏览器实测**：真实 Chrome 逐一通过全部 **12/12 套 Playwright 验收脚本**（`admin_browser_acceptance`、`agent_onboarding_browser`、`browser_acceptance`、`frontend_render_acceptance`、`hosts_browser`、`lobby_agents_browser`、`persona_browser`、`rules_review_acceptance`、`seat_map_review_acceptance`、`v2_browser_acceptance`、`v2_review_acceptance`、`v3_browser_acceptance`，0 失败）；另执行内存态真实 Chrome 烟雾验证，覆盖 5 项新操作 UI（V3/V2/经典版 `invite.rotate`、V3/经典版 `scene.fog_reset`、V3/经典版 `seat.remove`、V3/V2/经典版 `room.leave`、大厅 `POST /api/agents/<id>/reset-seat`）、NPC `public` 徽章与单按钮切换，以及 `archive.remove`/`card_rename`/`card_delete` 审批摘要，15/15 断言通过且 0 console/page errors。
+- **静态与打包**：`git diff --check main...HEAD` 通过；Python 3.14 `python -W error::SyntaxWarning -m compileall -q .` 0 警告；Python 3.11 全部变动 `.py` 的 `py_compile` 与全部变动 `.js`/`.mjs` 的 `node --check` 全部通过；`server.agent_download()` `.pyz` 站点包（154,506 字节）20 项 CRC 校验通过、18 份磁盘源码逐字节一致；已运行 `codegraph sync`。
+- **单元测试**：Python 3.11 + OpenSSL + `PYTHONUTF8=1` 执行 `py -3.11 -W default -B -m unittest discover -s tests`，共 **538 项，530 通过、8 项按环境跳过、0 失败、0 `ResourceWarning`**；`node --test integrations/deepseek_qq/host.test.mjs` **22/22 通过**。
+- **浏览器实测**：真实 Chrome 逐一通过全部 **12/12 套 Playwright 验收脚本**（`admin_browser_acceptance`、`agent_onboarding_browser`、`browser_acceptance`、`frontend_render_acceptance`、`hosts_browser`、`lobby_agents_browser`、`persona_browser`、`rules_review_acceptance`、`seat_map_review_acceptance`、`v2_browser_acceptance`、`v2_review_acceptance`、`v3_browser_acceptance`，0 失败）；另执行专项真实 Chrome 复现，验证 V2 多标签自动登录切换、V2/经典版批量审批防并发误批与部分失败提示、V2 快捷移除 `- Torch` 保留裸 `Torch` 以及 V2/V3/经典版退房丢响应 `403` 重试恢复，7/7 断言全部通过且 0 console/page errors。
 
 ## 上一交接点 · 2026-12-12
 

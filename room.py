@@ -829,9 +829,17 @@ class Commands:
                 g.get("ended"),
                 g.get("reaction"),
             )
+            before_reaction = before[4]
+            after_reaction = after[4]
+            reaction_completed = (
+                bool(before_reaction)
+                and after_reaction is None
+                and after[0] == "combat"
+                and not after[3]
+            )
             if before != after:
                 scheduler.combat_changed(room)
-            if op == "game.end_turn":
+            if op == "game.end_turn" and not reaction_completed:
                 host = next(
                     (
                         agent
@@ -856,13 +864,17 @@ class Commands:
                             "text": "行动已结束，请主持裁决并调度下一位。",
                         },
                     )
-            if before != after and op in (
-                "game.next",
-                "game.focus",
-                "game.reaction",
-                "game.advance",
-                "game.mode",
-                "game.start",
+            if before != after and (
+                op
+                in (
+                    "game.next",
+                    "game.focus",
+                    "game.reaction",
+                    "game.advance",
+                    "game.mode",
+                    "game.start",
+                )
+                or (op == "game.end_turn" and reaction_completed)
             ):
                 g = room.get("game", {})
                 unit = next(
@@ -879,17 +891,27 @@ class Commands:
                     and room["seats"][sid]["kind"] == "ai"
                     and _ai_online(con, room["id"], room["seats"][sid])
                 ):
+                    from_reaction = (
+                        reaction_completed
+                        and isinstance(before_reaction, dict)
+                        and before_reaction.get("seat") == s["id"]
+                    )
                     scheduler.wake_turn(
                         room,
                         s,
                         sid,
                         {
                             "channel": "ic",
-                            "text": "主持人点名，请按当前回合或反应行动",
+                            "text": (
+                                "临时响应已结束，请继续当前回合行动"
+                                if reaction_completed
+                                else "主持人点名，请按当前回合或反应行动"
+                            ),
                             "seat": s["id"],
                             "speakerId": s["owner"] if human(s) else s["id"],
                             "id": uid(),
                         },
+                        from_reaction=from_reaction,
                     )
             return res or {}
         if op.startswith("scene."):
@@ -1287,23 +1309,29 @@ class Commands:
                 ]
 
         combat_dirty = False
+        reaction_cleared = False
         if "game" in r:
             g = r["game"]
+            current_unit_id = g.get("current")
             if (g.get("reaction") or {}).get("seat") == sid:
                 g["reaction"] = None
                 combat_dirty = True
+                reaction_cleared = True
             if (g.get("proxy") or {}).get("seat") == sid:
                 g["proxy"] = None
                 combat_dirty = True
-            if g.get("current") == sid:
+            if current_unit_id == sid:
                 combat_dirty = True
             for unit in g.get("initiative", []):
+                is_current_unit = unit.get("id") == current_unit_id
                 if unit.get("seat") == sid:
                     unit["seat"] = None
-                    combat_dirty = True
+                    if is_current_unit:
+                        combat_dirty = True
                 if unit.get("controller") == sid:
                     unit["controller"] = None
-                    combat_dirty = True
+                    if is_current_unit:
+                        combat_dirty = True
             for card in g.get("cards", {}).values():
                 shares = card.get("shares")
                 if isinstance(shares, dict):
@@ -1321,6 +1349,53 @@ class Commands:
                 ]
         if combat_dirty:
             scheduler.combat_changed(r)
+            if (
+                reaction_cleared
+                and "game" in r
+                and r["game"].get("mode") == "combat"
+                and not r["game"].get("ended")
+                and r["game"].get("current")
+            ):
+                g = r["game"]
+                unit = next(
+                    (
+                        u
+                        for u in g.get("initiative", [])
+                        if u.get("id") == g.get("current")
+                    ),
+                    {},
+                )
+                target_sid = unit.get("controller") or unit.get("seat")
+                if (
+                    target_sid in r["seats"]
+                    and r["seats"][target_sid]["kind"] == "ai"
+                    and _ai_online(con, r["id"], r["seats"][target_sid])
+                ):
+                    actor = r["seats"].get(self.seat["id"])
+                    if actor is None:
+                        actor = next(
+                            (
+                                seat_obj
+                                for seat_obj in r["seats"].values()
+                                if seat_obj.get("role") == "kp"
+                            ),
+                            self.seat,
+                        )
+                    scheduler.wake_turn(
+                        r,
+                        actor,
+                        target_sid,
+                        {
+                            "channel": "ic",
+                            "text": "临时响应已结束，请继续当前回合行动",
+                            "seat": actor["id"],
+                            "speakerId": (
+                                actor["owner"] if human(actor) else actor["id"]
+                            ),
+                            "id": uid(),
+                        },
+                        from_reaction=True,
+                    )
 
     def membership(self, op, d):
         r, s = self.room, self.seat

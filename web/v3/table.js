@@ -164,7 +164,21 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
       if (!isLeave) poller.poke();
       return response;
     } catch (err) {
-      if (isLeave && current() && !(err?.status === 401 || err?.status === 403 || err?.status === 404)) {
+      if (isLeave && current() && (err?.status === 403 || err?.status === 404)) {
+        try {
+          await api.getRoomSnapshot(roomId);
+          if (current()) poller.start();
+        } catch (probeErr) {
+          if (probeErr?.status === 403 || probeErr?.status === 404) {
+            return { left: true };
+          }
+          if (probeErr?.status === 401 && current() && typeof onAuthInvalid === "function") {
+            onAuthInvalid(probeErr);
+            throw probeErr;
+          }
+          if (current()) poller.start();
+        }
+      } else if (isLeave && current() && err?.status !== 401) {
         poller.start();
       }
       if (err?.status === 401 && current() && typeof onAuthInvalid === "function") {

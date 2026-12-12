@@ -116,7 +116,22 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
       }
       return res;
     } catch (err) {
-      if (isLeave && poller && !destroyed && !(err && (err.status === 401 || err.status === 403 || err.status === 404))) {
+      if (isLeave && err && (err.status === 403 || err.status === 404)) {
+        try {
+          await api.getRoomSnapshot(roomId);
+          if (poller && !destroyed) poller.start();
+        } catch (probeErr) {
+          if (probeErr && (probeErr.status === 403 || probeErr.status === 404)) {
+            return { left: true };
+          }
+          if (probeErr && probeErr.status === 401 && typeof onAuthInvalid === "function") {
+            toast(probeErr.message || "登录已过期，请重新登录", "error");
+            onAuthInvalid();
+            throw probeErr;
+          }
+          if (poller && !destroyed) poller.start();
+        }
+      } else if (isLeave && poller && !destroyed && !(err && err.status === 401)) {
         poller.start();
       }
       if (err && err.status === 401 && typeof onAuthInvalid === "function") {

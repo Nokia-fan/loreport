@@ -425,7 +425,7 @@ def _wake(room, seat_id, event, manual, reason):
     return job["id"]
 
 
-def _wake_combat(room, actor, seat_id, event, kind):
+def _wake_combat(room, actor, seat_id, event, kind, *, from_reaction=False):
     human = actor.get("kind") == "human"
     event = dict(event, speakerId=actor["owner"] if human else actor["id"])
     identifier = _wake(room, seat_id, event, manual=human, reason="turn")
@@ -444,6 +444,7 @@ def _wake_combat(room, actor, seat_id, event, kind):
                     "kind": kind,
                     "turn": copy.deepcopy(_turn(room)),
                     "event": copy.deepcopy(event),
+                    "fromReaction": bool(from_reaction),
                 }
                 return None
     return None
@@ -456,21 +457,31 @@ def _release_handoff(room, work):
     event = handoff["event"]
     actor = room["seats"].get(event["seat"])
     if actor:
-        wake = wake_referee if handoff["kind"] == "referee" else wake_turn
-        wake(room, actor, work["seat"], event)
+        if handoff["kind"] == "referee":
+            wake_referee(room, actor, work["seat"], event)
+        else:
+            wake_turn(
+                room,
+                actor,
+                work["seat"],
+                event,
+                from_reaction=bool(handoff.get("fromReaction")),
+            )
 
 
-def wake_turn(room, actor, seat_id, event):
+def wake_turn(room, actor, seat_id, event, *, from_reaction=False):
     import room as rooms
 
     if (
-        not rooms.can(actor, "combat")
+        not (rooms.can(actor, "combat") or from_reaction)
         or _turn_seat(combat_state(room)) != seat_id
         or event.get("channel") != "ic"
         or event.get("seat") != actor["id"]
     ):
         return None
-    return _wake_combat(room, actor, seat_id, event, "turn")
+    return _wake_combat(
+        room, actor, seat_id, event, "turn", from_reaction=from_reaction
+    )
 
 
 def wake_referee(room, actor, seat_id, event):

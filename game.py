@@ -320,7 +320,7 @@ _ST_KEY_WORD = re.compile(
     re.UNICODE,
 )
 _ST_SINGLE_KEY = re.compile(
-    r"(?:\d+[^\W\d_]|[^\W\d_])(?:[^\s,，;；:：=%％+-]|[+-](?=[^\s,，;；:：=%％+-]))*",
+    r"(?:\d+[^\W\d_]|[^\W\d_])(?:[^\d\s,，;；:：=%％+-]|[+-](?=[^\d\s,，;；:：=%％+-]))*(?:-\d+)?",
     re.UNICODE,
 )
 _ST_GLUED_PART = re.compile(
@@ -421,13 +421,14 @@ def _parse_st(text):
             if i < n and tokens[i][0] == "pct":
                 i += 1
             continue
-        pos = 0
-        while pos < len(tok):
-            m = _ST_GLUED_PART.match(tok, pos)
-            if not m:
-                raise ValueError(bad)
-            result.append((m.group("k"), _num(int(m.group("v")))))
-            pos = m.end()
+        m = _ST_GLUED_PART.match(tok)
+        if not m:
+            raise ValueError(bad)
+        result.append((m.group("k"), _num(int(m.group("v")))))
+        rest = tok[m.end() :]
+        if rest:
+            tokens[i] = ("chunk", rest)
+            continue
         i += 1
         if i < n and tokens[i][0] == "pct":
             i += 1

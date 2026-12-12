@@ -1412,6 +1412,80 @@ class SchedulerRoomAndAgentAuditTests(unittest.TestCase):
             ):
                 scheduler._clean(st)
 
+    def test_reaction_complete_via_end_turn_and_reaction_resumes_interrupted_ai_turn(self):
+        bot_a, lease_a = self._connect_legacy_ai(self.kp, "BotA", role="pl")
+        ref_kp, lease_ref = self._connect_legacy_ai(self.kp, "RefKP", role="kp")
+        pl_seat = self.pl.api(f"/api/rooms/{self.rid}")["me"]["id"]
+
+        self.kp.action(self.rid, "game.mode", {"mode": "combat"})
+        self.kp.action(self.rid, "game.unit", {"id": "uA", "name": "BotA", "seat": bot_a, "score": 20})
+        self.kp.action(self.rid, "game.unit", {"id": "uB", "name": "Alice", "seat": pl_seat, "score": 10})
+        self.kp.action(self.rid, "game.next", {})
+        self.assertEqual(len(self.kp.api("/api/bridge/state", token=lease_a)["jobs"]), 1)
+
+        # Path 1: player completes reaction via game.end_turn -> resumes BotA, does NOT wake RefKP.
+        self.kp.action(self.rid, "game.reaction", {"seat": pl_seat, "reason": "闪避检定"})
+        self.assertEqual(self.kp.api("/api/bridge/state", token=lease_a)["jobs"], [])
+        self.pl.action(self.rid, "game.end_turn", {})
+        self.assertEqual(self.kp.api("/api/bridge/state", token=lease_ref)["jobs"], [])
+        resumed_1 = self.kp.api("/api/bridge/state", token=lease_a)["jobs"]
+        self.assertEqual(len(resumed_1), 1)
+        self.assertEqual(resumed_1[0]["decision"], "combat")
+        self.assertEqual(resumed_1[0]["wakeReason"], "turn")
+
+        # Path 2: player completes reaction via game.reaction {complete: true} -> also resumes BotA.
+        self.kp.action(self.rid, "game.reaction", {"seat": pl_seat, "reason": "借机攻击"})
+        self.assertEqual(self.kp.api("/api/bridge/state", token=lease_a)["jobs"], [])
+        self.pl.action(self.rid, "game.reaction", {"complete": True})
+        resumed_2 = self.kp.api("/api/bridge/state", token=lease_a)["jobs"]
+        self.assertEqual(len(resumed_2), 1)
+        self.assertEqual(resumed_2[0]["decision"], "combat")
+
+        # Path 3: if BotA is busy replying in OOC when reaction ends, deferred handoff still wakes BotA.
+        self.kp.action(self.rid, "game.reaction", {"seat": pl_seat, "reason": "临时反击"})
+        ooc = self.kp.action(self.rid, "ai.wake", {"seat": bot_a, "channel": "ooc"})
+        self.assertTrue(ooc["woken"])
+        self.pl.action(self.rid, "game.end_turn", {})
+        self.kp.api(
+            "/api/bridge/action",
+            {"id": uid(), "op": "bridge.reply", "data": {"job": ooc["job"], "text": "OOC完毕"}},
+            token=lease_a,
+        )
+        resumed_3 = self.kp.api("/api/bridge/state", token=lease_a)["jobs"]
+        self.assertEqual(len(resumed_3), 1)
+        self.assertEqual(resumed_3[0]["channel"], "ic")
+        self.assertEqual(resumed_3[0]["decision"], "combat")
+
+    def test_remove_non_current_seat_preserves_ai_combat_turn_and_removing_reactor_resumes_ai(self):
+        bot_a, lease_a = self._connect_legacy_ai(self.kp, "BotA", role="pl")
+        pl_seat = self.pl.api(f"/api/rooms/{self.rid}")["me"]["id"]
+        bob = Player(self.origin)
+        bob.api("/api/register", {"name": "BobLeave", "password": "audit-password-1"})
+        bob.api("/api/join", {"invite": self.kp.api(f"/api/rooms/{self.rid}")["invite"]})
+        bob_seat = bob.api(f"/api/rooms/{self.rid}")["me"]["id"]
+
+        self.kp.action(self.rid, "game.mode", {"mode": "combat"})
+        self.kp.action(self.rid, "game.unit", {"id": "uA", "name": "BotA", "seat": bot_a, "score": 20})
+        self.kp.action(self.rid, "game.unit", {"id": "uB", "name": "Alice", "seat": pl_seat, "score": 10})
+        self.kp.action(self.rid, "game.unit", {"id": "uC", "name": "Bob", "seat": bob_seat, "score": 5})
+        self.kp.action(self.rid, "game.next", {})
+        initial_jobs = self.kp.api("/api/bridge/state", token=lease_a)["jobs"]
+        self.assertEqual(len(initial_jobs), 1)
+        active_job_id = initial_jobs[0]["id"]
+
+        # Removing non-current Bob MUST NOT cancel BotA's active combat job!
+        self.kp.action(self.rid, "seat.remove", {"seat": bob_seat})
+        after_non_current = self.kp.api("/api/bridge/state", token=lease_a)["jobs"]
+        self.assertEqual([j["id"] for j in after_non_current], [active_job_id])
+
+        # Opening reaction for Alice cancels BotA; Alice leaving clears reaction and re-wakes BotA!
+        self.kp.action(self.rid, "game.reaction", {"seat": pl_seat, "reason": "濒死豁免"})
+        self.assertEqual(self.kp.api("/api/bridge/state", token=lease_a)["jobs"], [])
+        self.pl.action(self.rid, "room.leave", {})
+        resumed = self.kp.api("/api/bridge/state", token=lease_a)["jobs"]
+        self.assertEqual(len(resumed), 1)
+        self.assertEqual(resumed[0]["decision"], "combat")
+
 
 class GameAndScenesAuditTests(unittest.TestCase):
     def setUp(self):
@@ -1970,6 +2044,88 @@ class GameAndScenesAuditTests(unittest.TestCase):
                 {"scene": board_sid, "id": "stale-note", "visibility": ["ghost"]},
                 lambda text, audience=None: self.events.append((text, audience)),
             )
+
+    def test_mixed_format_st_commands_do_not_swallow_adjacent_pairs(self):
+        self.act(self.kp, "card_create", {"id": "st-mix", "seat": "a", "name": "混合录入卡"})
+        for cmd, expected in (
+            (".st 力量60敏捷:50 HP12", [("力量", 60), ("敏捷", 50), ("HP", 12)]),
+            (".st 力量60敏捷 50 HP12", [("力量", 60), ("敏捷", 50), ("HP", 12)]),
+            (".st 力量60敏捷50 HP12", [("力量", 60), ("敏捷", 50), ("HP", 12)]),
+            (".st 力量60敏捷 之魂 50", [("力量", 60), ("敏捷 之魂", 50)]),
+            (".st HP-2敏捷:50", [("HP", -2), ("敏捷", 50)]),
+            (".st 力量60 1环法术位:3", [("力量", 60), ("1环法术位", 3)]),
+            (".st MK-2 40", [("MK-2", 40)]),
+            (".st First-Aid 50", [("First-Aid", 50)]),
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(game._parse_st(cmd[4:]), expected)
+
+        # End-to-end game.st persists the clean mixed-format attributes onto the card.
+        self.act(self.a, "st", {"card": "st-mix", "text": ".st 力量60敏捷:50 HP12"})
+        card = self.room["game"]["cards"]["st-mix"]
+        self.assertEqual(card["core"]["力量"], 60)
+        self.assertEqual(card["core"]["敏捷"], 50)
+        self.assertEqual(card["core"]["HP"], 12)
+        self.assertNotIn("力量60敏捷", card["core"])
+
+    def test_bulk_review_explicit_ids_partial_failure_and_bulleted_item_remove(self):
+        self.room["settings"]["cardApproval"] = True
+        self.act(
+            self.kp,
+            "card_create",
+            {"id": "bag-card", "seat": "a", "name": "背包测试卡"},
+        )
+        self.act(
+            self.kp,
+            "change",
+            {
+                "card": "bag-card",
+                "change": {
+                    "kind": "archive",
+                    "key": "背包",
+                    "value": "- Torch\nTorch\nPotion",
+                },
+            },
+        )
+        r1 = self.act(
+            self.a,
+            "change",
+            {"card": "bag-card", "change": {"kind": "item", "action": "remove", "item": "Potion"}},
+        )["requestId"]
+        r2 = self.act(
+            self.a,
+            "change",
+            {"card": "bag-card", "change": {"kind": "item", "action": "remove", "item": "Potion"}},
+        )["requestId"]
+        r_del = self.act(self.a, "card_delete", {"card": "bag-card"})["requestId"]
+
+        # Reviewing explicit visible IDs ignores concurrently arrived card_delete and reports partial failure!
+        res = self.act(self.kp, "review", {"ids": [r1, r2], "approve": True})
+        self.assertEqual(res["processed"], 1)
+        self.assertEqual(res["ids"], [r1])
+        self.assertEqual(len(res["failed"]), 1)
+        self.assertEqual(res["failed"][0]["id"], r2)
+        self.assertIn("背包中没有该物品", res["failed"][0]["error"])
+        self.assertIn("bag-card", self.room["game"]["cards"])
+        pending_ids = [
+            req["id"]
+            for req in self.room["game"]["requests"]
+            if req["status"] == "pending"
+        ]
+        self.assertEqual(pending_ids, [r2, r_del])
+
+        # Stale / unknown IDs are rejected explicitly.
+        with self.assertRaises(ValueError):
+            self.act(self.kp, "review", {"ids": ["nonexistent-req"], "approve": True})
+
+        # Exact bulleted item removal removes `- Torch` without touching bare `Torch`!
+        self.room["settings"]["cardApproval"] = False
+        self.act(
+            self.a,
+            "change",
+            {"card": "bag-card", "change": {"kind": "item", "action": "remove", "item": "- Torch"}},
+        )
+        self.assertEqual(self.room["game"]["cards"]["bag-card"]["archive"]["背包"], "Torch")
 
 
 if __name__ == "__main__":

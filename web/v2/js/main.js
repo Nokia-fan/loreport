@@ -222,11 +222,12 @@ async function syncAccountFromOtherTab() {
   if (gen !== routeGen) return;
   const nextUserId = state.user?.id || null;
   if (prevUserId === nextUserId) return;
+  unmountCurrentView();
+  state.activeRoomId = null;
   if (!state.user) {
     enterAuth();
     return;
   }
-  state.activeRoomId = null;
   await routeFromLocation();
 }
 

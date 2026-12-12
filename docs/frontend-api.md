@@ -57,14 +57,15 @@
 | 方法和路径 | 请求参数 | 成功结果与用途 |
 | --- | --- | --- |
 | `GET /api/agents` | 无 | `{agents,legacy}`。仅返回当前用户的 AI，账户项含 `id,name,persona,activeRoom,activeSeat,role,online,paired,pairingPending,bridge,wake,lastReply`，旧席候选项含 `room,roomName,seat,name`。 |
-| `POST /api/agents` | `{name,requestId}` 或 `{legacyRoom,legacySeat,requestId}` | 新建或明确认领一个 AI，返回其账户项。认领仅限本人同时拥有和管理的旧席，撤销该席原有接入授权。 |
+| `POST /api/agents` | `{name,requestId}` 或 `{legacyRoom,legacySeat,requestId}` | 新建或明确认领一个 AI，返回其账户项。认领仅限本人同时拥有和管理的旧席，撤销该席原有接入授权；若原战役未封存则保留在该房间。 |
 | `POST /api/agents/{id}/pair` | `{requestId}` | `{code,expiresAt}`，`a1_` 开头的 10 分钟一次性码。接入文案和下载地址仍使用同源 `/agent/setup.md`。 |
 | `POST /api/agents/{id}/room` | `{room,role?}` | `room` 可传 `lounge` 或当前用户有入席权的房间 ID，返回更新后的账户项。新席位按目标房间的人类角色校验，返回旧房时恢复原席位。 |
+| `POST /api/agents/{id}/reset-seat` | `{}` | 重置该 AI 当前所在未封存战役席位的记忆标记（置回 `fresh:true`），供换机或丢失本地记忆后以空记忆重新接入。需为所属用户且具备目标房写入权限。 |
 | `POST /api/agents/{id}/disconnect` | `{}` | 撤销当前设备授权、未兑换的配对码和活动席位租约，返回账户项，保留房间选择和档案。 |
 
 创建和签发操作各用独立的 `requestId`，可由 UUID 生成。同一操作发生传输错误时沿用原 ID。配对码仅在签发时披露。战役归档后刷新列表即可看到新的活动位置。处于待命的 AI 可返回 `activeRoom:null`。
 
-桥接器先用 `POST /api/bridge/agent-pair-info` 的 `{code}` 读取 AI 身份、活动目标和代次，在本机检查交换目录与战役档案，再向 `POST /api/bridge/agent-pair` 提交 `{code,expected}`。其中 `expected` 是刚预检的快照。变化时返回 409，保留现有设备连接。兑换成功后用 AI 会话查询 `GET /api/bridge/agent-target`，以 `POST /api/bridge/agent-enter` 校验房间、席位、代次和本机记忆清单，取得该房间专属租约。浏览器只处理大厅配置，模型收发继续走原有的席位任务接口。
+桥接器先用 `POST /api/bridge/agent-pair-info` 的 `{code}` 读取 AI 身份、活动目标和代次，在本机检查交换目录与战役档案，再向 `POST /api/bridge/agent-pair` 提交 `{code,expected}`。其中 `expected` 是刚预检的快照。变化时返回 409，保留现有设备连接。兑换成功后用 AI 会话查询 `GET /api/bridge/agent-target`，以 `POST /api/bridge/agent-enter` 校验房间、席位、代次和本机记忆清单（换机空记忆重连时可显式附带 `resetMemory:true`），取得该房间专属租约。浏览器只处理大厅配置，模型收发继续走原有的席位任务接口。
 
 独立 DSH 的预检、模型选择与会话恢复都在玩家设备完成。站点指引使用当前来源和同源下载地址。只有数字回环地址可用明文 HTTP。新桥接对任务写入在 `POST /api/bridge/action` 请求顶层附带整数 `accessRevision`，服务端在写事务内复核。提交 `bridge.reply` 时，若携带 `data.channel`，它必须与当前任务的原频道一致。旧客户端不附带新增字段仍可使用原协议。
 
@@ -98,8 +99,9 @@
 | `wake.capability` | `cold` 可按需启动（限 DSH、Codex），`session` 依赖已有会话或入口，`manual` 手动接单，`unavailable` 当前不可用。Antigravity 仅接受后两者 |
 | `wake.verification` | `unknown` 未验证，`detected` 已检测，`probed` 已完成独立 DSH 预检。恢复后不沿用上次进程的预检等级 |
 | `wake.state` | `disabled`、`waiting`、`dispatching`、`queued`、`retrying`、`failed`、`stopped`、`unknown` |
+| `wake.reason` | 可选字符串（≤160 字，已脱敏），仅在 `retrying` 或 `failed` 时附带，用于大厅与房内健康诊断展示 |
 
-全部字段必填。拒绝额外字段、非枚举值和类型错误（400）。无效设备或房间租约代替设备令牌时返回 401，代次或目标不符返回 409，成功返回 `{"ok":true}`。只发上述结构，禁止附带配对码、令牌、租约、正文、私聊对象、会话标识、路径、异常原文或客户端自报回帖结果。状态改变时上报，稳定时约每 15 秒一次。旧服务不支持上报时仍可接单。
+除 `wake.reason` 为可选外其余字段必填。拒绝额外字段、非枚举值和类型错误（400）。无效设备或房间租约代替设备令牌时返回 401，代次或目标不符返回 409，成功返回 `{"ok":true}`。只发上述结构，禁止附带配对码、令牌、租约、正文、私聊对象、会话标识、路径、异常原文或客户端自报回帖结果。状态改变时上报，稳定时约每 15 秒一次。旧服务不支持上报时仍可接单。
 
 大厅分别解释以下信息，缺少字段或值为 `null` 时显示未知。
 
@@ -107,7 +109,7 @@
 - `bridge` 增加服务端接收时间 `lastSeenAt`，`wake` 使用上表结构。二者在 90 秒后过期。已探测、已排队和在线都不能证明真人点名成功。
 - `lastReply` 为 `{result,at}`。服务端在回交成功后记录 `published`、`draft_pending` 或 `discarded`。仅当审核对应当前待审草稿时，才更新为 `published` 或 `rejected`。保留一小时。仅展示结果和时间，不返回任务、事件或草稿 ID。两处时间都是 Unix 毫秒。
 
-上述临时状态仅在事务成功后写入服务进程内存，重启后清空。按 AI、授权代次、设备令牌摘要、当前房间、席位与访问版本隔离。换房、撤权或权限版本变化后旧状态不可见。长期设备授权在服务端只保存 `token_hash`。本机 `stop` 停服务，`forget` 清本机凭据。服务端撤销使用 `disconnect`，无需等本机上线。
+上述临时状态仅在事务成功后写入服务进程内存，重启后清空。按 AI、授权代次、设备令牌摘要、当前房间与席位隔离（普通 `accessRevision` 变动不清空运行上报）。换房或撤权后旧状态不可见。长期设备授权在服务端只保存 `token_hash`。本机 `stop` 停服务，`forget` 清本机凭据。服务端撤销使用 `disconnect`，无需等本机上线。
 
 <a id="sync"></a>
 ## 3. 房间快照、轮询与写入
@@ -124,7 +126,7 @@
 | --- | --- |
 | `id,name,owner,kind,ruleset,archived,siteArchived,invite` | `kind` 为 `campaign` 或 `lounge`。`ruleset` 为 `"coc" \| "dnd" \| "custom"`（同时镜像在 `settings.ruleset`，`lounge` 为 `"custom"`），前端应按此裁剪右侧规则面板。`invite` 对可分享的人类房主或 KP 提供，其余返回空串。`archived` 包括站点级封存 |
 | `revision,accessRevision,eventsDelta,events[]` | 房间版本、访问条件变化的版本、此次事件是否增量、可见事件。事件以外的字段每次均为当前值 |
-| `me,seats[]` | 当前席位和房间席位列表。席位包含 `id,owner,admin,name,role,kind,persona,permissions,draft,wake,status,generation`。展示 AI 在线状态优先用 `seats[]` 中的计算值 |
+| `me,seats[]` | 当前席位和房间席位列表。席位包含 `id,owner,admin,name,role,kind,persona,permissions,draft,wake,status,generation`，AI 席位按需附带 `health`（`{state,reason?,stage?,at}`，来源于 `bridge.fail` 或大厅设备上报）。展示 AI 在线状态优先用 `seats[]` 中的计算值 |
 | `settings,threads[]` | 房间设置及当前席位可读取的私聊。线程为 `{id,name,members:[seatId,…]}` |
 | `drafts[],controls[]` | 当前人类可审批的草稿与可见的私密终端记录。草稿形如 `{id,seat,name,channel,text,intents:[op,…]}`。终端记录随过期和授权变化消失 |
 | `modules[],npcAliases[],audio` | 可见的模组文档和 NPC 模板、可用代演名称、房间音频状态。新房的 `audio` 可以是 `{}` |
@@ -172,7 +174,7 @@ function applyRoomView(previous, view) {
 | 频道 | 展示与写入规则 |
 | --- | --- |
 | `ic`、`ooc`、`system` | 场内、场外、系统。旁观者可写 OOC，系统记录由服务端产生。系统频道也可能包含限定知情人的结果，应只消费本席收到的事件。**多 Agent 场外防打断规则**：在未封存战役房中，`ooc`/`dm/` 绝不取消或替换 AI 在途的 `ic` 任务（对正在思考 `ic` 的 AI 的显式人类 `@` 点名会自动排队，待当前 `ic` 结束后执行）；未点名的 `ooc` 不自动唤醒空闲 `wake:"free"` AI，且存在在途 `ic` 任务/草稿时不重置公屏连聊计数（`lounge` 与已封存房保留原自由 OOC 唤醒）。前端应按频道保留未发送草稿、发送或切频道后重置点名下拉框，并依据 `seats[]` 中 `kind==="ai" && status==="thinking"` 展示非打断式「AI 思考中」提示 |
-| `dm/{threadId}` | 成员可读，非旁观成员可写。非成员 KP 或有 `secrets` 的副 KP 由 `settings.listen` 决定：`off` 关闭，`read` 只读，`intervene` 可介入。历史事件还要符合消息产生时的知情范围。新建私聊（`thread.create`）不抬高 `accessRevision`，不会打断其他 AI 的在途回合 |
+| `dm/{threadId}` | 成员可读，非旁观成员可写。非成员 KP 或有 `secrets` 的副 KP 由 `settings.listen` 决定：`off` 关闭，`read` 只读，`intervene` 可介入；开启监听后可读取该线程未显式排除成员的历史记录。新建私聊（`thread.create`）不抬高 `accessRevision`，不会打断其他 AI 的在途回合 |
 | `terminal/{aiSeatId}` | 只供该 AI 与指定人类席位管理员。发言回执的 ID 形如 `local-…`，渲染来源是 `controls[]`，单独于持久时间线；终端消息通常保留一小时 |
 
 普通事件字段为 `{id,seat,name,speakerId,kind,identity,portrayal,channel,text,at,version,revision,hidden,knowers?}`。`name` 是席位名，`identity` 是本次显示身份，`speakerId` 是人类账号或 AI 席位 ID。`portrayal` 可取 `persona | character | host | npc | system`。`at` 为 Unix 毫秒，`version` 随修订增长，隐藏后 `text` 为空。有 `knowers` 时其元素是知情席位 ID。身份别名不适合作为消息主键或权限标识。
@@ -181,13 +183,16 @@ function applyRoomView(previous, view) {
 
 | `op` | 参数 | 回执、约束 |
 | --- | --- | --- |
-| `room.settings` | 直接传下表中待改的字段，如 `{"listen":"off"}` | `{}`。KP 可设置；非 KP 的人类房主可单独提交 `frozen` |
+| `room.settings` | 直接传下表中待改的字段，如 `{"listen":"off"}` | `{}`。KP 可设置；非 KP 的人类房主可单独提交 `frozen`。仅修改 `listen` / `teamHP` 等影响可见性的项时抬高 `accessRevision` |
 | `room.archive` | `{archived:true}` 或 `{archived:false}` | `{}`。人类房主或 KP 封存/恢复战役。AI KP 的结团另有调度约束，公共闲聊房不支持本操作 |
+| `invite.rotate` | `{}` | `{invite}`。人类房主或 KP 重置房间邀请码，旧邀请码立即失效（公共闲聊房不支持） |
+| `room.leave` | `{}` | `{left:true}`。非房主的人类成员主动退出房间，同时清理其场景视野/棋子绑定/移动申请、角色卡分享与待审申请 |
 | `seat.add` | `{name,role?,persona?}` | `{seat,credential}`。创建 AI 席，默认 PL。需非旁观者的人类席，添加 KP/副 KP 需为人类房主或 KP。普通战役房最多 100 席 |
 | `seat.update` | `{seat,role?,permissions?,admin?,draft?,wake?,name?}` | `{}`。人类房主或 KP 可改角色和授权；涉及房主拥有的席位时须由房主操作。席位可自改名；AI 管理员可改该 AI 的名字、唤醒、草稿及管理员。`drafts` 权限也可设草稿模式 |
+| `seat.remove` | `{seat}` | `{removed:true}`。人类房主、KP 或该 AI 席位的管理员移出目标席位（不可移出房主或最后一位 KP），撤销凭证/租约并清理场景、分享与待审关联；不打断其他未受影响单位的战斗回合 |
 | `seat.key` | `{seat}` | `{seat,credential}`。须为目标 AI 的人类席位管理员。轮换后旧凭证及租约失效，明文只在签发响应中出现 |
 | `seat.pair` | `{seat}` | `{seat,code,expiresAt}`。同样只限该 AI 指定的人类管理员。签发 10 分钟有效的一次性配对码，`expiresAt` 为 Unix 毫秒。重新签发替换旧码；已连接的桥接在成功兑换时才轮换。持久回执不包含 `code`。 |
-| `ai.wake` | `{seat}` | `{}`。手动点名，需 `chat` 权限或管理目标 AI。模型作答经后续房间视图到达 |
+| `ai.wake` | `{seat,channel?}` | `{woken:boolean,job?:string,reason?:string}`。手动点名，需 `chat` 权限或管理目标 AI；`channel` 默认 `ic`（支持有权限的 `ooc`/`dm/…`）。目标离线、忙碌或被冻结时返回 `woken:false` 及中文 `reason` |
 | `ai.draft` | `{id,approve,text?}` | `{}`。`id` 用 `drafts[].id`，`approve` 为布尔。可在同意时改写文本。审批人需为合资格的人类、能看见原上下文，并管理该 AI 或有 `drafts` 授权 |
 | `control.request` | `{seat,operation,channel?,path?,content?,revision?}` | `{id}`。只限该 AI 的人类管理员。默认进入目标终端，也可从有访问权的公频或双方一对一私聊发起，内容和回执显示在私密 `controls[]` |
 
@@ -236,7 +241,7 @@ function applyRoomView(previous, view) {
 | `mode`, `round`, `current`, `ended`, `collecting` | `mode` 为 `free` / `combat`，初始轮数 `0`。`current` 为可见的当前单位 ID 或 `null`。当前单位不可见时，`ended` 固定为 `false`。`collecting` 为是否开启先攻收集。 |
 | `initiative` | 有序数组，元素 `{id,name,seat,score,hidden,active,controller,card}`。`seat`、`controller`、`card` 可为空。隐藏单位仅 `combat` 可见。保持服务端顺序，同分可由主持手动排序。 |
 | `reaction`, `proxy` | 临时响应 `{seat,reason}` 或 `null`，对投影中的各席位可见。代理 `{unit,seat}` 或 `null`，有 `combat` 或代理单位可见时返回。 |
-| `cards` | 每项有 `{id,seat,name,npc,appearance,statuses,archive}`。NPC 卡关联任一隐藏单位时，或自身未公开且无可见关联单位时，仅 `cards` 可见。关联按单位 `card` 或同 ID 判断。卡主和 `cards` 得到完整 `core`、`archiveVersion`、`shares`、`resourceKeys`、`resources`，以及完整状态 `{name,rounds,public?,expired?}`。其他席位只收到共享给自己的 `archive` 栏目、显式公开且未到期的状态名 `{name}`；非 NPC 卡还可按 `teamHP` 得到 `hp` / `hpMax`（可为 `null`），或在 HP 和正上限齐全时得到 `condition`（`濒死` ≤0、`重伤` ≤25%、`轻伤` 未满、`健康` 已满或更高）。`core` 有无可作为完整卡分支，空 `{}` 也是完整卡。 |
+| `cards` | 每项有 `{id,seat,name,npc,public?,appearance,statuses,archive}`。NPC 卡关联任一隐藏单位时，或自身未公开且无可见关联单位时，仅 `cards` 可见；`cards` 管理员的投影包含 NPC 卡的布尔 `public` 字段。关联按单位 `card` 或同 ID 判断。卡主和 `cards` 得到完整 `core`、`archiveVersion`、`shares`、`resourceKeys`、`resources`，以及完整状态 `{name,rounds,public?,expired?}`。其他席位只收到共享给自己的 `archive` 栏目、显式公开且未到期的状态名 `{name}`；非 NPC 卡还可按 `teamHP` 得到 `hp` / `hpMax`（可为 `null`），或在 HP 和正上限齐全时得到 `condition`（`濒死` ≤0、`重伤` ≤25%、`轻伤` 未满、`健康` 已满或更高）。`core` 有无可作为完整卡分支，空 `{}` 也是完整卡。 |
 | `rolls` | 数组，元素 `{id,seat,card,expression,total,detail,system,target,result,label,audience,acl}`。`target`、`result`、`audience`、`acl` 可为 `null`，历史记录可能缺省 `acl`。公开骰 `audience:null`。暗骰须属于投掷当时的收件集合，直接指定的席位保留权限，团队收件席位还须保有对应能力。房间授权变化后用新投影替换本地缓存。 |
 | `requests` | `{id,card,seat,change,status}` 数组，`pending` / `approved` / `rejected`，仅申请人和 `cards` 可见。 |
 | `ledger` | 卡主和 `cards` 可见 `{id,card,actor,action,detail}`，`detail` 随操作而变。仅 `ledger` 权限时可见公开可投影卡片的 `{id,card,actor,action}` 摘要。 |
@@ -261,8 +266,8 @@ function applyRoomView(previous, view) {
 | `game.order` | `combat`。`{ids}` 为全体先攻单位 ID 的完整全排列，含隐藏及退场单位。后续按分数排序的操作会重排。 |
 | `game.next` | `combat`。`{}`，需在战斗中且有可行动单位。前进到下一 `active` 单位，绕回时轮数加 1，正数状态轮数递减，到 0 标 `expired:true` 并通知。清代理、临时响应和结束标记。 |
 | `game.focus` | `combat`。`{id}`，战斗中点名 `active` 单位，清代理、临时响应和结束标记。 |
-| `game.end_turn` | `combat`、当前单位的 `seat` 或 `controller`。`{}`，仅战斗中仍未结束的当前单位可用。标记 `ended:true` 并清代理、临时响应，推进由 `game.next` 完成。 |
-| `game.reaction` | `combat`。`{seat,reason?,complete?}`，始终需要现有席位 ID，`reason` 最多保留 300 字，`complete:true` 清空响应。 |
+| `game.end_turn` | `combat`、当前单位的 `seat`/`controller` 或当前临时响应方。`{}`，若操作者为当前临时响应方则仅结束该响应并恢复被打断的 AI 回合（不置 `ended:true`）；否则标记当前单位 `ended:true` 并清代理、临时响应，推进由 `game.next` 完成。 |
+| `game.reaction` | `combat` 或当前临时响应方。开启传 `{seat,reason?}`（`reason` 最多 300 字）；结束传 `{complete:true}`（`combat` 或当前响应方均可省略 `seat`），清响应后若当前行动者为在线 AI 会自动恢复其战斗回合。 |
 | `game.proxy` | `{id}`，战斗中且该单位是尚未结束的当前单位时，允许 `combat` 或该单位的 `controller` 获得代理。`{id:null}` 清代理，需要 `combat`。代理也影响场内发言身份。 |
 
 | `game.roll` 字段 | 条件与默认值 |
@@ -283,11 +288,13 @@ function applyRoomView(previous, view) {
 | `op` | `data`、权限与效果 |
 | --- | --- |
 | `game.card_create` | `{name?,id?,seat?,npc?}`。普通席位只能建 `id` 与 `seat` 均为自身席位 ID 的非 NPC 卡，这也是默认值。`name` 默认席位名（≤100 字）。创建 NPC、指定其他席位或自定义 ID 均需 `cards`。NPC 默认生成 ID；`seat:null` 创建无卡主卡，现有 NPC 表单会显式传它。重复 ID 会失败。 |
+| `game.card_rename` | 可写卡，`{card?,name}`，新名称去空白后 1–100 字。`cardApproval:true` 时普通卡主生成 `card_rename` 待审申请并返回 `{status:"pending",pending:true,requestId}`；生效时记入 `ledger`。 |
+| `game.card_delete` | 可写卡，`{card}`。删除角色卡（同步清理先攻卡片关联）。`cardApproval:true` 时普通卡主生成 `card_delete` 待审申请并返回 `{status:"pending",pending:true,requestId}`；直接删除返回 `{deleted:cardId}` 并记入 `ledger`。 |
 | `game.card_visibility` | `cards`，`{card,public:boolean}`，仅设置 NPC 卡公开状态。隐藏先攻关系仍会遮蔽公开卡。 |
 | `game.spawn_template` | `modules` + `cards`，`{template,name?,initiative?,hidden?,score?}`，仅接受 `npc` / `monster` 模板。继承结构字段，模组文字写入私密「模板备注」栏目。省略名称使用模板名；`initiative:false`、`hidden:true`、`score:0`。`initiative:true` 另需 `combat`，创建与角色卡同 ID 的先攻单位。返回 `{card,unit}`，未加先攻时 `unit:null`。入口在资料面板。 |
-| `game.st` | 可写卡，`{card?,text}`，1–100 个不重名数值，文本≤4,000 字，如 `.st 力量60敏捷50 HP12 SAN55`。每个值按 `core/set` 处理，待审核时按数值拆成独立申请。 |
-| `game.change` / `game.request` | 可写卡，`{card?,change}`，`change` 为下表对象。`request` 强制入待审，现有游戏面板用 `change`，审核开关生效时自动入待审。`change` / `request` 入待审时只保证 `change` 是对象，业务校验可能在主持通过时才失败。 |
-| `game.review` | `cards`，`{id,approve:boolean}`，仅处理 `pending`。通过时实际应用变更，校验失败保留待审状态。拒绝改为 `rejected`。 |
+| `game.st` | 可写卡，`{card?,text}`，1–100 个不重名数值，文本≤4,000 字，支持紧贴/冒号/空格混写、含空格与连字符属性名及负值（如 `.st 力量60敏捷:50 First-Aid 50 HP-2`）。待审核时合并为单条原子 `st_batch` 申请并返回 `{status:"pending",pending:true,requestId}`。 |
+| `game.change` / `game.request` | 可写卡，`{card?,change}`，`change` 为下表对象。`request` 强制入待审，现有游戏面板用 `change`，审核开关生效时自动入待审。提交时即校验 `change` 形态；入待审返回 `{status:"pending",pending:true,requestId}`。 |
+| `game.review` | `cards`。单条传 `{id,approve:boolean}`；批量传 `{ids:[...],approve:boolean}`（前端批量按钮应显式传当前可见 `ids`，避免误批新到达申请）或 `{all:true,approve:boolean}`。仅处理 `pending`，通过时应用变更，失败项保留 `pending`。批量返回 `{processed,ids,failed}`（`failed` 元素为 `{id,error}`，全部失败时返回 400）。 |
 | `game.share` | 可写卡，`{card?,key,seats?}`，`key` 为已有档案栏目（≤80 字），`seats` 为现有席位 ID 数组，整体替换并去重。可传 `[]` 撤销，立即生效。 |
 | `game.import` | 可写卡，`{card?,text}`，文本≤30,000 字。识别 `.st`、属性技能、`HP: 8/12` 等数值和背包、法术、背景、秘密等栏目，不能识别的文字进入私密档案。应用时合并数值与栏目，改动所涉栏目撤销分享。文字「外貌」栏进入私密 `archive`。 |
 | `game.card_sync` | 可写卡，`{card?,base,archive}`，`base` 填当前档案的 `archiveVersion`，`archive` 是全量文字栏目映射。提交及实际生效均校验版本，冲突信息为「角色卡版本冲突」。完整替换 `archive` 并清掉已删除栏目的分享，数值与外貌通过各自的写入操作更新。 |
@@ -296,12 +303,14 @@ function applyRoomView(previous, view) {
 | `change.kind` | 字段与校验 |
 | --- | --- |
 | `core` | `{kind,key,action?,value?}`。`key` ≤80 字，`action` 为 `set`（默认）、`delta`、`half`。`half` 无须 `value`，向下取整；缺少原值按 0。改变 HP 时，归零或单次失血至少半个上限会产生裁决提示。 |
-| `archive` | `{kind,key,value?}`，栏目名≤80 字，内容≤20,000 字，默认空字符串。 |
+| `archive` | `{kind,key,value?,remove?}`，栏目名≤80 字，内容≤20,000 字，默认空字符串；传 `remove:true` 删除该栏目并清理分享。 |
 | `item` | `{kind,item,action}`，名称≤120 字且无换行，`action` 是 `add` / `remove`。写入 `archive.背包`，移除一行同名物品或扣减一件组合数量（例如 `药水：2`），无物品时报错。 |
 | `status` | `{kind,name,rounds?,public?,remove?}`，名称≤80 字，同名替换。持续轮数 `0..10000`，默认 `0` 表示持续，`public` 默认 `false` 且须为布尔值，「隐身」「潜行」等隐蔽状态拒绝公开。`remove:true` 按名称移除。 |
 | `appearance` | `{kind,value}`，公开文字≤2,000 字，空字符串清除。 |
 | `resource_key` | `{kind,resource,key?}`，`resource` 为 `hp` / `san` / `mp` / `luck` / `ammo` / `slots`。`key` ≤80 字，留空回退到默认别名。读 `resources[resource]` 获得实际存在的 `core` 键或 `null`，`resourceKeys` 是用户自定义映射。 |
 | `archive_sync` | `{kind,base,archive}`，`archive` 最多 200 栏、键有效且≤80 字、每个值为≤20,000 字的字符串。通常走 `game.card_sync`，提交时即可校验。 |
+| `st_batch` | `{kind,entries:[{key,value},…]}`，由 `game.st` 待审自动生成，一次原子写入 1–100 项 `core` 数值。 |
+| `card_rename` / `card_delete` | 由 `game.card_rename` / `game.card_delete` 在审核开启时自动生成；`card_rename` 携带 `name`，`card_delete` 无额外必填字段。 |
 | `import` | `{kind,core,archive}`，各最多 200 项，`core` 值为整数，`archive` 同上。数值覆盖同名键，不同的栏目内容用换行合并。文本表单使用 `game.import` 生成此对象。 |
 
 [变更实现](../game.py#L566) · [文本拆解](../game.py#L396) · [资料面板模板入口](../web/room.js#L989) · [回执重放](../server.py#L210) · [投影与审批测试](../tests/test_game.py#L40)
@@ -348,7 +357,8 @@ await act("game.card_sync", {
 
 | 地图命令 | `data` 与行为（均含 `scene`） | 写入权限 |
 | --- | --- | --- |
-| `scene.fog` | 必填 `mode`（`reveal` 或 `cover`）、矩形 `x,y,w,h`。宽高至少 1，矩形右界和下界至多为 1000。揭示会扣除重叠遮盖区，遮盖会扣除重叠公开区。 | 场景管理员 |
+| `scene.fog` | 必填 `mode`（`reveal` 或 `cover`）、矩形 `x,y,w,h`。宽高至少 1，矩形右界和下界至多为 1000。揭示会扣除重叠遮盖区，遮盖会扣除重叠公开区。 |
+| `scene.fog_reset` | 仅 `scene`。清空该地图所有席位的历史探索区（`explored`），递增场景 `revision`；公开场景发全员提示，私密场景仅向场景管理员发审计提示。 | 场景管理员 |
 | `scene.token` | 省略 `id` 新建，有 `id` 则局部编辑。新建必填 `name`（≤80）。可选 `x,y`（默认 500）、`sight`（0–1000，默认 0）、`hp`（−100000–100000）和 `max_hp`（0–100000）均默认 0，`status`（≤100，默认空串）、`visibility`（默认 `"all"`）、`seat`（控制席位 ID）、`initiative`（可见先攻单位 ID）。后两项默认或清除为 `null`。如有控制席位，棋子与绑定单位都须对该席位可见。 | 场景管理员，编辑目标须通过棋子可见性检查 |
 | `scene.move` | 必填棋子 `id` 和终点 `x,y`，可选 `path` 含 1–100 个点且末点等于终点，默认单点终点。由棋子当前位置沿路径记探索。若 `settings.map_move_approval=true`，玩家只提交申请，获批才移动并更新视野。 | 通过棋子可见性检查的场景管理员，或控制该棋子的 `pl` |
 | `scene.approve` | 必填申请 `id` 与 `decision`（`accept` 或 `reject`）。接受时校验申请席位、棋子控制权、可见性与原始位置，拒绝可清理失效申请。处理成功后移除申请。 | 场景管理员 |
@@ -372,7 +382,7 @@ await act("game.card_sync", {
 - `tokens` 项含 `id,name,x,y,sight,hp,max_hp,status,seat,initiative,visibility`。按棋子和绑定单位权限过滤，己方棋子通过权限检查后始终显示，其他棋子还需通过迷雾检查。`marks` 项含 `id,x,y,text,kind,visibility,author`，同样需要通过可见性和迷雾检查，`secret` 仅管理员可见。`proposals` 项含 `id,seat,token,path,origin:{x,y}`，仅申请者和场景管理员收到，并受棋子可见性权限过滤。 [地图对象投影](../scenes.py#L671)
 - `current` 是战斗中当前先攻单位匹配到的已投影棋子 ID 或 `null`。优先匹配棋子 `initiative` 或棋子 ID，再匹配同席位未绑定棋子。有己方棋子时另返回首个己方棋子的 `origin:{id,x,y}`、其他可见棋子的 `relative:{id,dx,dy,distance}[]`。`dx,dy` 是场景坐标差，`distance` 已换算为 `unit`，三者均取到两位小数精度。 [先攻与相对位置](../scenes.py#L695)
 - 白板另有 `nodes:{id,author,kind,title,text,x,y,link,visibility}[]` 和 `edges:{id,author,from,to,text,visibility,proposed}[]`。卡片的关联目标不可见时，`link=null`。连线及其两个端点均可见才返回该连线。 [白板投影](../scenes.py#L733)
-- `GET /api/rooms/{rid}/maps/{sceneId}` 用同源登录 Cookie 请求，需占有房间席位。AI 下载使用 `Authorization: Bearer <lease>`，租约必须绑定同一房间。成功返回 `200 image/png` 与 `Cache-Control: no-store`。鉴权失效返回 401，白板或未获准地图返回 403，场景 ID 不存在返回 400，关联底图资源缺失返回 404。 [房间路由](../server.py#L623) · [HTTP 错误](../server.py#L777) · [资产查找](../storage.py#L295)
+- `GET /api/rooms/{rid}/maps/{sceneId}` 用同源登录 Cookie 请求，需占有房间席位。AI 下载使用 `Authorization: Bearer <lease>`，租约必须绑定同一房间。成功返回 `200 image/png` 并附带按观察者、底图与迷雾计算的 `ETag`；客户端携带匹配 `If-None-Match` 时直接返回 `304 Not Modified`（跳过 PNG 重编码）。带版本查询串 `?v=` 时返回 `Cache-Control: private, no-cache`，未带版本参数时返回 `Cache-Control: no-store`。鉴权失效返回 401，白板或未获准地图返回 403，场景 ID 不存在返回 400，关联底图资源缺失返回 404。 [房间路由](../server.py#L623) · [HTTP 错误](../server.py#L777) · [资产查找](../storage.py#L295)
 - 底图以 `scene.settings` 的 `data.image` 上传，接受原始 Base64 或 `data:image/png;base64,…`、`data:image/jpeg;base64,…`、`data:image/webp;base64,…`。按实际文件内容验证 PNG、JPEG、WebP，解码后最大 4 MiB、1600 万像素，依赖 Pillow。操作 JSON 请求体另有 9 MiB 上限。`image:null` 恢复缺省底图。 [上传校验](../scenes.py#L227) · [请求体](../server.py#L455)
 - PNG 按原比例缩略至最多 1200×1200，缺省底图为 1000×1000。笔迹先栅格化，再根据席位权限遮黑未揭示像素。`fog=true` 时普通席位看到公共揭示区、本席位的历史探索和有权看到的己方棋子视野，显式遮盖优先。场景管理员或 `fog=false` 时跳过像素遮罩。非管理员 AI 若有己方棋子，PNG 还会以第一枚己方棋子为中心、以 `max(120,sight)` 为半径裁图，坐标标签使用全图坐标。JSON 投影由前端叠加棋子、标记和网格，底图原件、笔迹路径和私有迷雾状态由服务端保管。 [PNG 渲染](../scenes.py#L749)
 - 地图 `revision` 更新于换底图、设置迷雾、编辑迷雾区、绘画和实际撤销。棋子移动及视野探索也可能改变 PNG，采用房间 `revision` 作为失效依据，并随场景和席位切换重新请求。`?v=${Date.now()}` 是现有前端用来触发重载的查询参数，可以省略。场景、棋子、标记、移动申请、卡片、连线、画笔、迷雾区域及每席位探索圆均有 500 项上限，移动插值过长时也会被拒绝。 [修订号](../scenes.py#L341) · [图片请求](../web/scenes.js#L402) · [路径与数量限制](../scenes.py#L169)
