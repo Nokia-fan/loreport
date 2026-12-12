@@ -61,11 +61,12 @@ class WakeSelectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             directory = Path(root)
             turns = [
-                turn("0" * 64, reason="free"),
-                turn("1" * 64, actor="ai"),
+                turn("4" * 64, reason=None),
                 turn("2" * 64, channel="terminal/session"),
                 turn("3" * 64, expiry=time.time() - 1),
-                turn("4" * 64, reason=None),
+                turn("7" * 64, reason="turn"),
+                turn("0" * 64, reason="free"),
+                turn("1" * 64, actor="ai"),
                 turn("5" * 64),
                 turn("6" * 64, reason="manual"),
             ]
@@ -80,14 +81,18 @@ class WakeSelectionTests(unittest.TestCase):
                 client.atomic_json(directory / (value["key"] + ".request.json"), value)
             normal = mcp_stdio.tool(directory, "next_turn", {})
             self.assertEqual(normal["key"], turns[0]["key"])
-            wake_turn = mcp_stdio.next_wake(directory)
-            self.assertEqual(wake_turn, turns[-2])
+            eligible = []
+            seen = []
+            while True:
+                item = mcp_stdio.next_wake(directory, skip=seen)
+                if item is None:
+                    break
+                eligible.append(item)
+                seen.append(item["key"])
+            self.assertEqual(eligible, turns[4:])
             self.assertEqual(
-                mcp_stdio.next_wake(directory, skip=[wake_turn["key"]]), turns[-1]
-            )
-            self.assertEqual(
-                mcp_stdio.tool(directory, "next_turn", {"key": wake_turn["key"]}),
-                wake_turn,
+                mcp_stdio.tool(directory, "next_turn", {"key": eligible[0]["key"]}),
+                eligible[0],
             )
 
     def test_scope_change_cancels_inference_and_prevents_delivery(self):

@@ -119,20 +119,30 @@ function childChannel(link, path, timeoutMs) {
 }
 
 function parseResponse(text) {
-  const trimmed = text.trim();
-  if (!trimmed) return null;
-  const fence = /^```(?:json)?\s*\n([\s\S]*?)\n```$/i.exec(trimmed);
-  const source = fence ? fence[1].trim() : trimmed;
+  const cleaned = text
+    .replace(/^\uFEFF/, '')
+    .trim()
+    .replace(/^(?:\s*<think>[\s\S]*?<\/think>\s*)+/i, '')
+    .trim();
+  if (!cleaned) return null;
+  const fence = /^```(?:json)?\s*\n([\s\S]*?)\n```$/i.exec(cleaned);
+  const source = fence ? fence[1].trim() : cleaned;
   let value = { text: source };
   if (fence || source.startsWith('{') || source.startsWith('[') || source.startsWith('```')) {
     try { value = JSON.parse(source); } catch { return null; }
   }
   if (!object(value) || typeof value.text !== 'string' || !value.text.trim()
       || [...value.text].length > 16000) return null;
-  const { intents, aside, continue: continuation } = value;
+  const intents = value.intents === null ? undefined : value.intents;
+  const aside = value.aside === null ? undefined : value.aside;
+  const continuation = value.continue === null ? undefined : value.continue;
   if (intents !== undefined && (!Array.isArray(intents) || intents.length > 20
       || !intents.every((intent) => object(intent) && typeof intent.op === 'string' && object(intent.data)))) return null;
-  if (aside !== undefined && (typeof aside !== 'string' || [...aside].length > 1000)) return null;
+  if (aside !== undefined) {
+    if (typeof aside !== 'string' || [...aside].length > 1000) return null;
+    const trimmedAside = aside.trim();
+    if (trimmedAside && [...value.text.trimEnd()].length + [...trimmedAside].length + 2 > 16000) return null;
+  }
   if (continuation !== undefined && (typeof continuation !== 'boolean' || (continuation && !intents?.length))) return null;
   return {
     text: value.text,

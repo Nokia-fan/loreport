@@ -26,9 +26,21 @@ from integrations import mcp_stdio
 from server import agent_download
 
 
+def _ordinary_temp_parent():
+    if os.name != "nt":
+        return None
+    repo = Path(__file__).resolve().parents[1]
+    if not any(part.startswith(".") or part.lower() == "appdata" for part in repo.parts):
+        return repo
+    home = Path.home()
+    if not any(part.startswith(".") or part.lower() == "appdata" for part in home.parts):
+        return home
+    return repo
+
+
 class LocalPersonaTests(unittest.TestCase):
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1])
+        scratch = tempfile.TemporaryDirectory(dir=_ordinary_temp_parent())
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name).resolve()
         self.home = self.root / "device"
@@ -165,7 +177,10 @@ class LocalPersonaTests(unittest.TestCase):
                 {"read_documents": ["second.txt"]},
                 {
                     "text": "done",
-                    "memory": {"campaign": [{"text": "copy", "event": 5}]},
+                    "memory": {
+                        "campaign": [{"text": "copy", "event": 5}],
+                        "persona": [{"text": "suppressed persona", "event": 5}],
+                    },
                 },
             ]
         )
@@ -192,7 +207,10 @@ class LocalPersonaTests(unittest.TestCase):
             )
             read.assert_not_called()
             self.assertEqual(len(seen), 1)
-            self.assertEqual(adapter.respond(self.job, self.context), {"text": "done"})
+            self.assertEqual(
+                adapter.respond(self.job, self.context),
+                {"text": "done", "memory": {"campaign": [{"text": "copy", "event": 5}]}},
+            )
             self.assertEqual(read.call_count, 2)
         self.assertEqual(len(seen), 4)
         for body in seen[:2]:
@@ -257,10 +275,14 @@ class LocalPersonaTests(unittest.TestCase):
             persona.local_rounds(
                 self.turn, self.exchange, lambda *_: {"read_documents": [self.relative]}
             )
+        long_secret = (
+            "private document phrase with enough verbatim words to exceed the "
+            "sixty-four character excerpt threshold for document leakage checks"
+        )
         with self.assertRaises(client.BridgeError):
             persona.check_reply(
-                {"intents": [{"data": {"text": "private document phrase"}}]},
-                [self.rule.read_bytes().decode("utf-8")],
+                {"intents": [{"data": {"text": long_secret}}]},
+                [long_secret + "\nsecond hidden line"],
             )
 
     def test_short_dialogue_and_structured_fields_survive_mcp_and_files(self):
@@ -300,7 +322,10 @@ class LocalPersonaTests(unittest.TestCase):
         )
 
     def test_body_excerpts_requests_and_absolute_paths_are_not_speech(self):
-        passage = "门后的石板记录了昨天夜里来访的每个陌生人的姓名和去向，只有守卫知道。"
+        passage = (
+            "门后的石板记录了昨天夜里来访的每个陌生人的姓名、来历、行踪与携带的密信内容，"
+            "只有守卫与档案馆管理员才知道这段刻在石碑背面的古老密文。"
+        )
         body = "开头的另一句话。\n" + passage + "\n附录。"
         for reply in (
             {"text": "摘录如下 " + body},
@@ -564,7 +589,7 @@ class LocalPersonaTests(unittest.TestCase):
                 m["text"]
                 for m in carried["context"]["shared_persona"]["public_memories"]
             ],
-            ["old clue 3"],
+            ["model note"],
         )
         sync([], True)
         self.assertEqual(other.context()["shared_persona"]["public_memories"], [])

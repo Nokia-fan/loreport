@@ -50,7 +50,7 @@ class TurnPromptTests(unittest.TestCase):
         return header, json.loads(body), reply
 
     def test_trigger_removed_from_history_and_public_memories_only(self):
-        events = [{"id": i, "channel": "ic", "text": f"发言 {i}"} for i in range(1, 18)]
+        events = [{"id": i, "channel": "ic", "text": f"发言 {i}"} for i in range(1, 26)]
         events[-1].update(text="开门", name="团友", seat="player")
         events[-2]["text"] = "开门"  # A different message with the same words.
         turn = {
@@ -59,7 +59,7 @@ class TurnPromptTests(unittest.TestCase):
                 "snapshot": {"id": "r", "me": {"role": "pl"}, "events": events},
                 "shared_persona": {
                     "public_memories": [
-                        {"source": {"room": "r", "event": i}} for i in (4, 17)
+                        {"source": {"room": "r", "event": i}} for i in (4, 25)
                     ]
                 },
             },
@@ -72,10 +72,10 @@ class TurnPromptTests(unittest.TestCase):
         self.assertNotIn("game.end_turn", header)
         self.assertEqual(data["job"]["text"], "开门")
         self.assertEqual(
-            data["job"]["event"], {"id": 17, "name": "团友", "seat": "player"}
+            data["job"]["event"], {"id": 25, "name": "团友", "seat": "player"}
         )
         context = data["context"]
-        # Pre-truncation omission preserves all 16 prior events instead of spending a slot on the trigger.
+        # Pre-truncation omission preserves all 24 prior events instead of spending a slot on the trigger.
         self.assertEqual(context["snapshot"]["events"], events[:-1])
         self.assertEqual(context["public_memories"], [events[3]])
         self.assertEqual(original, wake_transports._prompt(turn))

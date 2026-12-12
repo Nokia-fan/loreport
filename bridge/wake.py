@@ -15,7 +15,8 @@ from . import client, device, portable, wake_transports
 
 POLL_INTERVAL = 1
 IDLE_WAIT_MAX = 5.0
-INFLIGHT_CHECK_INTERVAL = 1.0
+INFLIGHT_CHECK_INTERVAL = 1.5
+UNVERIFIED_GRACE_LIMIT = 3
 IPC_TIMEOUT = 7
 LEGACY_REFRESH = 0.5
 # Existing bridges publish a sixty-second manifest after their two-second poll.
@@ -170,15 +171,21 @@ class Exchange:
         self.native_wake = self.portable
         self.session = None
         self.legacy_claim = None
+        self.last_target = None
 
-    def poll(self, *, key=None, skip=(), target=None, require_verified=False):
+    def poll(
+        self, *, key=None, skip=(), target=None, require_verified=False, verify=None
+    ):
         try:
             if self.native_wake:
+                payload = {"key": key, "skip": list(skip)}
+                if verify is True:
+                    payload["verify"] = True
                 try:
                     result = portable.ipc_connection(
                         self.directory,
                         "wake_poll",
-                        {"key": key, "skip": list(skip)},
+                        payload,
                         reply_timeout=IPC_TIMEOUT,
                     )
                 except ValueError as exc:
@@ -190,6 +197,7 @@ class Exchange:
                     if self.session is not None and self.session != session:
                         raise BridgeStopped("The paired bridge was replaced.")
                     self.session = session
+                    self.last_target = result.get("target")
                     if result["uncertain"] and (
                         require_verified or (key is not None and result["target"] == target)
                     ):
@@ -290,6 +298,36 @@ class Exchange:
         except portable.ExchangeDeadline:
             raise BridgeUnverified("Waiting for authority.") from None
 
+    def fail(self, turn, reason, *, stage="generate"):
+        if not self.native_wake:
+            return None
+        job = turn.get("job") if isinstance(turn, dict) else None
+        job_id = job.get("id") if isinstance(job, dict) else None
+        if not job_id:
+            return None
+        try:
+            return portable.ipc_connection(
+                self.directory,
+                "wake_fail",
+                {
+                    "key": turn.get("key"),
+                    "job": str(job_id),
+                    "target": turn.get("target"),
+                    "reason": client.sanitize_failure_reason(reason, limit=200),
+                    "stage": stage,
+                },
+                reply_timeout=IPC_TIMEOUT,
+            )
+        except (
+            portable.ExchangeOffline,
+            portable.ExchangeDeadline,
+            FileNotFoundError,
+            OSError,
+            ValueError,
+            client.BridgeError,
+        ):
+            return None
+
     def legacy_publication(self, turn):
         # Older bridges expose authority only through their file exchange. The
         # writer refreshes it after successful state fetches under its server
@@ -349,6 +387,7 @@ class Dispatch:
         self.answer = None
         self.reply_attempts = 0
         self.reply_at = 0
+        self.unverified_checks = 0
         self._on_done = on_done
         self.thread = threading.Thread(
             target=self.run, args=(config,), daemon=True, name="byoh-wake-dispatch"
@@ -509,7 +548,42 @@ class Listener:
             return
         time.sleep(timeout)
 
-    def fail(self, turn, attempts, reason):
+    def _infer_stage(self, reason):
+        text = str(reason or "")
+        if any(tok in text for tok in ("本机资料", "主人设", "主卡", "工具", "绝对路径")):
+            return "policy"
+        if any(tok in text for tok in ("JSON", "结构化", "空白", "无效的游戏回复", "超长")):
+            return "parse"
+        if any(tok in text for tok in ("queue", "提交", "回执", "reply")):
+            return "submit"
+        if any(tok in text for tok in ("verify", "授权", "ACP", "启动", "未发现", "登录")):
+            return "wake"
+        return "generate"
+
+    def _retry_hint_for(self, reason):
+        text = str(reason or "")
+        if any(tok in text for tok in ("本机资料", "主人设", "绝对路径")):
+            return (
+                "Previous draft was rejected for quoting private card/document text or a local path. "
+                "Paraphrase naturally in character without copying passages or file paths."
+            )
+        if any(tok in text for tok in ("结构化", "无效的游戏回复", "空白", "JSON")):
+            return (
+                'Previous draft was not valid structured output. Return a single JSON object with a non-empty "text" string.'
+            )
+        return None
+
+    def _report_fail(self, turn, reason, *, stage=None):
+        fail_fn = getattr(self.exchange, "fail", None)
+        if not callable(fail_fn):
+            return
+        try:
+            fail_fn(turn, reason, stage=stage or self._infer_stage(reason))
+        except Exception:
+            pass
+
+    def fail(self, turn, attempts, reason, *, stage=None):
+        hint = self._retry_hint_for(reason)
         if attempts <= len(RETRY_DELAYS):
             self.mark(
                 turn,
@@ -517,10 +591,14 @@ class Listener:
                 attempts,
                 next_at=time.time() + RETRY_DELAYS[attempts - 1],
             )
+            if hint and turn["key"] in self.records:
+                self.records[turn["key"]]["hint"] = hint
+                client.atomic_json(self.directory / "jobs.json", self.records)
             self.publish("retrying", attempts=attempts, reason=reason)
         else:
             self.mark(turn, "failed", attempts)
             self.publish("failed", attempts=attempts, reason=reason)
+            self._report_fail(turn, reason, stage=stage)
 
     def _recoverable_status(self, status):
         if status in ("dispatching", "retrying", "failed", "superseded"):
@@ -593,6 +671,7 @@ class Listener:
                 attempts=reported,
                 reason="Wake retry limit reached.",
             )
+            self._report_fail(turn, "Wake retry limit reached.", stage="wake")
             return None
         return attempts, recoveries, superseded
 
@@ -626,6 +705,7 @@ class Listener:
                 )
                 return
             turn = safe_turn
+        old_hint = (self.records.get(turn["key"]) or {}).get("hint")
         self.mark(
             turn,
             "dispatching",
@@ -636,8 +716,15 @@ class Listener:
         self.publish("dispatching", attempts=attempts)
         self.dispatch_done.clear()
         config = self.config
-        if config["agent"] == "codex" and turn.get("context", {}).get("_card_revision"):
-            config = dict(config, _exchange=self.directory.with_name(self.directory.name.removesuffix(".wake")))
+        if config["agent"] == "codex":
+            extra = {"_attempt": attempts}
+            if old_hint:
+                extra["_retry_hint"] = old_hint
+            if turn.get("context", {}).get("_card_revision") or attempts > 1:
+                extra["_exchange"] = self.directory.with_name(
+                    self.directory.name.removesuffix(".wake")
+                )
+            config = dict(config, **extra)
         self.inflight = Dispatch(config, turn, on_done=self._on_dispatch_done)
 
     def finish(self):
@@ -649,17 +736,26 @@ class Listener:
                 current = self.exchange.poll(key=turn["key"], target=turn.get("target"))
             except BridgeStopped:
                 raise
-            except (OSError, ValueError, client.BridgeError):
+            except (OSError, ValueError, client.BridgeError) as exc:
                 if started.answer is not None:
                     self.retry_reply(started, attempts)
+                    return
+                if (
+                    isinstance(exc, BridgeUnverified)
+                    and started.thread.is_alive()
+                    and started.unverified_checks + 1 < UNVERIFIED_GRACE_LIMIT
+                ):
+                    started.unverified_checks += 1
                     return
                 started.cancel.set()
                 self.fail(
                     turn,
                     attempts,
                     "The bridge could not verify the turn. Its response was discarded.",
+                    stage="wake",
                 )
             else:
+                started.unverified_checks = 0
                 if current is None or scope(current) != started.scope:
                     started.cancel.set()
                     self.mark(turn, "cancelled", attempts)
@@ -706,6 +802,7 @@ class Listener:
             self.inflight = None
             self.mark(started.turn, "failed", attempts)
             self.publish("failed", attempts=attempts, reason=reason)
+            self._report_fail(started.turn, reason, stage="submit")
         else:
             started.reply_at = (
                 time.monotonic() + RETRY_DELAYS[started.reply_attempts - 1]

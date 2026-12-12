@@ -205,9 +205,25 @@ def public_material(turn):
         return None
     from . import turn_context
 
-    material = json.loads(wake_transports._prompt(turn))
+    material = json.loads(wake_transports._prompt(turn, public_only=True))
     turn_context.external_card(material["context"], allow_host_read=False)
     return material
+
+
+ALLOWED_QQ_ROLL_FIELDS = frozenset(
+    {
+        "system",
+        "expression",
+        "label",
+        "target",
+        "bonus",
+        "attribute",
+        "attributeMode",
+        "advantage",
+        "modifier",
+        "initiative",
+    }
+)
 
 
 def table_reply(value):
@@ -217,10 +233,12 @@ def table_reply(value):
     if not text.strip() or len(text) > 16000:
         raise ValueError("回复为空或超长。")
     result = {"text": text}
-    if "aside" in value:
+    if value.get("aside") is not None:
         client.render_speech(text, value["aside"])
         result["aside"] = value["aside"]
-    intents = value.get("intents", [])
+    intents = value.get("intents")
+    if intents is None:
+        intents = []
     if not isinstance(intents, list) or len(intents) > 20:
         raise ValueError("无效的游戏动作。")
     actions = []
@@ -228,7 +246,7 @@ def table_reply(value):
         if not isinstance(action, dict) or not isinstance(action.get("data"), dict):
             raise ValueError("无效的游戏动作。")
         op, data = action.get("op"), action["data"]
-        if op == "game.roll" and set(data) <= {"system", "expression", "label"}:
+        if op == "game.roll" and set(data) <= ALLOWED_QQ_ROLL_FIELDS:
             actions.append({"op": op, "data": data})
         elif op == "game.end_turn" and not data:
             actions.append({"op": op, "data": {}})
@@ -242,17 +260,39 @@ def table_reply(value):
 
 
 class TableSession:
-    def __init__(self, link, config, exchange):
+    def __init__(self, link, config, exchange, *, on_status=None):
         self.link = link
         self.config = config
         self.exchange = exchange
         self.offered = None
+        self.on_status = on_status
+        self.room_changed = False
+
+    def _set_status(self, status, *, reason=None, enabled=True):
+        if callable(self.on_status):
+            self.on_status(status, reason=reason, enabled=enabled)
+
+    def _check_target_match(self, target):
+        if isinstance(target, dict) and any(
+            target.get(k) != self.config[k] for k in ("seat", "room")
+        ):
+            self.offered = None
+            self.room_changed = True
+            self._set_status("inactive", reason="room_changed", enabled=False)
+            return False
+        if isinstance(target, dict) and all(
+            target.get(k) == self.config[k] for k in ("seat", "room")
+        ):
+            if self.room_changed:
+                self.room_changed = False
+                self._set_status("waiting", reason=None, enabled=True)
+        return True
 
     def projected(self, turn):
         if not turn:
             return None
         target = turn.get("target", {})
-        if any(target.get(k) != self.config[k] for k in ("seat", "room")):
+        if not self._check_target_match(target):
             return None
         material = public_material(turn)
         if material is None:
@@ -275,6 +315,14 @@ class TableSession:
             if turn is None:
                 # A restarted companion has no local key, but the QQ host can still hold its receipt.
                 turn = self.exchange.poll(require_verified=True)
+            if turn is None:
+                last_target = getattr(self.exchange, "last_target", None)
+                if isinstance(last_target, dict):
+                    self._check_target_match(last_target)
+                elif last_target is None and hasattr(self.exchange, "last_target") and getattr(self.exchange, "session", None) is not None:
+                    self.offered = None
+                    self.room_changed = True
+                    self._set_status("inactive", reason="room_changed", enabled=False)
             projected = self.projected(turn)
             if not projected:
                 self.offered = None
@@ -328,22 +376,34 @@ def serve(argv):
     exchange = wake.exchange_path(config["exchange"])
     directory = wake.state_path(exchange)
     with client.directory_lock(directory, wait=0.2):
-        session = TableSession(link, config, wake.Exchange(exchange))
-        report = {
-            "enabled": True,
-            "status": "waiting",
-            "agent": "deepseek-qq",
-            "pid": os.getpid(),
-        }
-        wake.status_file(
-            client.atomic_json,
-            directory / "status.json",
-            {
-                "run": config["linkId"],
-                "config": client.archive_hash(config),
-                "report": report,
-            },
+        config_hash = client.archive_hash(config)
+        published = [None]
+
+        def write_status(status_name, *, reason=None, enabled=True):
+            report = {
+                "enabled": bool(enabled),
+                "status": status_name,
+                "agent": "deepseek-qq",
+                "pid": os.getpid(),
+                **({"reason": reason} if reason else {}),
+            }
+            if report == published[0]:
+                return
+            published[0] = report
+            wake.status_file(
+                client.atomic_json,
+                directory / "status.json",
+                {
+                    "run": config["linkId"],
+                    "config": config_hash,
+                    "report": report,
+                },
+            )
+
+        session = TableSession(
+            link, config, wake.Exchange(exchange), on_status=write_status
         )
+        write_status("waiting", enabled=True)
         try:
             while raw := sys.stdin.buffer.readline(MAX_REQUEST + 1):
                 if len(raw) > MAX_REQUEST or not raw.endswith(b"\n"):

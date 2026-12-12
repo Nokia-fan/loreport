@@ -564,11 +564,11 @@ class TurnContextTests(unittest.TestCase):
                 self.assertTrue(all(e["id"] > 2 for e in context["snapshot"]["events"]))
                 self.assertEqual(
                     books(context, dm=False),
-                    (["public note"], ["public note"], ["original public clue"]),
+                    (["public note"], ["public note"], ["public note"]),
                 )
                 both = ["public note", "private note"]
                 self.assertEqual(
-                    books(context, dm=True), (both, both, ["original public clue"])
+                    books(context, dm=True), (both, both, ["public note"])
                 )
                 self.assertNotIn("secret clue", json.dumps(context["_memory_sources"]))
                 self.assertNotIn(

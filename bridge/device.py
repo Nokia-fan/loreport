@@ -188,9 +188,14 @@ def _wake_summary(config, host, probed, wake_host, exchange, *, stopped=False):
         capability, verification = "session", "detected"
     elif config:
         capability = "unavailable"
-    return dict(
+    summary = dict(
         host=agent, capability=capability, verification=verification, state=state
     )
+    if state in ("failed", "retrying"):
+        reason = client.sanitize_failure_reason(raw.get("reason"), limit=160)
+        if reason:
+            summary["reason"] = reason
+    return summary
 
 
 def wake_summary(worker, stopped=False):
@@ -259,7 +264,36 @@ def report(worker, *, stopped=False):
                         timeout=3,
                     )
             except client.HTTPFailure as exc:
-                if exc.status == 409:
+                if exc.status == 400 and "reason" in payload.get("wake", {}):
+                    compat_payload = dict(
+                        payload,
+                        wake={k: v for k, v in payload["wake"].items() if k != "reason"},
+                    )
+                    try:
+                        if callable(agent_report):
+                            agent_report(token, compat_payload, timeout=3)
+                        else:
+                            client.request_json(
+                                server.base + "/api/bridge/agent-report",
+                                compat_payload,
+                                token=token,
+                                timeout=3,
+                            )
+                    except client.HTTPFailure as retry_exc:
+                        if retry_exc.status == 409:
+                            worker.last_report = None
+                            got_409 = True
+                        else:
+                            worker.last_report, worker.next_report = (
+                                payload,
+                                now + REPORT_INTERVAL,
+                            )
+                    else:
+                        worker.last_report, worker.next_report = (
+                            payload,
+                            now + REPORT_INTERVAL,
+                        )
+                elif exc.status == 409:
                     worker.last_report = None
                     got_409 = True
                 else:

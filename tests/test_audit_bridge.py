@@ -1,0 +1,1107 @@
+"""Comprehensive regression tests for all bridge/AI gameplay UX audit fixes."""
+
+import argparse
+import io
+import json
+import os
+import queue
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from bridge import (
+    agent_setup,
+    client,
+    deepseek_qq,
+    device,
+    dsh,
+    persona,
+    persona_files,
+    portable,
+    qq_install,
+    turn_context,
+    vault,
+    wake,
+    wake_transports,
+)
+from integrations import mcp_stdio
+
+
+def _ordinary_temp_parent():
+    if os.name != "nt":
+        return None
+    repo = Path(__file__).resolve().parents[1]
+    if not any(part.startswith(".") or part.lower() == "appdata" for part in repo.parts):
+        return repo
+    home = Path.home()
+    if not any(part.startswith(".") or part.lower() == "appdata" for part in home.parts):
+        return home
+    return repo
+
+
+def _rich_turn(*, role="pl", permissions=(), seat="seat-1", channel="ic"):
+    return {
+        "key": "a" * 64,
+        "target": {"room": "room-1", "seat": seat, "generation": 2},
+        "job": {
+            "id": "job-1",
+            "seat": seat,
+            "channel": channel,
+            "text": "行动吧",
+            "event": {"id": 10, "channel": channel, "text": "行动吧", "seat": "kp"},
+            "wakeReason": "mention",
+            "wakeBy": "human",
+            "expires": time.time() + 120,
+            "action_receipts": [
+                {
+                    "index": 0,
+                    "op": "game.roll",
+                    "ok": True,
+                    "result": {"id": "roll-pub", "total": 42, "expression": "1d100"},
+                },
+                {
+                    "index": 1,
+                    "op": "game.roll",
+                    "ok": True,
+                    "result": {"id": "roll-secret", "total": 13, "expression": "1d100"},
+                },
+                {
+                    "index": 2,
+                    "op": "game.change",
+                    "ok": False,
+                    "error": "需要主持审批",
+                },
+            ],
+        },
+        "context": {
+            "persona": {"notes": "A" * 1500},
+            "campaign": {
+                "notes": "B" * 1500,
+                "facts": [
+                    {
+                        "text": f"fact-{i}",
+                        "source": {"room": "room-1", "event": i, "channel": "ic"},
+                    }
+                    for i in range(1, 9)
+                ],
+            },
+            "snapshot": {
+                "id": "room-1",
+                "name": "阿卡姆旧宅",
+                "accessRevision": 3,
+                "me": {
+                    "id": seat,
+                    "name": "艾琳" if role == "pl" else "守秘人",
+                    "role": role,
+                    "permissions": list(permissions),
+                },
+                "events": [
+                    {"id": i, "channel": "ic", "text": f"公开线索 {i}"}
+                    for i in range(1, 9)
+                ]
+                + [
+                    {
+                        "id": 9,
+                        "channel": "system",
+                        "text": "艾琳 生命值 12 -> 9",
+                        "knowers": None,
+                    },
+                    {
+                        "id": 90,
+                        "channel": "system",
+                        "text": "仅某人可见的系统暗骰",
+                        "knowers": ["other-seat"],
+                    },
+                    {"id": 10, "channel": channel, "text": "行动吧", "seat": "kp"},
+                ],
+                "game": {
+                    "mode": "combat",
+                    "round": 2,
+                    "current": "u-hidden",
+                    "proxy": {"id": "npc-1", "name": "管家"},
+                    "initiative": [
+                        {"id": "u-1", "name": "艾琳", "seat": "seat-1", "hidden": False},
+                        {"id": "u-hidden", "name": "潜行深潜者", "hidden": True},
+                    ],
+                    "cards": [
+                        {
+                            "id": "card-self",
+                            "seat": seat,
+                            "name": "艾琳",
+                            "npc": False,
+                            "hp": 9,
+                            "hpMax": 12,
+                            "condition": "轻伤",
+                            "appearance": "黑色风衣",
+                            "core": {"STR": 50, "SAN": 60},
+                            "resources": {"MP": {"value": 10, "max": 12}},
+                            "resourceKeys": ["MP"],
+                            "statuses": [{"name": "潮湿", "public": True}],
+                            "archive": {"背景": "密斯卡托尼克大学毕业生"},
+                        },
+                        {
+                            "id": "card-ally",
+                            "seat": "seat-2",
+                            "name": "卡尔",
+                            "npc": False,
+                            "hp": 11,
+                            "hpMax": 11,
+                            "condition": "正常",
+                            "appearance": "手持油灯",
+                            "core": {"STR": 80, "SECRET_ALLY": 99},
+                            "statuses": [
+                                {"name": "警戒", "public": True},
+                                {"name": "秘密疯狂", "public": False},
+                            ],
+                            "archive": {"私密背景": "ALLY_PRIVATE_ARCHIVE"},
+                        },
+                        {
+                            "id": "card-npc-hidden",
+                            "name": "幕后黑手",
+                            "npc": True,
+                            "hidden": True,
+                            "appearance": "HIDDEN_NPC_APPEARANCE",
+                        },
+                    ],
+                    "rolls": [
+                        {"id": "roll-pub", "audience": None, "total": 42, "expression": "1d100"},
+                        {"id": "roll-secret", "audience": [seat], "total": 13, "expression": "1d100"},
+                        {"id": "roll-other", "audience": ["someone-else"], "total": 99},
+                    ],
+                    "requests": [
+                        {"id": "req-mine", "seat": seat, "card": "card-self", "status": "pending"},
+                        {"id": "req-other", "seat": "seat-2", "card": "card-ally", "status": "pending"},
+                    ],
+                },
+                "scenes": {
+                    "active": "sc-kp",
+                    "items": [
+                        {
+                            "id": "sc-kp",
+                            "name": "地下密室",
+                            "kind": "map",
+                            "visibility": "gm",
+                            "tokens": [
+                                {"id": "t1", "name": "艾琳", "seat": "seat-1", "x": 10, "y": 20, "hp": 9, "max_hp": 12, "secret": "TOK_SECRET"},
+                            ],
+                            "marks": [{"id": "m1", "label": "血迹", "x": 12, "y": 25}],
+                            "nodes": [
+                                {"id": "n1", "title": "旧日记", "text": "写着仪式日期"},
+                                {"id": "n2", "title": "码头仓库", "text": "夜里停靠货船"},
+                            ],
+                            "edges": [{"id": "e1", "from": "n1", "to": "n2", "label": "指向"}],
+                        }
+                    ],
+                },
+                "modules": [
+                    {"id": "mod-1", "name": "黑水溪", "kind": "scenario", "text": "KP 模组秘密大纲"}
+                ],
+                "npcAliases": ["老管家", "码头看守"],
+            },
+        },
+    }
+
+
+class Pillar1BlindPlayTests(unittest.TestCase):
+    def test_public_game_own_card_teammates_rolls_requests_proxy_and_system_events(self):
+        turn = _rich_turn(role="pl", seat="seat-1")
+        turn["context"]["snapshot"]["scenes"]["items"][0]["visibility"] = "all"
+        prompt = json.loads(wake_transports._prompt(turn, omit_trigger=True))
+        snap = prompt["context"]["snapshot"]
+        game = snap["game"]
+
+        # Own card receives rich stats, resources, statuses, appearance, and archive.
+        own = next(c for c in game["cards"] if c["id"] == "card-self")
+        self.assertEqual(own["hp"], 9)
+        self.assertEqual(own["hpMax"], 12)
+        self.assertEqual(own["core"], {"STR": 50, "SAN": 60})
+        self.assertEqual(own["resources"]["MP"]["value"], 10)
+        self.assertEqual(own["resourceKeys"], ["MP"])
+        self.assertIn("背景", own["archive"])
+
+        # Teammate card exposes public info only; hidden NPC and private secrets never leak.
+        ally = next(c for c in game["cards"] if c["id"] == "card-ally")
+        self.assertEqual(ally["name"], "卡尔")
+        self.assertEqual(ally["hp"], 11)
+        self.assertEqual(ally["appearance"], "手持油灯")
+        self.assertNotIn("core", ally)
+        self.assertNotIn("archive", ally)
+        self.assertEqual([s["name"] for s in ally["statuses"]], ["警戒"])
+        dumped = json.dumps(prompt, ensure_ascii=False)
+        for forbidden in ("SECRET_ALLY", "ALLY_PRIVATE_ARCHIVE", "HIDDEN_NPC_APPEARANCE", "秘密疯狂", "仅某人可见的系统暗骰"):
+            self.assertNotIn(forbidden, dumped)
+
+        # Visible system event, visible roll, relevant pending request, and proxy are included.
+        self.assertTrue(any(e["channel"] == "system" and "生命值 12 -> 9" in e["text"] for e in snap["events"]))
+        self.assertEqual([r["id"] for r in game["rolls"]], ["roll-pub"])
+        self.assertEqual([r["id"] for r in game["requests"]], ["req-mine"])
+        # Non-combat-GM PL hides hidden initiative unit and drops hidden current.
+        self.assertEqual([u["id"] for u in game["initiative"]], ["u-1"])
+        self.assertNotIn("current", game)
+
+        # Active public scene projects tokens, marks, nodes, and edges cleanly without extra secret fields.
+        scene = snap["scene"]
+        self.assertEqual(scene["tokens"][0]["x"], 10)
+        self.assertNotIn("secret", scene["tokens"][0])
+        self.assertEqual(scene["marks"][0]["label"], "血迹")
+        self.assertEqual(scene["nodes"][0]["title"], "旧日记")
+        self.assertEqual(scene["edges"][0]["label"], "指向")
+
+        # PL cannot see KP modules or npcAliases.
+        self.assertNotIn("modules", snap)
+        self.assertNotIn("npcAliases", snap)
+
+    def test_kp_and_assistant_visibility_and_qq_public_only_isolation(self):
+        kp_turn = _rich_turn(role="kp", seat="kp-1")
+        # Both wake_transports._prompt and turn_context.project grant authorized KP state.
+        kp_prompt = json.loads(wake_transports._prompt(kp_turn, omit_trigger=True))
+        kp_tc = turn_context.project(kp_turn, {})["context"]
+
+        for label, snap, receipts in (
+            ("wake_transports", kp_prompt["context"]["snapshot"], kp_prompt["job"]["action_receipts"]),
+            ("turn_context", kp_tc["snapshot"], turn_context.project(kp_turn, {})["job"]["action_receipts"]),
+        ):
+            with self.subTest(projection=label):
+                self.assertEqual(snap["scene"]["id"], "sc-kp")
+                self.assertEqual(snap["scene"]["tokens"][0]["name"], "艾琳")
+                self.assertEqual(snap["modules"][0]["name"], "黑水溪")
+                self.assertEqual(snap["npcAliases"], ["老管家", "码头看守"])
+                self.assertEqual([u["id"] for u in snap["game"]["initiative"]], ["u-1", "u-hidden"])
+                self.assertEqual(snap["game"]["current"], "u-hidden")
+                self.assertEqual(snap["game"]["proxy"]["id"], "npc-1")
+                # GM sees own secret roll in rolls and receipts, plus failed intent error.
+                self.assertIn("roll-secret", [r["id"] for r in snap["game"]["rolls"]])
+                secret_rcpt = next(r for r in receipts if r.get("index") == 1)
+                self.assertEqual(secret_rcpt["result"]["total"], 13)
+                err_rcpt = next(r for r in receipts if r.get("index") == 2)
+                self.assertEqual(err_rcpt["error"], "需要主持审批")
+                # GM sees all pending requests.
+                self.assertEqual(len(snap["game"]["requests"]), 2)
+
+        # Assistant with map + modules + combat permissions gets the same scoped views.
+        assist_turn = _rich_turn(role="assistant", permissions=("map", "modules", "npc", "combat"), seat="assist-1")
+        assist_prompt = json.loads(wake_transports._prompt(assist_turn, omit_trigger=True))
+        self.assertEqual(assist_prompt["context"]["snapshot"]["scene"]["id"], "sc-kp")
+        self.assertEqual(assist_prompt["context"]["snapshot"]["modules"][0]["id"], "mod-1")
+        self.assertEqual(assist_prompt["context"]["snapshot"]["npcAliases"], ["老管家", "码头看守"])
+
+        # QQ public_only=True MUST strip KP private scene, modules, hidden units, and secret rolls.
+        qq_prompt = json.loads(wake_transports._prompt(kp_turn, public_only=True))
+        qq_snap = qq_prompt["context"]["snapshot"]
+        self.assertNotIn("scene", qq_snap)
+        self.assertNotIn("modules", qq_snap)
+        self.assertNotIn("npcAliases", qq_snap)
+        self.assertNotIn("roll-secret", [r["id"] for r in qq_snap["game"].get("rolls", [])])
+        self.assertNotIn("u-hidden", [u["id"] for u in qq_snap["game"]["initiative"]])
+
+    def test_richer_prompt_budget_and_codex_followup_preserves_chat_events(self):
+        turn = _rich_turn(role="pl", seat="seat-1")
+        prompt = json.loads(wake_transports._prompt(turn, omit_trigger=True))
+        # Richer default budget preserves > 600 char notes and > 4 campaign facts.
+        self.assertEqual(len(prompt["context"]["persona"]["notes"]), 1500)
+        self.assertEqual(len(prompt["context"]["campaign"]["facts"]), 8)
+
+        # Codex doc follow-up caps oversized docs instead of wiping all chat events.
+        captured = []
+        huge_doc = {"path": "lore.md", "text": "密文设定" * 16000}
+
+        def fake_run(command, cwd, cancel, *, prompt, timeout):
+            captured.append(json.loads(prompt))
+            out = Path(command[command.index("--output-last-message") + 1])
+            out.write_text(json.dumps({"text": json.dumps({"text": "我记下了。"})}), encoding="utf-8")
+            return 0, b'{"type":"turn.completed"}\n', b""
+
+        def fake_rounds(_turn, _exchange, invoke, **_kw):
+            return invoke("", [huge_doc])
+
+        with (
+            patch.object(wake_transports, "_find_codex", return_value="fake-codex"),
+            patch.object(wake_transports, "_codex_custom_provider", return_value=None),
+            patch.object(wake_transports, "_run_process", side_effect=fake_run),
+            patch.object(persona, "local_rounds", side_effect=fake_rounds),
+        ):
+            reply = wake_transports.dispatch({"agent": "codex"}, turn)
+        self.assertEqual(reply, {"text": "我记下了。"})
+        self.assertGreaterEqual(len(captured[0]["context"]["snapshot"]["events"]), wake_transports.MIN_FOLLOWUP_EVENTS)
+        self.assertTrue(captured[0]["local_documents"][0].get("truncated"))
+
+
+class Pillar2WakeDeadlockAndFailReportingTests(unittest.TestCase):
+    def _make_turn(self, **job_overrides):
+        job = {
+            "id": "job-1",
+            "seat": "s",
+            "channel": "ic",
+            "text": "hi",
+            "expires": time.time() + 60,
+            "wakeReason": "mention",
+            "wakeBy": "human",
+        }
+        job.update(job_overrides)
+        return {
+            "key": "b" * 64,
+            "job": job,
+            "context": {"snapshot": {"id": "r", "game": {"mode": "story"}}},
+        }
+
+    def test_eligible_wake_combat_direct_free_and_ai_mentions(self):
+        # AI KP/PL combat turn via explicit decision="combat"
+        self.assertTrue(mcp_stdio.eligible_wake(self._make_turn(wakeReason="turn", wakeBy="ai", decision="combat")))
+        # Older server combat turn via snapshot game.mode == "combat"
+        combat_snap_turn = self._make_turn(wakeReason="turn", wakeBy="human")
+        combat_snap_turn["context"]["snapshot"]["game"]["mode"] = "combat"
+        self.assertTrue(mcp_stdio.eligible_wake(combat_snap_turn))
+        # Direct DM wake
+        self.assertTrue(mcp_stdio.eligible_wake(self._make_turn(wakeReason="direct", wakeBy="human", channel="dm/t1")))
+        self.assertTrue(mcp_stdio.eligible_wake(self._make_turn(wakeReason="direct", wakeBy="ai", channel="dm/t1")))
+        self.assertFalse(mcp_stdio.eligible_wake(self._make_turn(wakeReason="direct", wakeBy="human", channel="ic")))
+        # Free wake and AI-to-AI mention
+        self.assertTrue(mcp_stdio.eligible_wake(self._make_turn(wakeReason="free", wakeBy="human")))
+        self.assertTrue(mcp_stdio.eligible_wake(self._make_turn(wakeReason="mention", wakeBy="ai")))
+        # Safety guards still reject terminal, expired, missing reason, and non-combat turn
+        self.assertFalse(mcp_stdio.eligible_wake(self._make_turn(channel="terminal/1")))
+        self.assertFalse(mcp_stdio.eligible_wake(self._make_turn(expires=time.time() - 5)))
+        self.assertFalse(mcp_stdio.eligible_wake(self._make_turn(wakeReason=None)))
+        self.assertFalse(mcp_stdio.eligible_wake(self._make_turn(wakeReason="turn")))
+
+    def test_mcp_stdio_render_speech_limit_ipc_main_and_poisoned_response_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            turn = self._make_turn()
+            client.atomic_json(root / "active.json", {"expires": time.time() + 60, "active": [turn["key"]]})
+            client.atomic_json(root / (turn["key"] + ".request.json"), turn)
+            # Combined text + aside > 16000 rejected in mcp_stdio.
+            with self.assertRaisesRegex(ValueError, "too long"):
+                mcp_stdio.tool(root, "reply", {"key": turn["key"], "text": "a" * 15500, "aside": "b" * 600})
+
+            # mcp_stdio __main__ detects portable.json and exposes status via IPC.
+            import runpy
+
+            class _Stream(io.StringIO):
+                def reconfigure(self, **_kw):
+                    pass
+
+            (root / "portable.json").write_text("{}", encoding="utf-8")
+            init_line = json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}}) + "\n"
+            req_line = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n"
+            call_line = json.dumps({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "status", "arguments": {}},
+            }) + "\n"
+            fake_out = _Stream()
+            with (
+                patch.object(portable, "exchange_tool", return_value={"status": "ready"}) as ipc,
+                patch("sys.argv", ["mcp_stdio.py", "--exchange", str(root)]),
+                patch("sys.stdin", _Stream(init_line + req_line + call_line)),
+                patch("sys.stdout", fake_out),
+            ):
+                runpy.run_path(mcp_stdio.__file__, run_name="__main__")
+            lines = [json.loads(line) for line in fake_out.getvalue().splitlines() if line.strip()]
+            tool_names = [t["name"] for t in lines[1]["result"]["tools"]]
+            self.assertIn("status", tool_names)
+            ipc.assert_called_once_with(root.resolve(), "status", {})
+
+            # client.process_once deletes poisoned .response.json on combined >16000 and calls fail_job defensively.
+            memory = client.Memory(root / "mem")
+            memory.root.mkdir()
+            memory.initialize({"room": "r", "seat": "s", "owner": "o", "persona": "p"})
+            adapter = client.FileAdapter(root / "ex2")
+            adapter.bind(memory.manifest())
+            job = dict(turn["job"], event={"id": 1, "channel": "ic", "text": "hi"})
+            adapter.sync_active([job])
+            adapter.respond(job, turn["context"])
+            key = adapter.exchange_key(job)
+            resp_path = adapter.root / (key + ".response.json")
+            client.atomic_json(resp_path, {"text": "x" * 15500, "aside": "y" * 600})
+            server_real_fail = client.Server.fail_job
+            srv = client.Server("http://127.0.0.1:1")
+            with patch.object(srv, "action", side_effect=client.HTTPFailure(400)):
+                self.assertFalse(server_real_fail(srv, "job-1", "bad reply", stage="policy"))
+            server = Mock()
+            state = {
+                "cursor": 1,
+                "view": {
+                    "id": "r",
+                    "me": {"id": "s", "role": "pl", "admin": "o"},
+                    "events": [{"id": 1, "channel": "ic", "text": "hi"}],
+                    "settings": {},
+                },
+                "jobs": [job],
+                "control": [],
+            }
+            client.process_once(server, memory, adapter, "o", client.HostPolicy({}), state=state)
+            self.assertFalse(resp_path.exists())
+            self.assertEqual(adapter.receipts[key]["result"], "rejected")
+            server.fail_job.assert_called_once()
+
+    def test_wake_fail_bridge_reporting_and_device_sanitized_reason(self):
+        # sanitize_failure_reason strips filesystem paths and tokens, bounded to 160 chars.
+        raw = r"Error at C:\Users\alice\secret\file.py with at1_" + ("A" * 43) + " " + ("x" * 200)
+        clean = client.sanitize_failure_reason(raw, limit=160)
+        self.assertLessEqual(len(clean), 160)
+        self.assertNotIn("alice", clean)
+        self.assertNotIn("at1_", clean)
+
+        # device._wake_summary includes reason on failed/retrying, omits on queued.
+        with tempfile.TemporaryDirectory() as tmp:
+            ex_dir = Path(tmp)
+            queued_host = Mock()
+            queued_host.status.return_value = {"enabled": True, "agent": "codex", "status": "queued", "reason": "ignored"}
+            self.assertNotIn("reason", device._wake_summary({"agent": "codex"}, "other", False, queued_host, ex_dir))
+            failed_host = Mock()
+            failed_host.status.return_value = {"enabled": True, "agent": "codex", "status": "failed", "reason": raw}
+            failed_summary = device._wake_summary({"agent": "codex"}, "other", False, failed_host, ex_dir)
+            self.assertIn("reason", failed_summary)
+            self.assertNotIn("alice", failed_summary["reason"])
+
+            # device.report falls back cleanly when older server rejects wake.reason with HTTP 400.
+            sent = []
+            srv = Mock()
+
+            def fake_report(_token, payload, **_kw):
+                sent.append(payload)
+                if len(sent) == 1 and "reason" in payload.get("wake", {}):
+                    raise client.HTTPFailure(400)
+                return {"ok": True}
+
+            srv.agent_report.side_effect = fake_report
+            rep_worker = portable.Worker(srv, "ident", "at1_" + "a" * 43, ex_dir, ex_dir, None, None)
+            rep_worker.generation = 1
+            rep_worker.wake_config = {"agent": "codex"}
+            rep_worker.wake_host = failed_host
+            device.report(rep_worker)
+            self.assertEqual(len(sent), 2)
+            self.assertIn("reason", sent[0]["wake"])
+            self.assertNotIn("reason", sent[1]["wake"])
+
+            # wake.Listener terminal failure calls exchange.fail(...) -> Worker wake_fail -> server.fail_job.
+            worker = portable.Worker(Mock(), "ident", "at1_" + "a" * 43, ex_dir, ex_dir, None, None)
+            worker.ready = True
+            worker.target = {"room": "r1", "seat": "s1", "generation": 1, "accessRevision": 1}
+            worker.server.lease = "lease-1"
+            worker.route = (Mock(), Mock(receipts={}))
+            worker.nudge = Mock()
+            worker.schedule_report = Mock()
+            local_ex = portable.LocalExchange(worker)
+            turn = {
+                "key": "c" * 64,
+                "target": {"room": "r1", "seat": "s1", "generation": 1},
+                "job": {"id": "job-fail", "seat": "s1", "channel": "ic", "expires": time.time() + 60},
+            }
+            local_ex.fail(turn, "模型额度已用尽", stage="generate")
+            worker.server.fail_job.assert_called_once()
+            self.assertEqual(worker.server.fail_job.call_args.args[0], "job-fail")
+            self.assertEqual(worker.route[1].receipts[turn["key"]], {"result": "failed"})
+
+
+class Pillar3BlipsAndFrameOverflowTests(unittest.TestCase):
+    def test_worker_wake_poll_uses_cached_state_during_inflight_heartbeat(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            adapter = client.FileAdapter(root / "ex")
+            turn = {
+                "key": "d" * 64,
+                "job": {
+                    "id": "job-1",
+                    "seat": "s1",
+                    "channel": "ic",
+                    "text": "hi",
+                    "expires": time.time() + 120,
+                    "wakeReason": "mention",
+                    "wakeBy": "human",
+                },
+                "context": {"snapshot": {"id": "r1", "accessRevision": 5}},
+            }
+            client.atomic_json(adapter.root / "active.json", {"expires": time.time() + 120, "active": [turn["key"]]})
+            client.atomic_json(adapter.root / (turn["key"] + ".request.json"), turn)
+            worker = portable.Worker(Mock(), "ident", "at1_" + "a" * 43, root, root, None, None)
+            worker.ready = True
+            worker.access_revision = 5
+            worker.target = {"room": "r1", "seat": "s1", "generation": 1, "accessRevision": 5}
+            worker.route = (Mock(), adapter)
+            worker.verify_exchange = Mock(return_value=True)
+
+            # Periodic keyed heartbeat skips remote verify_exchange!
+            res = worker.wake_tool("wake_poll", {"key": turn["key"]})
+            self.assertEqual(res["turn"]["key"], turn["key"])
+            worker.verify_exchange.assert_not_called()
+
+            # Initial claim (key=None) and explicit verify=True DO call verify_exchange.
+            worker.wake_tool("wake_poll", {})
+            self.assertEqual(worker.verify_exchange.call_count, 1)
+            worker.wake_tool("wake_poll", {"key": turn["key"], "verify": True})
+            self.assertEqual(worker.verify_exchange.call_count, 2)
+
+            # Final wake_reply ALWAYS calls verify_exchange.
+            worker.nudge = Mock()
+            worker.wake_tool("wake_reply", {"key": turn["key"], "text": "收到"})
+            self.assertEqual(worker.verify_exchange.call_count, 3)
+
+    def test_wake_listener_and_dsh_tolerate_transient_bridge_unverified(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ex = Mock()
+            ex.session = "s"
+            turn = {
+                "key": "e" * 64,
+                "target": {"room": "r1", "seat": "s1", "generation": 1},
+                "job": {"id": "j1", "seat": "s1", "channel": "ic", "expires": time.time() + 120},
+                "context": {"snapshot": {"id": "r1", "accessRevision": 1}},
+            }
+            listener = wake.Listener(ex, {"agent": "codex"}, Path(tmp))
+            alive_gate = threading.Event()
+            with patch.object(
+                wake_transports,
+                "dispatch",
+                side_effect=lambda _cfg, _turn, cancel: (alive_gate.wait(5), {"text": "ok"})[1],
+            ):
+                listener.mark(turn, "running", 1)
+                started = wake.Dispatch({"agent": "codex"}, turn)
+                listener.inflight = started
+                try:
+                    ex.poll.side_effect = wake.BridgeUnverified("transient blip")
+                    # 1st and 2nd blips tolerated without cancelling active thread.
+                    self.assertFalse(listener.finish())
+                    self.assertFalse(started.cancel.is_set())
+                    self.assertFalse(listener.finish())
+                    self.assertFalse(started.cancel.is_set())
+                    # 3rd consecutive blip cancels.
+                    self.assertFalse(listener.finish())
+                    self.assertTrue(started.cancel.is_set())
+                finally:
+                    alive_gate.set()
+                    started.thread.join(timeout=2)
+
+    def test_dsh_acp_4096_frame_queue_and_max_steps_hint(self):
+        # Verify ACP queue holds 4096 frames without overflowing on rapid streaming bursts.
+        acp = dsh.ACP.__new__(dsh.ACP)
+        acp.frames = queue.Queue(4096)
+        acp.closed = threading.Event()
+        acp.process = Mock()
+        acp.process.stdout = io.BytesIO(
+            b"".join(
+                json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"n": i}}).encode() + b"\n"
+                for i in range(400)
+            )
+        )
+        acp._read()
+        self.assertEqual(acp.frames.qsize(), 400)
+        self.assertTrue(acp.closed.is_set())
+        self.assertIn("max 3 steps", dsh.PUBLIC_ACTIONS)
+        self.assertIn("Final step (3/3)", dsh.FINAL_STEP_NOTE)
+
+
+class Pillar4SanitizationAndMemoryQualityTests(unittest.TestCase):
+    def test_codex_read_reply_and_scope_reply_sanitization(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result_path = Path(tmp) / "out.json"
+            inner = {
+                "text": "好主意。",
+                "aside": None,
+                "intents": [{"op": "game.roll", "data": {"expression": "1d100"}}] * 25,
+                "continue": None,
+                "memory": {
+                    "campaign": [
+                        {"text": "合法事实", "event": 1, "extra": "drop-me"},
+                        {"text": "", "event": 1},
+                        "bad-item",
+                    ],
+                    "persona": None,
+                },
+            }
+            wrapped = "<think>let me reason</think>\n```json\n" + json.dumps(inner, ensure_ascii=False) + "\n```"
+            result_path.write_text(json.dumps({"text": wrapped}), encoding="utf-8")
+            parsed = wake_transports._read_reply(b'{"type":"turn.completed"}\n', result_path)
+            self.assertEqual(parsed["text"], "好主意。")
+            self.assertNotIn("aside", parsed)
+            self.assertNotIn("continue", parsed)
+
+            prompt = {
+                "job": {"channel": "ic", "event": {"id": 1}},
+                "context": {"snapshot": {"events": [{"id": 1, "channel": "ic", "text": "hello"}]}},
+            }
+            scoped = wake_transports._scope_reply(parsed, prompt)
+            self.assertEqual(len(scoped["intents"]), 20)
+            self.assertEqual(scoped["memory"], {"campaign": [{"text": "合法事实", "event": 1}]})
+
+    def test_dsh_nonce_plain_prose_memory_sanitize_and_acp_errors(self):
+        self.assertEqual(dsh._clean_nonce("<think>ok</think>\n```txt\n`abc123`\n```"), "abc123")
+
+        # Plain RP prose fallback works; broken JSON or error strings are still rejected.
+        material = json.dumps({
+            "job": {"id": "j", "channel": "ic", "text": "hi", "event": {"id": 1}},
+            "context": {"snapshot": {"id": "r", "me": {"role": "pl"}, "events": [{"id": 1, "channel": "ic", "text": "hi"}]}},
+        })
+        peer = Mock(document_reads=0)
+        peer.prompt.return_value = "<think>thinking</think>他推开沉重的木门，向屋内望去。"
+        self.assertEqual(dsh._answer(peer, material), {"text": "他推开沉重的木门，向屋内望去。"})
+
+        for bad in ('{"text": "broken', "Error: 401 unauthorized"):
+            peer.prompt.return_value = bad
+            with self.assertRaises(dsh.Error):
+                dsh._answer(peer, material)
+
+        # Invalid memory entries are sanitized instead of dropping the whole reply.
+        peer.prompt.return_value = json.dumps({
+            "text": "我检查了地板。",
+            "memory": {
+                "campaign": [{"text": "发现刮痕", "event": 1, "unknown": 123}, {"bad": True}],
+                "persona": "not-a-list",
+            },
+        })
+        ans = dsh._answer(peer, material)
+        self.assertEqual(ans["text"], "我检查了地板。")
+        self.assertEqual(ans["memory"], {"campaign": [{"text": "发现刮痕", "event": 1}]})
+
+        # Descriptive _acp_error distinguishes 429, 401, context length, and model errors.
+        acp = dsh.ACP.__new__(dsh.ACP)
+        self.assertIn("429", acp._acp_error("session/prompt", {"message": "HTTP 429 rate limit exceeded"}))
+        self.assertIn("401/403", acp._acp_error("session/prompt", {"message": "401 unauthorized api key"}))
+        self.assertIn("上下文", acp._acp_error("session/prompt", {"message": "maximum context length exceeded"}))
+        self.assertIn("模型不可用", acp._acp_error("session/prompt", {"message": "model_not_found: bad-model"}))
+
+    def test_qq_coc_roll_fields_mismatch_inactive_status_patch_and_install_version(self):
+        reply = deepseek_qq.table_reply({
+            "text": "我检定侦查。",
+            "intents": [
+                {
+                    "op": "game.roll",
+                    "data": {
+                        "expression": "1d100",
+                        "target": 65,
+                        "bonus": 1,
+                        "attribute": "侦查",
+                        "attributeMode": "skill",
+                        "advantage": "adv",
+                        "modifier": 2,
+                        "initiative": False,
+                    },
+                }
+            ],
+        })
+        self.assertEqual(reply["intents"][0]["data"]["target"], 65)
+        self.assertEqual(reply["intents"][0]["data"]["bonus"], 1)
+        self.assertEqual(reply["intents"][0]["data"]["advantage"], "adv")
+
+        # TableSession updates status to inactive/room_changed on room mismatch.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ex = root / "ex"
+            ex.mkdir()
+            link = root / "link.json"
+            config = {
+                "room": "room-A",
+                "seat": "seat-A",
+                "exchange": str(ex),
+                "linkId": "a" * 32,
+                "conversation": "group:123",
+            }
+            statuses = []
+            session = deepseek_qq.TableSession(
+                link,
+                config,
+                Mock(),
+                on_status=lambda st, **kw: statuses.append({"status": st, **kw}),
+            )
+            session.offered = ("k", "k2", {"room": "room-A", "seat": "seat-A"})
+            mismatched_turn = {
+                "key": "f" * 64,
+                "target": {"room": "room-B", "seat": "seat-B", "generation": 2},
+                "job": {"id": "j1", "seat": "seat-B", "channel": "ic", "expires": time.time() + 60, "event": {"id": 1, "channel": "ic"}},
+                "context": {"snapshot": {"id": "room-B", "me": {"id": "seat-B", "role": "pl"}}},
+            }
+            self.assertIsNone(session.projected(mismatched_turn))
+            self.assertIsNone(session.offered)
+            self.assertEqual(statuses[-1], {"status": "inactive", "reason": "room_changed", "enabled": False})
+
+        # qq-bridge.patch sets err.code = BYOH_NOT_ADMITTED and qq_install documents expected version.
+        patch_text = (Path(__file__).resolve().parents[1] / "integrations" / "deepseek_qq" / "qq-bridge.patch").read_text(encoding="utf-8")
+        self.assertIn("BYOH_NOT_ADMITTED", patch_text)
+        self.assertEqual(qq_install.EXPECTED_VERSION, "Derpyu520/qq-bridge 0.2.1-r1")
+
+    def test_persona_excerpt_64_retry_hint_quota_refresh_and_narrowed_creds(self):
+        self.assertEqual(persona._EXCERPT, 64)
+        # 3-word names like "Miskatonic University" pass; >=64-char verbatim passage is blocked.
+        doc = "She studied at Miskatonic University. " + ("X" * 70)
+        persona.check_reply({"text": "I graduated from Miskatonic University yesterday."}, [doc])
+        with self.assertRaises(client.BridgeError):
+            persona.check_reply({"text": "Quote: " + ("X" * 66)}, [doc])
+
+        # Per-attempt job ID gives fresh quota on retry.
+        turn = {"key": "1" * 64, "job": {"id": "j", "step": 0}}
+        self.assertNotEqual(persona._job_id(turn, attempt=1), persona._job_id(turn, attempt=2))
+
+        # Narrowed _CREDENTIAL_NAMES allows normal TRPG filenames while blocking real credentials.
+        with tempfile.TemporaryDirectory(dir=_ordinary_temp_parent()) as tmp:
+            base = Path(tmp).resolve()
+            home = base / "home"
+            folder = home / "Documents" / "campaign-pc"
+            folder.mkdir(parents=True)
+            master = folder / "master.md"
+            master.write_text("主卡内容", encoding="utf-8")
+            with patch.object(Path, "home", return_value=home):
+                card = persona_files.load_card(master)
+                for allowed in ("secrets.md", "shadow-monk.md", "Shadows-of-Arkham/notes.md", "tokens.md"):
+                    p = folder / allowed
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text("ok", encoding="utf-8")
+                    self.assertEqual(persona_files.DocumentReader(card).read(allowed), "ok")
+                for blocked in (".env", ".credentials", "id_rsa.txt", "api_key.md", "passwords.yaml"):
+                    p = folder / blocked
+                    p.write_text("secret", encoding="utf-8")
+                    with self.assertRaises(persona_files.CardError):
+                        persona_files.DocumentReader(card).read(blocked)
+            self.assertIn("OneDrive", persona_files._LINK_ERROR)
+
+            # refresh_turn updates master_card text & _card_revision cleanly on retry.
+            ex = home / "exchange"
+            ex.mkdir(parents=True)
+            with patch.dict(os.environ, HOME=str(home), USERPROFILE=str(home)):
+                persona.configure(ex, master)
+                t = {"context": {"master_card": {"text": "old"}, "_card_revision": "stale"}}
+                master.write_text("更新后的主卡", encoding="utf-8")
+                refreshed = persona.refresh_turn(ex, t)
+                self.assertEqual(refreshed["context"]["master_card"]["text"], "更新后的主卡")
+                self.assertNotEqual(refreshed["context"]["_card_revision"], "stale")
+
+    def test_shared_persona_reflection_with_room_name_and_snapshot_write_skip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shared = client.SharedPersona(root / "shared", "p1")
+            shared.initialize()
+            mem = client.Memory(root / "seat")
+            mem.root.mkdir()
+            mem.initialize({"room": "r1", "seat": "s1", "owner": "o", "persona": "p1"})
+            mem.shared = shared
+            snap = {
+                "id": "r1",
+                "name": "雾港调查团",
+                "eventsComplete": True,
+                "events": [{"id": 1, "channel": "ic", "text": "其他玩家说：雾气变浓了。"}],
+            }
+            mem.sync(snap, 1)
+            client.append_model_memory(
+                mem,
+                {"id": "j1", "channel": "ic"},
+                {"memory": {"persona": [{"event": 1, "text": "我对港口浓雾保持警惕"}]}},
+            )
+            pub = mem.context()["shared_persona"]["public_memories"]
+            self.assertEqual(pub[0]["text"], "我对港口浓雾保持警惕")
+            self.assertEqual(pub[0]["source"]["roomName"], "雾港调查团")
+
+            # Identical subsequent sync skips redundant snapshot.json rewrite!
+            writes = []
+            real_atomic = client.atomic_json
+
+            def count_atomic(path, payload):
+                writes.append(Path(path).name)
+                return real_atomic(path, payload)
+
+            with patch.object(client, "atomic_json", side_effect=count_atomic):
+                mem.sync(snap, 2)
+            self.assertNotIn("snapshot.json", writes)
+            self.assertIn("sync.json", writes)
+
+
+class Pillar5ProxyCodexDSHResetAndDiagnosticsTests(unittest.TestCase):
+    def test_client_proxy_no_proxy_and_localhost_loopback(self):
+        self.assertTrue(client.is_loopback("localhost"))
+        self.assertTrue(client.is_loopback("LOCALHOST."))
+        srv_local = client.Server("http://localhost:8765")
+        self.assertEqual(srv_local.base, "http://localhost:8765")
+
+        with patch.dict(os.environ, {"NO_PROXY": ".example.com,10.0.0.0/8"}, clear=False):
+            self.assertTrue(client._no_proxy_match("api.example.com", 443))
+            self.assertTrue(client._no_proxy_match("10.0.1.5", 443))
+            self.assertFalse(client._no_proxy_match("other.org", 443))
+
+        with patch.dict(
+            os.environ,
+            {
+                "HTTPS_PROXY": "http://user:pass@proxy.local:8080",
+                "HTTP_PROXY": "http://proxy.local:3128",
+                "NO_PROXY": "bypass.example.com",
+            },
+            clear=False,
+        ):
+            # Loopback always bypasses proxy.
+            self.assertIsNone(client._resolve_proxy("http", "localhost", 8765))
+            self.assertIsNone(client._resolve_proxy("https", "127.0.0.1", 8443))
+            # NO_PROXY host bypasses proxy.
+            self.assertIsNone(client._resolve_proxy("https", "bypass.example.com", 443))
+            # External HTTPS uses HTTPS_PROXY with tunnel + Proxy-Authorization.
+            proxy = client._resolve_proxy("https", "table.example.org", 443)
+            self.assertEqual(proxy[:2], ("proxy.local", 8080))
+            self.assertTrue(proxy[2].startswith("Basic "))
+            conn = client._build_connection(
+                "https", "table.example.org", 443, timeout=5, proxy=proxy
+            )
+            self.assertEqual((conn.host, conn.port), ("proxy.local", 8080))
+            self.assertEqual((conn._tunnel_host, conn._tunnel_port), ("table.example.org", 443))
+            self.assertIn("Proxy-Authorization", conn._tunnel_headers)
+
+    def test_windows_codex_cmd_resolution_and_custom_provider(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "npm"
+            script = bin_dir / "node_modules" / "@openai" / "codex" / "bin" / "codex.js"
+            script.parent.mkdir(parents=True)
+            script.write_text("// codex", encoding="utf-8")
+            cmd_path = bin_dir / "codex.cmd"
+            cmd_path.write_text(
+                '@ECHO off\r\n"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n',
+                encoding="utf-8",
+            )
+            node_bin = root / "node.exe"
+            node_bin.write_text("", encoding="utf-8")
+            if os.name == "nt":
+                wake_transports.validate_config({"agent": "codex", "executable": str(cmd_path)})
+            with patch.object(wake_transports.shutil, "which", return_value=str(node_bin)):
+                argv = wake_transports._resolve_codex_cmd(str(cmd_path))
+            self.assertEqual(len(argv), 2)
+            self.assertIn("node", Path(argv[0]).name.lower())
+            self.assertEqual(argv[1], str(script.resolve()))
+
+            # Custom provider loaded cleanly from $CODEX_HOME/config.toml.
+            codex_home = root / "codex-home"
+            codex_home.mkdir()
+            (codex_home / "config.toml").write_text(
+                'model_provider = "custom_openai"\n'
+                '[model_providers.custom_openai]\n'
+                'name = "My Proxy"\n'
+                'base_url = "https://api.example.org/v1"\n'
+                'env_key = "CUSTOM_OPENAI_KEY"\n'
+                'wire_api = "responses"\n',
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}):
+                custom = wake_transports._codex_custom_provider()
+            self.assertEqual(custom["id"], "custom_openai")
+            self.assertEqual(custom["env_key"], "CUSTOM_OPENAI_KEY")
+            self.assertEqual(custom["base_url"], "https://api.example.org/v1")
+
+    def test_dsh_supported_versions_selected_provider_only_and_specific_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            packages = root / "packages"
+            for name in ("dsh", "dsh-base", "dsh-acp-app", "dsh-acp"):
+                (packages / name).mkdir(parents=True)
+                (packages / name / "package.json").write_text(json.dumps({"version": "9.9.9"}), encoding="utf-8")
+            entry = packages / "dsh" / "lib" / "bin.js"
+            entry.parent.mkdir(parents=True)
+            entry.write_text("", encoding="utf-8")
+            cfg = {
+                "agent": "dsh",
+                "node": str(root / "node"),
+                "entry": str(entry),
+                "home": str(root),
+                "workspace": str(root),
+                "profile": "acp",
+                "model": None,
+                "session": None,
+            }
+            with self.assertRaisesRegex(dsh.Error, "0\\.2\\.2-rc\\.1.*0\\.2\\.2-rc\\.5"):
+                dsh.settings(cfg)
+
+            # Unused http:// Ollama provider does NOT break a valid https:// selected provider.
+            for name in ("dsh", "dsh-base", "dsh-acp-app", "dsh-acp"):
+                (packages / name / "package.json").write_text(json.dumps({"version": "0.2.2-rc.5"}), encoding="utf-8")
+            hashes = {}
+            for name in ("dsh-base", "dsh-acp-app"):
+                data = f"{name}-content".encode()
+                (packages / name / "cordis.patch.yml").write_bytes(data)
+                import hashlib
+                hashes[name] = hashlib.sha256(data).hexdigest()
+            profile = root / "profiles" / "acp" / "cordis.patch.yml"
+            profile.parent.mkdir(parents=True)
+            profile.write_text("[]", encoding="utf-8")
+            parsed_profile = {
+                "llm-pi-ai": {
+                    "providers": {
+                        "ollama": {
+                            "baseURL": "http://127.0.0.1:11434/v1",
+                            "apiKeyEnv": "OLLAMA_KEY",
+                        },
+                        "deepseek": {
+                            "baseURL": "https://api.deepseek.com/v1",
+                            "apiKeyEnv": "DEEPSEEK_API_KEY",
+                        },
+                    }
+                },
+                "acp": {"provider": "deepseek", "model": "deepseek-chat"},
+            }
+            import subprocess
+            completed = subprocess.CompletedProcess([], 0, json.dumps(parsed_profile).encode("utf-8"), b"")
+            with (
+                patch.object(dsh, "BUNDLES", hashes),
+                patch.object(dsh.subprocess, "run", return_value=completed),
+            ):
+                overlay, route, effort = dsh.settings(cfg)
+            self.assertEqual(route, {"provider": "deepseek", "model": "deepseek-chat"})
+            self.assertIsNone(effort)
+            llm_row = next(row for row in overlay if row.get("id") == "llm-pi-ai")
+            self.assertIn("deepseek", llm_row["config"]["providers"])
+            self.assertNotIn("ollama", llm_row["config"]["providers"])
+            # Selecting the invalid http:// Ollama provider itself still fails closed!
+            with (
+                patch.object(dsh, "BUNDLES", hashes),
+                patch.object(dsh.subprocess, "run", return_value=completed),
+                self.assertRaisesRegex(dsh.Error, "ollama"),
+            ):
+                dsh.settings(dict(cfg, model="ollama/llama3"))
+
+            # dsh.discover names exact failing CLI flag.
+            ns = argparse.Namespace(
+                dsh_bin=str(root / "missing-dsh"),
+                dsh_home=str(root),
+                workspace=str(root),
+                dsh_profile=None,
+                wake_model=None,
+                dsh_session=None,
+            )
+            with self.assertRaisesRegex(dsh.Error, "--dsh-bin"):
+                dsh.discover(ns)
+
+    def test_agent_setup_reset_memory_dsh_stage_hash_and_bad_code_preservation(self):
+        # Legacy code + --reset-memory rejected cleanly.
+        with self.assertRaisesRegex(client.BridgeError, "--reset-memory"):
+            agent_setup.run_bridge(
+                Mock(),
+                "legacy-code",
+                None,
+                None,
+                lambda _r: None,
+                reset_memory=True,
+            )
+
+        # Server.enter_agent forwards resetMemory=True when requested.
+        srv = client.Server("http://127.0.0.1:8765")
+        sent = []
+        with patch.object(client, "request_json", side_effect=lambda _u, body, *_a, **_kw: sent.append(body) or {"state": "ready"}):
+            srv.enter_agent("at1_" + "a" * 43, {"room": "r", "seat": "s", "generation": 1}, {"rooms": {}}, reset_memory=True)
+        self.assertTrue(sent[0]["resetMemory"])
+
+        # dsh_stage normalizes paths to identical staging hash and keeps staging on bad pairing code.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = root / "ws"
+            ws.mkdir()
+            dsh_cfg_a = {
+                "agent": "dsh",
+                "node": str(root / "node"),
+                "entry": str(root / "bin.js"),
+                "home": str(root / "dsh-home"),
+                "workspace": str(ws),
+                "profile": "acp",
+                "model": None,
+                "session": None,
+            }
+            dsh_cfg_b = dict(dsh_cfg_a, workspace=str(ws / "." / "..\\" / "ws"))
+            self.assertEqual(
+                agent_setup._norm_dsh_config(dsh_cfg_a),
+                agent_setup._norm_dsh_config(dsh_cfg_b),
+            )
+            fake_home = root / "home"
+            fake_home.mkdir()
+            args = argparse.Namespace(
+                memory=None,
+                persona_dir=None,
+                master_card=None,
+                token_store="memory",
+                host="other",
+                foreground=True,
+                reset_memory=True,
+            )
+            emitted = []
+            ready_ev = threading.Event()
+            seen_codes = []
+            seen_reset = []
+
+            def fake_emit(obj):
+                emitted.append(obj)
+                if obj.get("status") == "awaiting_pair":
+                    ready_ev.set()
+
+            def fake_run_bridge(_srv, code, _mem, _pdir, paired_cb, _cfg, **kw):
+                seen_codes.append(code)
+                seen_reset.append(kw.get("reset_memory"))
+                if code.endswith("bad"):
+                    raise client.BridgeError("配对码无效或已过期")
+                paired_cb({"ok": True, "exchange": str(root / "ex")})
+                return 0
+
+            bad_code = "a1_" + ("a" * 40) + "bad"
+            good_code = "a1_" + ("b" * 43)
+            with (
+                patch.object(Path, "home", return_value=fake_home),
+                patch.object(agent_setup.signal, "signal"),
+                patch.object(dsh, "settings", return_value=([], [], None)),
+                patch.object(dsh, "preflight", return_value={"capability": "cold", "verification": "probed"}),
+                patch.object(agent_setup, "emit", side_effect=fake_emit),
+                patch.object(agent_setup, "run_bridge", side_effect=fake_run_bridge),
+            ):
+                stage_key = client.archive_hash([
+                    srv.origin,
+                    agent_setup._norm_dsh_config(dsh_cfg_a),
+                    None,
+                    None,
+                    "memory",
+                    None,
+                    True,
+                ])
+                stage_dir = fake_home / ".byoh-agents" / ("probe-" + stage_key)
+                worker_thread = threading.Thread(
+                    target=agent_setup.dsh_stage,
+                    args=(srv, dsh_cfg_a, args, "_doctor", []),
+                    daemon=True,
+                )
+                worker_thread.start()
+                try:
+                    self.assertTrue(ready_ev.wait(timeout=5))
+                    res1 = portable.ipc_connection(stage_dir, "activate", {"code": bad_code}, reply_timeout=5)
+                    self.assertFalse(res1["ok"])
+                    self.assertIn("配对码无效", res1["error"])
+                    # Staging stays alive after a bad code so a fresh code succeeds without re-running doctor!
+                    res2 = portable.ipc_connection(stage_dir, "activate", {"code": good_code}, reply_timeout=5)
+                    self.assertTrue(res2["ok"])
+                finally:
+                    worker_thread.join(timeout=5)
+            self.assertEqual(seen_codes, [bad_code, good_code])
+            self.assertEqual(seen_reset, [True, True])
+
+    def test_portable_wake_error_vault_fallback_hint_and_setup_doc(self):
+        # Vault concrete _VaultFailure includes --token-store memory hint; generic exceptions redact.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / ("a" * 64)
+            root.mkdir()
+            backend = Mock()
+            backend.save.side_effect = vault._VaultFailure("DPAPI failed")
+            with (
+                patch.object(vault, "_Windows", return_value=backend),
+                patch.object(vault.sys, "platform", "win32"),
+            ):
+                store = vault.Store(root)
+            with self.assertRaisesRegex(client.BridgeError, r"DPAPI failed.*--token-store memory"):
+                store.save("at1_" + "a" * 43)
+
+        # WakeHost.start preserves concrete error text.
+        host = portable.WakeHost(Mock())
+        with (
+            patch.object(wake_transports, "validate_config", side_effect=wake_transports.WakeTransportError("具体启动原因")),
+            self.assertRaisesRegex(client.BridgeError, "具体启动原因"),
+        ):
+            host.start({"agent": "codex"})
+
+        # web/agent-setup.md documents --reset-memory and proxy env vars.
+        doc = (Path(__file__).resolve().parents[1] / "web" / "agent-setup.md").read_text(encoding="utf-8")
+        self.assertIn("--reset-memory", doc)
+        self.assertIn("HTTPS_PROXY", doc)
+        self.assertIn("NO_PROXY", doc)
+
+
+if __name__ == "__main__":
+    unittest.main()

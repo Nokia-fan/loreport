@@ -41,9 +41,10 @@ _SYSTEM_ROOT_NAMES = {
     "program files (x86)",
 }
 _CREDENTIAL_NAMES = re.compile(
-    r"(?:^|[._\s-])(?:credentials?|secrets?|passwords?|passwd|shadow|"
-    r"(?:(?:access|refresh|auth|session)[._\s-]*)?tokens?|"
-    r"(?:api|private|access|ssh)[._\s-]*keys?|service[._\s-]*accounts?|"
+    r"(?:^|[._\s-])(?:credentials?|passwords?|passwd|"
+    r"(?:api|client|app|auth|jwt|oauth|signing|webhook)[._\s-]*secrets?|"
+    r"(?:access|refresh|auth|session|bearer|oauth|api)[._\s-]*tokens?|"
+    r"(?:api|private|access|ssh|signing)[._\s-]*keys?|service[._\s-]*accounts?|"
     r"id[._\s-]*(?:rsa|dsa|ecdsa|ed25519)|密码|凭据|密钥|令牌)(?:$|[._\s-])",
     re.IGNORECASE,
 )
@@ -60,7 +61,10 @@ _INVALID_RELATIVE = (
     "请填写人格卡目录内的相对文件路径，不能使用盘符、绝对路径或上级目录。"
 )
 _INACCESSIBLE = "无法打开人格卡或文档，请确认文件存在且当前用户有读取权限。"
-_LINK_ERROR = "请使用普通本地文件和目录，禁止链接、联接和重解析点。"
+_LINK_ERROR = (
+    "请使用普通本地文件和目录，禁止链接、联接和重解析点"
+    "（若文件位于 Windows OneDrive 同步目录，请移至非 OneDrive 的普通本地文件夹）。"
+)
 _LOCATION_WARNING = (
     "人格卡位于通用或受保护的目录，仅可读取主卡。请将卡片和文档移到独立的普通子目录。"
 )

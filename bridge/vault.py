@@ -16,8 +16,13 @@ import tempfile
 from .client import BridgeError, check_path
 
 _ERROR = "secure credential storage unavailable"
+_FALLBACK_HINT = "use --token-store memory as fallback"
 _TOKEN = re.compile(r"at1_[A-Za-z0-9_-]{43}\Z", re.ASCII)
 _IDENTITY = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
+
+
+class _VaultFailure(OSError):
+    """A safe, redacted platform-level credential store error."""
 
 
 def _valid(value):
@@ -65,7 +70,7 @@ class _Windows:
             1,
             ctypes.byref(out),
         ):
-            raise OSError("DPAPI failed")
+            raise _VaultFailure("DPAPI failed")
         try:
             return ctypes.string_at(out.data, out.size)
         finally:
@@ -116,7 +121,7 @@ class _Windows:
         if handle == ctypes.c_void_p(-1).value:
             if ctypes.get_last_error() in (2, 3):
                 return None
-            raise OSError("credential open failed")
+            raise _VaultFailure("credential open failed")
 
         class _TagInfo(ctypes.Structure):
             _fields_ = [("attributes", ctypes.c_ulong), ("tag", ctypes.c_ulong)]
@@ -129,7 +134,7 @@ class _Windows:
                 )
                 or info.attributes & 0x400
             ):
-                raise OSError("invalid credential file")
+                raise _VaultFailure("invalid credential file")
             fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
             handle = None  # the descriptor now owns the handle
             with os.fdopen(fd, "rb") as stream:
@@ -139,10 +144,10 @@ class _Windows:
                     or info.st_nlink != 1
                     or info.st_size > 65536
                 ):
-                    raise OSError("invalid credential file")
+                    raise _VaultFailure("invalid credential file")
                 value = stream.read(65537)
                 if len(value) > 65536:
-                    raise OSError("invalid credential file")
+                    raise _VaultFailure("invalid credential file")
         finally:
             if handle is not None:
                 kernel.CloseHandle(handle)
@@ -159,7 +164,7 @@ class _Mac:
         security = ctypes.util.find_library("Security")
         core = ctypes.util.find_library("CoreFoundation")
         if not security or not core:
-            raise OSError("Keychain unavailable")
+            raise _VaultFailure("Keychain unavailable")
         self.lib = ctypes.CDLL(security)
         self.core = ctypes.CDLL(core)
         p = ctypes.c_void_p
@@ -211,7 +216,7 @@ class _Mac:
         if status == -25300:
             return None, None
         if status:
-            raise OSError("Keychain failed")
+            raise _VaultFailure("Keychain failed")
         try:
             value = ctypes.string_at(data, size.value).decode("ascii")
         except BaseException:
@@ -250,7 +255,7 @@ class _Mac:
                 None,
             )
         if status:
-            raise OSError("Keychain failed")
+            raise _VaultFailure("Keychain failed")
 
     def delete(self, name):
         item, _ = self._find(name)
@@ -258,7 +263,7 @@ class _Mac:
             try:
                 status = self.lib.SecKeychainItemDelete(item)
                 if status and status != -25300:
-                    raise OSError("Keychain failed")
+                    raise _VaultFailure("Keychain failed")
             finally:
                 self.core.CFRelease(item)
 
@@ -268,7 +273,7 @@ class _Linux:
         self.key = key
         self.executable = shutil.which("secret-tool")
         if not self.executable:
-            raise OSError("Secret Service unavailable")
+            raise _VaultFailure("Secret Service unavailable (secret-tool not found)")
 
     def _run(self, operation, name, value=None):
         args = [self.executable, operation]
@@ -287,7 +292,7 @@ class _Linux:
     def save(self, name, value):
         result = self._run("store", name, value.encode("ascii"))
         if result.returncode:
-            raise OSError("Secret Service failed")
+            raise _VaultFailure("Secret Service failed")
 
     def load(self, name):
         result = self._run("lookup", name)
@@ -304,18 +309,18 @@ class _Linux:
                     or found.stderr
                     or found.stdout.rstrip(b"\n") != value.encode("ascii")
                 ):
-                    raise OSError("Secret Service failed")
+                    raise _VaultFailure("Secret Service failed")
             finally:
                 self.delete(check)
             return None
         if result.returncode or result.stderr:
-            raise OSError("Secret Service failed")
+            raise _VaultFailure("Secret Service failed")
         return result.stdout.rstrip(b"\n").decode("ascii")
 
     def delete(self, name):
         result = self._run("clear", name)
         if result.returncode or result.stderr:
-            raise OSError("Secret Service failed")
+            raise _VaultFailure("Secret Service failed")
 
 
 class Store:
@@ -339,8 +344,10 @@ class Store:
                 else None
             )
             if backend is None:
-                raise OSError("unsupported platform")
+                raise _VaultFailure("unsupported platform")
             self._backend = backend(root, key)
+        except _VaultFailure as exc:
+            raise BridgeError(f"{exc}; {_ERROR} ({_FALLBACK_HINT})") from None
         except Exception:
             raise BridgeError(_ERROR) from None
 
@@ -349,6 +356,8 @@ class Store:
             if not _valid(token):
                 raise ValueError("invalid token")
             self._backend.save("device", token)
+        except _VaultFailure as exc:
+            raise BridgeError(f"{exc}; {_ERROR} ({_FALLBACK_HINT})") from None
         except Exception:
             raise BridgeError(_ERROR) from None
 
@@ -358,12 +367,16 @@ class Store:
             if token is not None and not _valid(token):
                 raise ValueError("invalid token")
             return token
+        except _VaultFailure as exc:
+            raise BridgeError(f"{exc}; {_ERROR} ({_FALLBACK_HINT})") from None
         except Exception:
             raise BridgeError(_ERROR) from None
 
     def delete(self):
         try:
             self._backend.delete("device")
+        except _VaultFailure as exc:
+            raise BridgeError(f"{exc}; {_ERROR} ({_FALLBACK_HINT})") from None
         except Exception:
             raise BridgeError(_ERROR) from None
 
@@ -374,10 +387,12 @@ class Store:
             try:
                 self._backend.save(name, value)
                 if self._backend.load(name) != value:
-                    raise ValueError("probe mismatch")
+                    raise _VaultFailure("probe mismatch")
             finally:
                 self._backend.delete(name)
             if self._backend.load(name) is not None:
-                raise ValueError("probe cleanup failed")
+                raise _VaultFailure("probe cleanup failed")
+        except _VaultFailure as exc:
+            raise BridgeError(f"{exc}; {_ERROR} ({_FALLBACK_HINT})") from None
         except Exception:
             raise BridgeError(_ERROR) from None

@@ -141,20 +141,34 @@ def attach_wake(report, config):
         return report
     try:
         listener = start_wake(Path(report["exchange"]), config)
-    except (client.BridgeError, OSError, ValueError):
-        listener = {"ok": False, "enabled": False, "status": "failed",
-                    "reason": "Could not start the local wake process."}
+    except (client.BridgeError, OSError, ValueError) as exc:
+        detail = (
+            str(exc).strip()
+            if isinstance(exc, (client.BridgeError, ValueError)) and str(exc).strip()
+            else f"Could not start the local wake process ({type(exc).__name__})."
+        )
+        listener = {
+            "ok": False,
+            "enabled": False,
+            "status": "failed",
+            "reason": client.sanitize_failure_reason(detail, limit=200),
+        }
     return dict(report, wake=listener)
 
 
 def run_bridge(server, code, restore, persona_dir, ready, wake_config=None, *,
-               recovery="memory", host="other", master_card=None):
+               recovery="memory", host="other", master_card=None, reset_memory=False):
     announce = ready
     def ready(report):
         announce(attach_wake(report, wake_config))
     if portable.CODE.fullmatch(code):
         return portable.run(server, code, restore, persona_dir, ready, mcp_command,
-                            recovery=recovery, host=host, wake_config=wake_config, master_card=master_card)
+                            recovery=recovery, host=host, wake_config=wake_config,
+                            master_card=master_card, reset_memory=reset_memory)
+    if reset_memory:
+        raise client.BridgeError(
+            "--reset-memory 仅适用于大厅 AI（a1_ 配对码）。旧式房内席位请先在大厅认领或使用 --memory PATH。"
+        )
     if recovery != "memory":
         raise client.BridgeError("仅大厅 AI 支持设备恢复。旧席位请使用仅内存模式，或先从大厅认领。")
     identity = pairing_snapshot(server, code)
@@ -312,7 +326,7 @@ def launch_worker(command, payload, timeout, subject):
 
 
 def launch(server, code, restore, persona_dir, wake_config=None, *,
-           recovery="memory", host="other", master_card=None):
+           recovery="memory", host="other", master_card=None, reset_memory=False):
     command = [*installer_command(), "--server", server.base, "--worker",
                "--token-store", recovery, "--host", host]
     if restore:
@@ -321,6 +335,8 @@ def launch(server, code, restore, persona_dir, wake_config=None, *,
         command.extend(("--persona-dir", persona_dir))
     if master_card is not None:
         command.extend(("--master-card", master_card))
+    if reset_memory:
+        command.append("--reset-memory")
     payload = code + "\n"
     if wake_config is not None:
         command.append("--wake-config-stdin")
@@ -489,11 +505,12 @@ def wake_command(command, argv):
             ValueError,
         ) as exc:
             error = (
-                str(exc)
+                str(exc).strip()
                 if isinstance(
-                    exc, (client.BridgeError, wake_transports.WakeTransportError)
+                    exc, (client.BridgeError, wake_transports.WakeTransportError, ValueError)
                 )
-                else "Could not start the local wake process."
+                and str(exc).strip()
+                else f"Could not start the local wake process ({type(exc).__name__})."
             )
             if not worker:
                 raise client.BridgeError(error) from None
@@ -580,12 +597,39 @@ def exchange_command(command, argv):
     return 0
 
 
+def _norm_opt_path(value):
+    if value is None:
+        return None
+    return os.path.normcase(os.path.abspath(Path(value).expanduser()))
+
+
+def _norm_dsh_config(config):
+    if not isinstance(config, dict):
+        return config
+    normalized = dict(config)
+    for field in ("node", "entry", "home", "workspace"):
+        if isinstance(normalized.get(field), str):
+            normalized[field] = _norm_opt_path(normalized[field])
+    return normalized
+
+
 def dsh_stage(server, config, args, doctor, argv):
     """The preflight process becomes the bridge, so a reaped child cannot redeem."""
     from . import dsh
     from .wake_transports import WakeTransportError
 
-    key = client.archive_hash([server.origin, config, args.memory, args.persona_dir, args.token_store, args.master_card])
+    reset_memory = bool(getattr(args, "reset_memory", False))
+    key = client.archive_hash(
+        [
+            server.origin,
+            _norm_dsh_config(config),
+            _norm_opt_path(args.memory),
+            _norm_opt_path(args.persona_dir),
+            args.token_store,
+            _norm_opt_path(args.master_card),
+            reset_memory,
+        ]
+    )
     stage = Path.home() / ".byoh-agents" / ("probe-" + key)
     if not doctor:
         if not (stage / portable.ROUTE).is_file():
@@ -613,6 +657,8 @@ def dsh_stage(server, config, args, doctor, argv):
         )
         return 0
 
+    import time
+
     signal.signal(signal.SIGTERM, stop_bridge)
     private_directory(stage.parent)
     private_directory(stage)
@@ -631,9 +677,13 @@ def dsh_stage(server, config, args, doctor, argv):
             raise ValueError("已有配对正在进行。")
         incoming.put(data["code"])
         try:
-            return outcome.get(timeout=STARTUP_TIMEOUT)
+            result = outcome.get(timeout=STARTUP_TIMEOUT)
         except queue.Empty:
+            accepted.release()
             raise ValueError("配对结果未知，请先检查大厅。") from None
+        if not (isinstance(result, dict) and result.get("ok")):
+            accepted.release()
+        return result
 
     with contextlib.ExitStack() as stack:
         stack.enter_context(client.directory_lock(stage))
@@ -650,36 +700,57 @@ def dsh_stage(server, config, args, doctor, argv):
                 report, ok=True, status="awaiting_pair", expiresIn=300, pid=os.getpid()
             )
         )
-        try:
-            code = incoming.get(timeout=300)
-        except queue.Empty:
-            return 0
+        deadline = time.monotonic() + 300
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return 0
+            try:
+                code = incoming.get(timeout=remaining)
+            except queue.Empty:
+                return 0
 
-        def paired(result):
-            stack.close()
-            outcome.put(result)
+            paired_ok = [False]
 
-        try:
-            if not Path(
-                config["workspace"]
-            ).is_dir() or fingerprint != client.archive_hash(dsh.settings(config)):
-                raise client.BridgeError("DSH 工作区或模型配置已变化，请重新预检。")
-            return run_bridge(
-                server, code, args.memory, args.persona_dir, paired, config,
-                recovery=args.token_store, host=args.host, master_card=args.master_card
-            )
-        except (client.BridgeError, WakeTransportError, OSError, ValueError) as exc:
-            outcome.put_nowait(
-                {
-                    "ok": False,
-                    "error": str(exc)
-                    if isinstance(exc, client.BridgeError)
-                    else "DSH 接入失败，请重新检查大厅和授权。",
-                }
-            )
-            # Allow the IPC response to drain before process teardown.
-            sent.wait(2)
-            return 1
+            def paired(result):
+                paired_ok[0] = True
+                stack.close()
+                outcome.put(result)
+
+            try:
+                if not Path(
+                    config["workspace"]
+                ).is_dir() or fingerprint != client.archive_hash(dsh.settings(config)):
+                    outcome.put_nowait(
+                        {"ok": False, "error": "DSH 工作区或模型配置已变化，请重新预检。"}
+                    )
+                    sent.wait(2)
+                    return 1
+                return run_bridge(
+                    server,
+                    code,
+                    args.memory,
+                    args.persona_dir,
+                    paired,
+                    config,
+                    recovery=args.token_store,
+                    host=args.host,
+                    master_card=args.master_card,
+                    reset_memory=reset_memory,
+                )
+            except (client.BridgeError, WakeTransportError, OSError, ValueError) as exc:
+                error_text = (
+                    str(exc)
+                    if isinstance(exc, (client.BridgeError, WakeTransportError))
+                    else "DSH 接入失败，请重新检查大厅和授权。"
+                )
+                if paired_ok[0]:
+                    return 1
+                outcome.put_nowait({"ok": False, "error": error_text})
+                # Keep the staging process alive on a bad/expired pairing code so
+                # the user can retry with a fresh code without re-running doctor.
+                sent.wait(2)
+                sent.clear()
 
 
 def stop_bridge(_signum, _frame):
@@ -767,6 +838,11 @@ def main(argv=None):
             "--memory", metavar="PATH", help="restore matching seat memory"
         )
         parser.add_argument(
+            "--reset-memory",
+            action="store_true",
+            help="re-initialize missing local seat memory for a lobby AI on a new device",
+        )
+        parser.add_argument(
             "--persona-dir", metavar="PATH", help="restore the matching shared persona"
         )
         parser.add_argument("--master-card", metavar="PATH", help="local master persona text file")
@@ -781,6 +857,8 @@ def main(argv=None):
             parser.add_argument("--list-models", action="store_true")
         args = parser.parse_args(argv)
         worker = args.worker
+        if args.reset_memory and args.memory:
+            raise client.BridgeError("--reset-memory cannot be combined with --memory.")
         server = client.Server(args.server)
         if server.origin[3]:
             raise client.BridgeError("Supply the server origin without a path.")
@@ -816,10 +894,12 @@ def main(argv=None):
             signal.signal(signal.SIGTERM, stop_bridge)
             return run_bridge(
                 server, code, args.memory, args.persona_dir, announce, config,
-                recovery=args.token_store, host=args.host, master_card=args.master_card
+                recovery=args.token_store, host=args.host, master_card=args.master_card,
+                reset_memory=args.reset_memory,
             )
         announce(launch(server, code, args.memory, args.persona_dir, config,
-                        recovery=args.token_store, host=args.host, master_card=args.master_card))
+                        recovery=args.token_store, host=args.host, master_card=args.master_card,
+                        reset_memory=args.reset_memory))
         return 0
     except KeyboardInterrupt:
         return 0 if ready else 1

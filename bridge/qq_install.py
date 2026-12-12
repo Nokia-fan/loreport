@@ -11,6 +11,9 @@ from importlib.resources import files
 from . import client
 
 
+EXPECTED_VERSION = "Derpyu520/qq-bridge 0.2.1-r1"
+
+
 def install(root, *, check_only=False):
     resources = files("integrations").joinpath("deepseek_qq")
     module = resources.joinpath("host.mjs").read_bytes()
@@ -65,7 +68,9 @@ def install(root, *, check_only=False):
     with contextlib.nullcontext() if check_only else client.directory_lock(state):
         hooked = has_hooks() and git_apply("--reverse", "--check")
         if not hooked and not git_apply("--check"):
-            raise client.BridgeError("此版本的 QQ Bridge 接口有变化；未应用适配补丁。")
+            raise client.BridgeError(
+                f"此版本的 QQ Bridge 接口有变化（预期版本：{EXPECTED_VERSION}）；未应用适配补丁。"
+            )
         fingerprint = hashlib.sha256(module).hexdigest()
         stamp = state / "host-sha256.json"
         previous = destination.read_bytes() if destination.is_file() else None
@@ -80,6 +85,7 @@ def install(root, *, check_only=False):
                 "ok": True,
                 "compatible": True,
                 "installed": hooked and previous == module,
+                "expectedVersion": EXPECTED_VERSION,
             }
         if previous != module:
             with client.atomic_file(destination, binary=True) as f:

@@ -475,3 +475,44 @@ test('filters the complete reply and settles prompts above the budget', async (t
   await until(() => f.errors.length === 2);
   assert.deepEqual(f.getReplies(), []);
 });
+
+test('strips think blocks and null optional fields and preserves CoC/DnD roll parameters', async (t) => {
+  const f = fixture(t);
+  f.setLink();
+  const host = f.make();
+  host.start();
+  await until(() => f.calls.length);
+  const raw = [
+    '<think>reasoning about the roll</think>',
+    '```json',
+    JSON.stringify({
+      text: '我仔细搜查书桌抽屉。',
+      aside: null,
+      intents: [{ op: 'game.roll', data: { system: 'coc', attribute: '侦查', target: 65, bonus: 1 } }],
+      continue: null,
+    }),
+    '```',
+  ].join('\n');
+  play(host, events(), 1, f.next(), raw);
+  await until(() => f.getReplies().length === 1);
+  assert.deepEqual(f.getReplies()[0], {
+    op: 'reply',
+    key: KEY,
+    response: {
+      text: '我仔细搜查书桌抽屉。',
+      intents: [{ op: 'game.roll', data: { system: 'coc', attribute: '侦查', target: 65, bonus: 1 } }],
+    },
+  });
+});
+
+test('rejects combined text and aside exceeding 16000 characters', async (t) => {
+  const f = fixture(t);
+  f.setLink();
+  const host = f.make();
+  host.start();
+  await until(() => f.calls.length);
+  const oversized = JSON.stringify({ text: 'a'.repeat(15800), aside: 'b'.repeat(300) });
+  play(host, events(), 1, f.next(), oversized);
+  await until(() => readFileSync(f.journal, 'utf8').includes('"closed":true'));
+  assert.deepEqual(f.getReplies(), []);
+});

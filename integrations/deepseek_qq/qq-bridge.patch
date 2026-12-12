@@ -57,7 +57,7 @@
 +      const accepted = await api.sessions.prompt({
 +        sessionId, requestId, mode: 'queue', content: [{ type: 'text', text }]
 +      });
-+      if (!accepted.result.ok) throw new Error('Table prompt not accepted');
++      if (!accepted.result.ok) throw Object.assign(new Error('Table prompt not accepted'), { code: 'BYOH_NOT_ADMITTED' });
 +    },
 +    allowReply: (text) => !SENSITIVE_RE.test(text) && redactKnownTokensOnly(text) === text,
 +    onError: (reason) => log('[幕间]', reason)
