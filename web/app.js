@@ -530,14 +530,57 @@ async function enterRoom(id) {
       import("./room.js"),
     ]);
     if (epoch !== roomEpoch) return;
+    let pollController = null;
+    let leaving = false;
+    let resumePoll = null;
+    const wakePoll = () => {
+      const fn = resumePoll;
+      resumePoll = null;
+      fn?.();
+    };
+    controller.signal.addEventListener(
+      "abort",
+      () => {
+        pollController?.abort();
+        wakePoll();
+      },
+      { once: true },
+    );
     const act = async (op, data = {}, clientId = actionId()) => {
       const body = { op, data, id: clientId };
+      const isLeave = op === "room.leave";
+      if (isLeave) {
+        leaving = true;
+        pollController?.abort();
+      }
       try {
         return await post(`${roomPath(id)}/action`, body);
       } catch (error) {
         // A failed transport may have reached the server; reuse the same id once.
-        if (error instanceof ApiError || epoch !== roomEpoch) throw error;
-        return post(`${roomPath(id)}/action`, body);
+        if (error instanceof ApiError || epoch !== roomEpoch) {
+          if (
+            isLeave &&
+            epoch === roomEpoch &&
+            !(error instanceof ApiError && (error.status === 401 || error.status === 403 || error.status === 404))
+          ) {
+            leaving = false;
+            wakePoll();
+          }
+          throw error;
+        }
+        try {
+          return await post(`${roomPath(id)}/action`, body);
+        } catch (retryError) {
+          if (
+            isLeave &&
+            epoch === roomEpoch &&
+            !(retryError instanceof ApiError && (retryError.status === 401 || retryError.status === 403 || retryError.status === 404))
+          ) {
+            leaving = false;
+            wakePoll();
+          }
+          throw retryError;
+        }
       }
     };
     app.innerHTML = '<div id="room-root"></div>';
@@ -565,12 +608,21 @@ async function enterRoom(id) {
     let revision = view.revision ?? view.rev;
     let reconnecting = false;
     while (epoch === roomEpoch) {
+      if (leaving) {
+        await new Promise((resolve) => {
+          resumePoll = resolve;
+        });
+        continue;
+      }
+      const nextController = new AbortController();
+      pollController = nextController;
       try {
         const url = reconnecting
           ? roomPath(id)
           : `${roomPath(id)}?after=${encodeURIComponent(revision ?? "")}&wait=15`;
-        const next = await api(url, { signal: controller.signal });
+        const next = await api(url, { signal: nextController.signal });
         if (epoch !== roomEpoch) return;
+        if (leaving) continue;
         if (reconnecting) {
           reconnecting = false;
           room.instance.setConnectionState?.("connected");
@@ -581,7 +633,12 @@ async function enterRoom(id) {
           applyView(next);
         }
       } catch (error) {
-        if (epoch !== roomEpoch || error.name === "AbortError") return;
+        if (epoch !== roomEpoch) return;
+        if (error.name === "AbortError") {
+          if (leaving) continue;
+          return;
+        }
+        if (leaving) continue;
         if (
           error instanceof ApiError &&
           (error.status === 401 || error.status === 403 || error.status === 404)
@@ -593,6 +650,8 @@ async function enterRoom(id) {
           notify("连接暂时中断，正在重新连接…", "error");
         }
         await new Promise((resolve) => setTimeout(resolve, 2000));
+      } finally {
+        if (pollController === nextController) pollController = null;
       }
     }
   } catch (error) {

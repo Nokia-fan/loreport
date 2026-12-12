@@ -171,15 +171,16 @@ export class RoomPoller {
     this.needFullSnapshot = true;
     this.timer = null;
     this.sleepResolve = null;
+    this._runToken = 0;
   }
 
   start() {
     this.stopped = false;
     this.needFullSnapshot = true;
-    if (this.running) return;
+    const token = ++this._runToken;
     this.running = true;
-    this._loop().finally(() => {
-      this.running = false;
+    this._loop(token).finally(() => {
+      if (this._runToken === token) this.running = false;
     });
   }
 
@@ -206,6 +207,7 @@ export class RoomPoller {
 
   stop() {
     this.stopped = true;
+    this._runToken++;
     this.poked = false;
     if (this.timer) {
       clearTimeout(this.timer);
@@ -220,8 +222,8 @@ export class RoomPoller {
     }
   }
 
-  async _loop() {
-    while (!this.stopped) {
+  async _loop(token) {
+    while (!this.stopped && this._runToken === token) {
       const controller = new AbortController();
       this.abortController = controller;
       const useDelta = !this.needFullSnapshot && this.view && this.view.revision !== undefined;
@@ -235,7 +237,7 @@ export class RoomPoller {
           wait: waitSec,
           signal: controller.signal,
         });
-        if (this.stopped) return;
+        if (this.stopped || this._runToken !== token) return;
         this.needFullSnapshot = false;
         if (this.onConnectionChange) this.onConnectionChange(true);
         if (!payload.unchanged && payload.id && payload.me) {
@@ -243,7 +245,7 @@ export class RoomPoller {
           if (this.onView) this.onView(this.view);
         }
       } catch (err) {
-        if (this.stopped) return;
+        if (this.stopped || this._runToken !== token) return;
         if (err && err.name === "AbortError") {
           if (this.poked) continue;
           return;
@@ -264,9 +266,11 @@ export class RoomPoller {
           }, 1800);
         });
       } finally {
-        this.inFlightLongPoll = false;
-        if (this.abortController === controller) {
-          this.abortController = null;
+        if (this._runToken === token) {
+          this.inFlightLongPoll = false;
+          if (this.abortController === controller) {
+            this.abortController = null;
+          }
         }
       }
     }

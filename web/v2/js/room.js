@@ -105,16 +105,20 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
 
   // Action helper: sends action + pokes poller + handles 401 session expiry cleanly
   let poller = null;
+  let destroyed = false;
   async function act(op, data = {}, actionId = uid("act")) {
+    const isLeave = op === "room.leave";
+    if (isLeave && poller) poller.stop();
     try {
       const res = await api.sendRoomAction(roomId, op, data, actionId);
-      if (op === "room.leave") {
-        if (poller) poller.stop();
-      } else if (poller) {
+      if (!isLeave && poller && !destroyed) {
         poller.poke();
       }
       return res;
     } catch (err) {
+      if (isLeave && poller && !destroyed && !(err && (err.status === 401 || err.status === 403 || err.status === 404))) {
+        poller.start();
+      }
       if (err && err.status === 401 && typeof onAuthInvalid === "function") {
         toast(err.message || "登录已过期，请重新登录", "error");
         onAuthInvalid();
@@ -1011,6 +1015,7 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
 
   return {
     destroy() {
+      destroyed = true;
       if (poller) poller.stop();
       stage.destroy();
       bgmAudio.pause();

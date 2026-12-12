@@ -156,13 +156,17 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
 
   async function act(op, data = {}, id = uid("play")) {
     if (!current() || !view || view.siteArchived) throw new Error("当前战役不可写。");
+    const isLeave = op === "room.leave";
+    if (isLeave) poller.stop();
     try {
       const response = await api.sendRoomAction(roomId, op, data, id);
       if (!current()) throw new Error("已经离开这张桌子。");
-      if (op === "room.leave") poller.stop();
-      else poller.poke();
+      if (!isLeave) poller.poke();
       return response;
     } catch (err) {
+      if (isLeave && current() && !(err?.status === 401 || err?.status === 403 || err?.status === 404)) {
+        poller.start();
+      }
       if (err?.status === 401 && current() && typeof onAuthInvalid === "function") {
         onAuthInvalid(err);
       }
