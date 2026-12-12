@@ -1072,6 +1072,8 @@ class Commands:
                 ch = string(d.get("channel"), "频道", 100)
                 if ch not in ("ic", "ooc") and not ch.startswith("dm/"):
                     raise ValueError("唤醒频道无效")
+                if ch == "ic" and (room.get("archived") or room.get("kind") == "lounge"):
+                    return {"woken": False, "reason": "当前仅开放场外频道"}
                 allow(channel_access(room, s, ch, True), "无权在该频道唤醒 AI")
             else:
                 ch = (

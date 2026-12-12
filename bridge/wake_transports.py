@@ -562,7 +562,7 @@ def _public_game(game, seat=None, *, me=None, audience=None, budget=16000, publi
         relevant = [
             _fields(
                 req,
-                ("id", "seat", "card", "kind", "label", "summary", "detail", "status"),
+                ("id", "seat", "card", "change", "kind", "label", "summary", "detail", "status"),
             )
             for req in raw_requests
             if isinstance(req, dict)
@@ -571,8 +571,14 @@ def _public_game(game, seat=None, *, me=None, audience=None, budget=16000, publi
                 or (isinstance(seat, str) and bool(seat) and req.get("seat") == seat)
             )
         ][-10:]
-        if relevant and len(_encode(relevant)) <= 4000:
-            summary["requests"] = relevant
+        if relevant:
+            if len(_encode(relevant)) > 4000:
+                relevant = [
+                    {k: v for k, v in item.items() if k != "change"}
+                    for item in relevant
+                ]
+            if len(_encode(relevant)) <= 4000:
+                summary["requests"] = relevant
     return summary
 
 

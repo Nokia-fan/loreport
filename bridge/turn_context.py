@@ -316,7 +316,7 @@ def _game(game, seat, detail, audience, *, me=None):
         relevant = [
             wake._fields(
                 req,
-                ("id", "seat", "card", "kind", "label", "summary", "detail", "status"),
+                ("id", "seat", "card", "change", "kind", "label", "summary", "detail", "status"),
             )
             for req in game["requests"]
             if isinstance(req, dict)
@@ -325,8 +325,14 @@ def _game(game, seat, detail, audience, *, me=None):
                 or (isinstance(seat, str) and bool(seat) and req.get("seat") == seat)
             )
         ][-10:]
-        if relevant and len(wake._encode(relevant)) <= 4000:
-            result["requests"] = relevant
+        if relevant:
+            if len(wake._encode(relevant)) > 4000:
+                relevant = [
+                    {k: v for k, v in item.items() if k != "change"}
+                    for item in relevant
+                ]
+            if len(wake._encode(relevant)) <= 4000:
+                result["requests"] = relevant
     result["rolls"] = [
         wake._fields(roll, ("id", "seat", "label", "expression", "total", "result"))
         for roll in game.get("rolls", [])

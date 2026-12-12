@@ -469,7 +469,7 @@ class Worker:
                     reset_memory=self.reset_memory,
                 )
             )
-            if self.reset_memory:
+            if self.reset_memory and pending is not None:
                 result = self.server.enter_agent(
                     self.token, target, memory.manifest(), reset_memory=True
                 )

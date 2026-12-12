@@ -42,11 +42,19 @@ export async function requestJson(url, { method = "GET", body = undefined, signa
   if (contentType.includes("application/json")) {
     try {
       payload = await res.json();
-    } catch {
+    } catch (err) {
+      if (signal?.aborted || err?.name === "AbortError") throw err;
+      if (res.ok) throw new ApiError("响应解析异常，正在重试", 0);
       payload = null;
     }
   } else {
-    const text = await res.text().catch(() => "");
+    let text = "";
+    try {
+      text = await res.text();
+    } catch (err) {
+      if (signal?.aborted || err?.name === "AbortError") throw err;
+      text = "";
+    }
     if (text) {
       try {
         payload = JSON.parse(text);
@@ -230,7 +238,7 @@ export class RoomPoller {
         if (this.stopped) return;
         this.needFullSnapshot = false;
         if (this.onConnectionChange) this.onConnectionChange(true);
-        if (!payload.unchanged) {
+        if (!payload.unchanged && payload.id && payload.me) {
           this.view = applyRoomView(this.view, payload);
           if (this.onView) this.onView(this.view);
         }

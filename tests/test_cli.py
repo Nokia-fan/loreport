@@ -495,7 +495,9 @@ class RoomTests(CLITestCase):
         self.assertNotEqual(first["seat"], second["seat"])
         run = self.fails(EXIT_USAGE, "ai", "wake", "记录者", "--json")
         self.assertIn("重名", run.error["error"])
-        self.assertEqual({}, self.ok("ai", "wake", first["seat"], "--json").json)
+        woken = self.ok("ai", "wake", first["seat"], "--json").json
+        self.assertIs(woken["woken"], False)
+        self.assertIn("离线", woken["reason"])
 
     def test_archive_requires_confirmation_and_blocks_ic(self):
         self.new_room("终章")
@@ -536,9 +538,11 @@ class SeatTests(CLITestCase):
     def test_ai_wake_creates_a_manual_job_for_the_seat(self):
         seat = self.ok("seat", "add", "回声", "--json").json
         client, lease = self.bridge(seat)
-        self.assertEqual({}, self.ok("ai", "wake", seat["seat"], "--json").json)
+        woken = self.ok("ai", "wake", seat["seat"], "--json").json
+        self.assertIs(woken["woken"], True)
         jobs = self.bridge_jobs(client, lease)
         self.assertEqual(1, len(jobs))
+        self.assertEqual(woken["job"], jobs[0]["id"])
         self.assertEqual("manual", jobs[0]["wakeReason"])
         self.assertEqual(seat["seat"], jobs[0]["seat"])
 

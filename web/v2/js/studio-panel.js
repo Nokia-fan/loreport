@@ -305,7 +305,7 @@ export function createStudioPanel({ roomId, user, act, onBringAgent, manageAgent
     const isSelf = seat.id === view.me?.id;
     const canSetRole = owner || (view.me?.role === "kp" && seat.owner !== view.owner);
     const isAiAdmin = seat.kind === "ai" && seat.admin === user?.id;
-    const canRename = isSelf || isAiAdmin || (seat.kind === "human" && canSetRole);
+    const canRename = isSelf || isAiAdmin;
 
     const nameInput = el("input", { type: "text", value: seat.name || "", maxlength: "80", disabled: !canRename });
     const roleSel = el(

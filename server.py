@@ -670,6 +670,8 @@ class App:
                         subj.get("admin"),
                     )
                     access_changed = access_after != access_before
+            elif op in ("seat.remove", "room.leave"):
+                access_changed = True
             elif op == "timeline.edit" and access_before is not None:
                 row = con.execute(
                     "SELECT body FROM events WHERE id=? AND room=?",
@@ -1185,7 +1187,7 @@ class Handler:
                 etag = scenes.image_etag(state, ai, scene_id)
                 headers["ETag"] = etag
                 headers["Vary"] = "Cookie, Authorization"
-                if "v" in params:
+                if "v" in params or "rev" in params:
                     headers["Cache-Control"] = "private, max-age=60"
                 if _etag_matches(self.headers.get("If-None-Match"), etag):
                     status_code = 304
@@ -1306,7 +1308,7 @@ class Handler:
                         etag = scenes.image_etag(state, seat, scene_id)
                         headers["ETag"] = etag
                         headers["Vary"] = "Cookie, Authorization"
-                        if "v" in params:
+                        if "v" in params or "rev" in params:
                             headers["Cache-Control"] = "private, max-age=60"
                         if _etag_matches(self.headers.get("If-None-Match"), etag):
                             status_code = 304

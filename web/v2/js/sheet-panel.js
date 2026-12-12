@@ -59,6 +59,12 @@ function isPendingApproval(res, view) {
 function describeCardChange(change) {
   if (!change || typeof change !== "object") return "角色卡变更";
   const kind = change.kind;
+  if (kind === "st_batch") {
+    const entries = Array.isArray(change.entries) ? change.entries : [];
+    const sample = entries.slice(0, 4).map((e) => `${e?.key ?? ""}=${e?.value ?? ""}`).join("、");
+    const more = entries.length > 4 ? "…" : "";
+    return `批量录卡（${entries.length} 项${sample ? `：${sample}${more}` : ""}）`;
+  }
   if (kind === "core") {
     const key = change.key || "数值";
     if (change.action === "delta") {

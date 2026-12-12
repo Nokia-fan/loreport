@@ -340,6 +340,15 @@ export function renderGame(container, ctx) {
       return `批量变更（${change.changes.length} 项）：${parts.join("；")}${suffix}`;
     }
     const kind = change.kind;
+    if (kind === "st_batch") {
+      const entries = Array.isArray(change.entries) ? change.entries : [];
+      const sample = entries
+        .slice(0, 4)
+        .map((e) => `${e?.key ?? ""}=${e?.value ?? ""}`)
+        .join("、");
+      const more = entries.length > 4 ? "…" : "";
+      return `批量录卡（${entries.length} 项${sample ? `：${sample}${more}` : ""}）`;
+    }
     if (kind === "core") {
       const key = change.key || "数值";
       const action = change.action || "set";

@@ -1488,6 +1488,7 @@ class DSHBridgeTests(unittest.TestCase):
         self.invalidate(lambda: self.site.owner.api(self.path + "/disconnect", {}))
 
     def test_new_private_audience_cancels_inflight(self):
+        self.site.owner.action(self.site.a, "room.settings", {"listen": "off"})
         self.invalidate(
             lambda: self.site.owner.action(
                 self.site.a, "room.settings", {"listen": "read"}
@@ -1703,6 +1704,7 @@ class DSHBridgeTests(unittest.TestCase):
         )
 
     def test_lock_contention_dm_audience_change_discards_stale_reply(self):
+        self.site.owner.action(self.site.a, "room.settings", {"listen": "off"})
         self._assert_lock_wait_invalidation_discards_answer(
             lambda: self.site.owner.action(
                 self.site.a, "room.settings", {"listen": "read"}

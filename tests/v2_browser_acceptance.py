@@ -113,12 +113,12 @@ def run_acceptance(base_url: str) -> None:
             )
             assert "CoC" in (page.get_by_test_id("room-ruleset-badge").text_content() or "")
 
-            # Right panel tabs in CoC: MUST have dice/sheet/scenes/studio, MUST NOT have combat
+            # Right panel tabs in CoC: MUST have dice/sheet/combat/scenes/studio
             assert page.get_by_test_id("right-tab-dice").is_visible()
             assert page.get_by_test_id("right-tab-sheet").is_visible()
             assert page.get_by_test_id("right-tab-scenes").is_visible()
             assert page.get_by_test_id("right-tab-studio").is_visible()
-            assert page.get_by_test_id("right-tab-combat").count() == 0
+            assert page.get_by_test_id("right-tab-combat").is_visible()
 
             # Dice panel in CoC: MUST have CoC bonus bar & SAN quick button, MUST NOT have D&D adv bar
             assert page.get_by_test_id("dice-coc-section").is_visible()
