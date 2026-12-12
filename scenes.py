@@ -9,7 +9,9 @@ from __future__ import annotations
 import base64
 import binascii
 import copy
+import hashlib
 import io
+import json
 import math
 import uuid
 
@@ -79,6 +81,17 @@ def _visibility(room, value):
     ):
         raise ValueError("无效的可见席位")
     return list(dict.fromkeys(value))
+
+
+def _existing_visibility(room, value):
+    if value == "all":
+        return "all"
+    if isinstance(value, list):
+        seats = room.get("seats", {})
+        return list(
+            dict.fromkeys(x for x in value if isinstance(x, str) and x in seats)
+        )
+    return "all"
 
 
 def _visible(item, seat):
@@ -166,19 +179,71 @@ def _revealed(scene, seat, x, y, tokens=None):
     return False
 
 
+def _compact_explored(circles, limit=MAX_ITEMS):
+    """Deduplicate and compact explored vision circles so movement never locks at MAX_ITEMS."""
+    if not circles:
+        return circles
+    # Pass 1: drop circles strictly subsumed by another circle (prefer keeping larger/newer).
+    kept = []
+    for circle in circles:
+        x, y, r = circle["x"], circle["y"], circle["r"]
+        if any(
+            math.hypot(x - other["x"], y - other["y"]) + r <= other["r"] + 0.5
+            for other in kept
+        ):
+            continue
+        # Remove older circles subsumed by this newer circle.
+        kept = [
+            other
+            for other in kept
+            if not (math.hypot(other["x"] - x, other["y"] - y) + other["r"] <= r + 0.5)
+        ]
+        kept.append(circle)
+    # Pass 2: only when still over the hard limit, progressively collapse closely overlapping circles.
+    if len(kept) > limit:
+        for overlap in (0.15, 0.35, 0.6, 0.85):
+            if len(kept) <= limit:
+                break
+            compacted = []
+            for circle in reversed(kept):
+                x, y, r = circle["x"], circle["y"], circle["r"]
+                if any(
+                    math.hypot(x - other["x"], y - other["y"])
+                    <= max(other["r"], r) * overlap
+                    and r <= other["r"] + 0.5
+                    for other in compacted
+                ):
+                    continue
+                compacted.append(circle)
+            compacted.reverse()
+            kept = compacted
+    # Pass 3: guaranteed upper bound keeping the most recent explored circles.
+    if len(kept) > limit:
+        kept = kept[-limit:]
+    return kept
+
+
 def _explore(scene, token):
     if token.get("seat") and token.get("sight", 0) > 0:
-        circles = scene.setdefault("explored", {}).setdefault(token["seat"], [])
+        explored = scene.setdefault("explored", {})
+        circles = explored.setdefault(token["seat"], [])
         circle = {"x": token["x"], "y": token["y"], "r": token["sight"]}
-        if circle not in circles:
-            if len(circles) >= MAX_ITEMS:
-                raise ValueError("视野探索区域已达上限")
-            circles.append(circle)
+        if any(
+            math.hypot(circle["x"] - c["x"], circle["y"] - c["y"]) + circle["r"]
+            <= c["r"] + 0.5
+            for c in circles
+        ):
+            return False
+        circles.append(circle)
+        if len(circles) > MAX_ITEMS:
+            explored[token["seat"]] = _compact_explored(circles, MAX_ITEMS)
+        return True
+    return False
 
 
 def _explore_path(scene, token, path):
     if not token.get("seat") or not token.get("sight", 0):
-        return
+        return False
     radius = token["sight"]
     points = []
     previous = {"x": token["x"], "y": token["y"]}
@@ -186,21 +251,31 @@ def _explore_path(scene, token, path):
         distance = math.hypot(point["x"] - previous["x"], point["y"] - previous["y"])
         count = max(1, math.ceil(distance / max(10, radius)))
         if len(points) + count > MAX_ITEMS:
-            raise ValueError("路径过长")
+            step = max(1, math.ceil(count / max(1, MAX_ITEMS - len(points))))
+            indices = list(range(step, count, step))
+            if not indices or indices[-1] != count:
+                indices.append(count)
+        else:
+            indices = range(1, count + 1)
         points.extend(
             {
                 "x": previous["x"] + (point["x"] - previous["x"]) * i / count,
                 "y": previous["y"] + (point["y"] - previous["y"]) * i / count,
                 "r": radius,
             }
-            for i in range(1, count + 1)
+            for i in indices
         )
         previous = point
-    circles = scene.setdefault("explored", {}).setdefault(token["seat"], [])
-    new = [p for p in points if p not in circles]
-    if len(circles) + len(new) > MAX_ITEMS:
-        raise ValueError("视野探索区域已达上限")
-    circles.extend(new)
+    if len(points) > MAX_ITEMS:
+        stride = len(points) / MAX_ITEMS
+        points = [points[min(len(points) - 1, int(i * stride))] for i in range(MAX_ITEMS)]
+    explored = scene.setdefault("explored", {})
+    circles = explored.setdefault(token["seat"], [])
+    before = list(circles)
+    circles.extend(points)
+    compacted = _compact_explored(circles, MAX_ITEMS)
+    explored[token["seat"]] = compacted
+    return compacted != before
 
 
 def _subtract(rectangles, x, y, w, h):
@@ -380,6 +455,30 @@ def _map_apply(room, seat, scene, action, data, emit):
             scene["reveals"] = result
             covers.append({"x": x, "y": y, "w": w, "h": h})
         scene["revision"] = scene.get("revision", 0) + 1
+    elif action == "fog_reset":
+        _require_manager(seat)
+        target_seat = data.get("seat")
+        if target_seat is not None:
+            if not isinstance(target_seat, str) or target_seat not in room.get("seats", {}):
+                raise ValueError("席位不存在")
+            scene.setdefault("explored", {}).pop(target_seat, None)
+        else:
+            scene["explored"] = {}
+            if not data.get("exploredOnly"):
+                scene["reveals"] = []
+                scene["covers"] = []
+        scene["revision"] = scene.get("revision", 0) + 1
+        audience = (
+            None
+            if scene.get("visibility") == "all"
+            else list(
+                dict.fromkeys(
+                    [s["id"] for s in room.get("seats", {}).values() if _manager(s)]
+                    or [_seat_id(seat)]
+                )
+            )
+        )
+        emit("场景迷雾已重置", audience=audience)
     elif action == "token":
         _require_manager(seat)
         token = _item(scene["tokens"], data["id"]) if data.get("id") else None
@@ -401,14 +500,22 @@ def _map_apply(room, seat, scene, action, data, emit):
             "status": _text(
                 data.get("status", token.get("status") if token else ""), 100
             ),
-            "visibility": _visibility(
-                room,
-                data.get("visibility", token.get("visibility") if token else "all"),
+            "visibility": (
+                _visibility(room, data["visibility"])
+                if "visibility" in data
+                else _existing_visibility(
+                    room, token.get("visibility") if token else "all"
+                )
             ),
         }
-        owner = data.get("seat", token.get("seat") if token else None)
-        if owner is not None and owner not in room.get("seats", {}):
-            raise ValueError("席位不存在")
+        if "seat" in data:
+            owner = data["seat"]
+            if owner is not None and owner not in room.get("seats", {}):
+                raise ValueError("席位不存在")
+        else:
+            owner = token.get("seat") if token else None
+            if owner is not None and owner not in room.get("seats", {}):
+                owner = None
         values["seat"] = owner
         initiative = data.get("initiative", token.get("initiative") if token else None)
         if initiative is not None and (
@@ -426,14 +533,22 @@ def _map_apply(room, seat, scene, action, data, emit):
         if owner and not _visible(values, room["seats"][owner]):
             raise ValueError("棋子必须对其控制席位可见")
         if token:
+            sight_changed = any(
+                token.get(k) != values.get(k)
+                for k in ("x", "y", "sight", "seat", "visibility", "initiative")
+            ) and (token.get("sight", 0) > 0 or values.get("sight", 0) > 0)
             next_token = {**token, **values}
-            _explore(scene, next_token)
+            explored_changed = _explore(scene, next_token)
             token.update(values)
+            if sight_changed or explored_changed:
+                scene["revision"] = scene.get("revision", 0) + 1
         else:
             _cap(scene["tokens"])
             token = {"id": _id(), **values}
-            _explore(scene, token)
+            explored_changed = _explore(scene, token)
             scene["tokens"].append(token)
+            if explored_changed or token.get("sight", 0) > 0:
+                scene["revision"] = scene.get("revision", 0) + 1
     elif action == "move":
         token = _item(scene["tokens"], data.get("id"))
         if not _token_visible(token, seat, units) or (
@@ -457,10 +572,17 @@ def _map_apply(room, seat, scene, action, data, emit):
                     "origin": {"x": token["x"], "y": token["y"]},
                 }
             )
-            emit("收到移动申请", audience=[_seat_id(seat)])
+            managers = [
+                s["id"] for s in room.get("seats", {}).values() if _manager(s)
+            ]
+            recipients = list(dict.fromkeys([_seat_id(seat), *managers]))
+            emit("收到移动申请", audience=recipients)
         else:
-            _explore_path(scene, token, path)
+            moved = (token["x"], token["y"]) != (x, y)
+            explored_changed = _explore_path(scene, token, path)
             token.update(x=x, y=y)
+            if explored_changed or (moved and token.get("sight", 0) > 0):
+                scene["revision"] = scene.get("revision", 0) + 1
     elif action == "approve":
         _require_manager(seat)
         proposal = _item(scene["proposals"], data.get("id"))
@@ -483,8 +605,12 @@ def _map_apply(room, seat, scene, action, data, emit):
                 )
             ):
                 raise ValueError("移动申请已失效")
-            _explore_path(scene, token, proposal["path"])
-            token.update(proposal["path"][-1])
+            dest = proposal["path"][-1]
+            moved = (token["x"], token["y"]) != (dest["x"], dest["y"])
+            explored_changed = _explore_path(scene, token, proposal["path"])
+            token.update(dest)
+            if explored_changed or (moved and token.get("sight", 0) > 0):
+                scene["revision"] = scene.get("revision", 0) + 1
         scene["proposals"].remove(proposal)
         emit("移动申请已处理", audience=[proposal["seat"]])
     elif action == "draw":
@@ -535,6 +661,8 @@ def _map_apply(room, seat, scene, action, data, emit):
             scene["proposals"] = [
                 p for p in scene["proposals"] if p["token"] != item["id"]
             ]
+            if item.get("sight", 0) > 0:
+                scene["revision"] = scene.get("revision", 0) + 1
         scene[collection].remove(item)
     else:
         raise ValueError("未知地图命令")
@@ -580,11 +708,17 @@ def _board_apply(room, seat, scene, action, data, emit):
             "link": link,
         }
         values["visibility"] = (
-            _visibility(
-                room, data.get("visibility", node["visibility"] if node else "all")
+            (
+                _visibility(room, data["visibility"])
+                if "visibility" in data
+                else _existing_visibility(room, node["visibility"] if node else "all")
             )
             if manager
-            else [_seat_id(seat)]
+            else (
+                _existing_visibility(room, node["visibility"])
+                if node
+                else [_seat_id(seat)]
+            )
         )
         if node:
             node.update(values)
@@ -608,8 +742,10 @@ def _board_apply(room, seat, scene, action, data, emit):
             "from": a["id"],
             "to": b["id"],
             "text": _text(data.get("text", edge["text"] if edge else ""), 200),
-            "visibility": _visibility(
-                room, data.get("visibility", edge["visibility"] if edge else "all")
+            "visibility": (
+                _visibility(room, data["visibility"])
+                if "visibility" in data
+                else _existing_visibility(room, edge["visibility"] if edge else "all")
             )
             if manager
             else [_seat_id(seat)],
@@ -744,6 +880,50 @@ def project(room, seat):
             ]
         output["items"].append(base)
     return output
+
+
+def image_etag(room, seat, scene_id):
+    """Compute a deterministic strong ETag for a seat's map view without decoding the image."""
+    scene = _scene(room, scene_id)
+    if scene["kind"] != "map" or not _visible(scene, seat):
+        raise PermissionError("地图不可见")
+    image_ref = scene.get("image") or None
+    if isinstance(image_ref, str) and not image_ref.startswith("map:"):
+        try:
+            pixels = base64.b64decode(image_ref, validate=True)
+            image_ref = "map:" + hashlib.sha256(pixels).hexdigest()
+        except (ValueError, binascii.Error):
+            image_ref = "inline:" + hashlib.sha256(image_ref.encode("utf-8")).hexdigest()[:16]
+    is_manager = _manager(seat)
+    payload = {
+        "scene": scene["id"],
+        "revision": scene.get("revision", 0),
+        "image": image_ref,
+        "fog": bool(scene.get("fog", True)),
+        "strokes": scene.get("strokes", []),
+        "manager": is_manager,
+    }
+    if not is_manager:
+        units = _units(room)
+        owned = [
+            (t["id"], t["x"], t["y"], t.get("sight", 0))
+            for t in scene.get("tokens", [])
+            if _own(t, seat) and _token_visible(t, seat, units)
+        ]
+        payload.update(
+            {
+                "seat": _seat_id(seat),
+                "kind": seat.get("kind"),
+                "reveals": scene.get("reveals", []),
+                "covers": scene.get("covers", []),
+                "explored": scene.get("explored", {}).get(_seat_id(seat), []),
+                "owned": owned,
+            }
+        )
+    digest = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return f'"{digest[:32]}"'
 
 
 def image(room, seat, scene_id):

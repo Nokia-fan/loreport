@@ -23,6 +23,8 @@ class SchedulerTests(unittest.TestCase):
         self.assistant["permissions"] = ["drafts"]
         self.alpha = room.make_seat("owner", "Alpha", "pl", "ai")
         self.beta = room.make_seat("other", "Beta", "pl", "ai")
+        self.alpha["status"] = "online"
+        self.beta["status"] = "online"
         self.seats = {
             seat["id"]: seat
             for seat in (self.kp, self.owner, self.assistant, self.alpha, self.beta)
@@ -292,6 +294,7 @@ class SchedulerTests(unittest.TestCase):
 
     def test_ai_host_can_signal_turn_but_cannot_reset_budget(self):
         ai_kp = room.make_seat("owner", "AI Host", "kp", "ai")
+        ai_kp["status"] = "online"
         self.seats[ai_kp["id"]] = ai_kp
         self.room["game"] = {
             "mode": "combat",
@@ -312,6 +315,7 @@ class SchedulerTests(unittest.TestCase):
 
     def test_human_end_turn_wakes_ai_host_who_can_wake_next_player(self):
         ai_host = room.make_seat("owner", "AI Host", "kp", "ai")
+        ai_host["status"] = "online"
         self.seats[ai_host["id"]] = ai_host
         self.room["game"] = {
             "mode": "combat",
@@ -434,6 +438,7 @@ class SchedulerTests(unittest.TestCase):
 
     def test_ooc_mention_burst_keeps_ic_reservation_and_busy_mentions_queue(self):
         gamma = room.make_seat("third", "Gamma", "pl", "ai")
+        gamma["status"] = "online"
         self.seats[gamma["id"]] = gamma
         self.room["settings"]["publicLimit"] = 1
         scheduler.on_event(

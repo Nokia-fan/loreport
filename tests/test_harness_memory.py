@@ -2,6 +2,7 @@
 
 import copy
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -17,9 +18,21 @@ from integrations import mcp_stdio
 from server import agent_download
 
 
+def _ordinary_temp_parent():
+    if os.name != "nt":
+        return None
+    repo = Path(__file__).resolve().parents[1]
+    if not any(part.startswith(".") or part.lower() == "appdata" for part in repo.parts):
+        return repo
+    home = Path.home()
+    if not any(part.startswith(".") or part.lower() == "appdata" for part in home.parts):
+        return home
+    return repo
+
+
 class HarnessMemoryTests(unittest.TestCase):
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1])
+        scratch = tempfile.TemporaryDirectory(dir=_ordinary_temp_parent())
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
         env = patch.dict("os.environ", HOME=str(self.root), USERPROFILE=str(self.root))
@@ -46,14 +59,29 @@ class HarnessMemoryTests(unittest.TestCase):
             {
                 "id": "old-room",
                 "eventsComplete": True,
-                "events": [{"id": 1, "channel": "ic", "text": "OLD_ROOM public clue"}],
+                "events": [
+                    {"id": 1, "channel": "ic", "text": "OLD_ROOM public clue"},
+                    {
+                        "id": 2,
+                        "channel": "dm/old",
+                        "text": "OLD_ROOM private clue",
+                        "knowers": ["old-seat", "kp"],
+                    },
+                ],
             },
             1,
         )
         client.append_model_memory(
             old,
             {"id": "old-job"},
-            {"memory": {"persona": [{"event": 1, "text": "OLD private inference"}]}},
+            {
+                "memory": {
+                    "persona": [
+                        {"event": 1, "text": "OLD private inference"},
+                        {"event": 2, "text": "OLD dm inference"},
+                    ]
+                }
+            },
         )
         self.memory_now = self.memory("current-room", "s")
         events = [

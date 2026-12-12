@@ -225,20 +225,33 @@ def eligible_wake(turn):
     if not isinstance(job, dict):
         return False
     channel, expiry = job.get("channel"), job.get("expires")
-    human_request = job.get("wakeReason") in ("mention", "manual") and job.get("wakeBy") == "human"
-    combat_decision = (
-        job.get("wakeReason") == "turn"
-        and job.get("decision") == "combat"
-        and job.get("wakeBy") in ("human", "ai")
-        and channel == "ic"
-    )
-    return (
-        (human_request or combat_decision)
-        and isinstance(channel, str)
+    if not (
+        isinstance(channel, str)
         and (channel in ("ic", "ooc") or channel.startswith("dm/"))
         and type(expiry) in (int, float)
         and time.time() < expiry < math.inf
-    )
+    ):
+        return False
+    reason = job.get("wakeReason")
+    actor = job.get("wakeBy")
+    if reason == "manual":
+        return actor == "human"
+    if reason == "mention":
+        return actor in ("human", "ai")
+    if reason == "direct":
+        return channel.startswith("dm/") and actor in ("human", "ai")
+    if reason == "free":
+        return actor in ("human", "ai")
+    if reason == "turn":
+        if channel != "ic" or actor not in ("human", "ai"):
+            return False
+        if job.get("decision") == "combat":
+            return True
+        context = turn.get("context")
+        snapshot = context.get("snapshot") if isinstance(context, dict) else None
+        game = snapshot.get("game") if isinstance(snapshot, dict) else None
+        return isinstance(game, dict) and game.get("mode") == "combat"
+    return False
 
 
 def next_wake(directory, *, key=None, skip=()):
@@ -300,6 +313,10 @@ def tool(directory, name, args, *, require_live=False):
     if "aside" in args:
         if not isinstance(args["aside"], str) or len(args["aside"]) > 1000:
             raise ValueError("invalid out-of-character remark")
+        try:
+            client.render_speech(text, args["aside"])
+        except client.BridgeError as exc:
+            raise ValueError(str(exc)) from exc
         result["aside"] = args["aside"]
     if "continue" in args:
         if type(args["continue"]) is not bool:
@@ -426,6 +443,24 @@ if __name__ == "__main__":
     directory = args.exchange.resolve(strict=True)
     if not directory.is_dir():
         p.error("exchange must be an existing private seat directory")
+    from bridge import portable
+
+    marker = directory / portable.ROUTE
+    client.check_path(marker, file=True)
+    dispatch = None
+    if marker.is_file():
+
+        def dispatch(name, payload):
+            if name not in ("next_turn", "reply", "status"):
+                raise ValueError("unknown tool")
+            return portable.exchange_tool(directory, name, payload)
+
     sys.stdin.reconfigure(encoding="utf-8", errors="replace")
     sys.stdout.reconfigure(encoding="utf-8", newline="\n")
-    serve(directory, sys.stdin, sys.stdout)
+    serve(
+        directory,
+        sys.stdin,
+        sys.stdout,
+        require_live=dispatch is not None,
+        dispatch=dispatch,
+    )

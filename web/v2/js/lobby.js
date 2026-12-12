@@ -23,10 +23,10 @@ import {
   uid,
 } from "./dom.js";
 
-export function mountLobbyView(root, { user, rooms, settings, onEnterRoom, onRefreshMe, onLoggedOut }) {
+export function mountLobbyView(root, { user, rooms, settings, initialTab = "campaigns", onEnterRoom, onRefreshMe, onAuthInvalid, onLoggedOut }) {
   clear(root);
 
-  let activeTab = "campaigns"; // "campaigns" | "agents"
+  let activeTab = initialTab === "agents" ? "agents" : "campaigns"; // "campaigns" | "agents"
   let filterMode = "all";      // "all" | "active" | "archived" | "lounge"
   let currentRooms = Array.isArray(rooms) ? rooms : [];
   let theme = getStoredTheme();
@@ -45,12 +45,20 @@ export function mountLobbyView(root, { user, rooms, settings, onEnterRoom, onRef
 
   const uiSwitcher = createUiSwitcher("v2");
 
+  function syncTabHash() {
+    const nextHash = activeTab === "agents" ? "#agents" : "";
+    if (window.location.hash !== nextHash) {
+      history.pushState(null, "", `${window.location.pathname}${window.location.search}${nextHash}`);
+    }
+  }
+
   const navCampaignsBtn = el("button", {
     type: "button",
     class: "nav-pill active",
     "data-testid": "lobby-tab-campaigns",
     onClick: () => {
       activeTab = "campaigns";
+      syncTabHash();
       renderMain();
     },
   }, "跑团大厅");
@@ -61,6 +69,7 @@ export function mountLobbyView(root, { user, rooms, settings, onEnterRoom, onRef
     "data-testid": "lobby-tab-agents",
     onClick: () => {
       activeTab = "agents";
+      syncTabHash();
       renderMain();
     },
   }, "我的 AI");
@@ -482,7 +491,8 @@ export function mountLobbyView(root, { user, rooms, settings, onEnterRoom, onRef
       destroyAgents = mountLobbyAgents(region, {
         rooms: currentRooms,
         actionId: () => uid("req"),
-        notify: (message, kind) => toast(message, kind === "success" ? "ok" : "info"),
+        notify: (message, kind) => toast(message, kind === "success" ? "ok" : kind === "error" ? "error" : "info"),
+        onAuthInvalid,
         api: (path, options = {}) => requestJson(path, {
           ...options, body: options.body === undefined ? undefined : JSON.parse(options.body),
         }),
@@ -495,6 +505,13 @@ export function mountLobbyView(root, { user, rooms, settings, onEnterRoom, onRef
   renderMain();
 
   return {
+    setTab(nextTab) {
+      const normalized = nextTab === "agents" ? "agents" : "campaigns";
+      if (activeTab !== normalized) {
+        activeTab = normalized;
+        renderMain();
+      }
+    },
     updateRooms(nextRooms) {
       currentRooms = Array.isArray(nextRooms) ? nextRooms : [];
       if (activeTab === "campaigns") renderMain();

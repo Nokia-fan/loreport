@@ -627,10 +627,10 @@ class GameTests(unittest.TestCase):
                     "roll",
                     {"system": "dnd", "expression": "1d20", "modifier": "bad", "advantage": "normal"},
                 )
-        # An explicit expression already specifies every die and modifier.
+        # Non-d20 expressions still evaluate their own dice and apply any explicit modifier.
         with patch("game.secrets.randbelow", return_value=1):
             damage = self.act(self.a, "roll", {"system": "dnd", "expression": "2d6+3", "modifier": 5})
-        self.assertEqual(damage["total"], 7)
+        self.assertEqual((damage["expression"], damage["total"]), ("2d6+3+5", 12))
 
     def test_dnd_card_check_uses_authoritative_modifier_and_returns_visible_receipt(
         self,
@@ -645,7 +645,6 @@ class GameTests(unittest.TestCase):
                 {
                     "system": "dnd",
                     "attribute": "STR",
-                    "modifier": 99,
                     "expression": "999",
                 },
             )
@@ -656,6 +655,23 @@ class GameTests(unittest.TestCase):
         self.assertEqual(base["id"], roll["id"])
         self.assertEqual(15, roll["target"])
         self.assertEqual(3, roll["detail"][0]["modifier"])
+        with patch("game.secrets.randbelow", return_value=10):
+            stacked = self.act(
+                self.a,
+                "roll",
+                {
+                    "system": "dnd",
+                    "attribute": "STR",
+                    "modifier": 2,
+                },
+            )
+        self.assertEqual(
+            (16, "成功", "1d20"),
+            (stacked["total"], stacked["result"], stacked["expression"]),
+        )
+        self.assertEqual(
+            5, game.project(self.room, self.a)["rolls"][-1]["detail"][0]["modifier"]
+        )
         with patch("game.secrets.randbelow", side_effect=[8, 15]):
             skill = self.act(
                 self.a,
@@ -670,7 +686,7 @@ class GameTests(unittest.TestCase):
                 },
             )
         self.assertEqual((20, "成功"), (skill["total"], skill["result"]))
-        self.assertEqual(1, len(game.project(self.room, self.b)["rolls"]))
+        self.assertEqual(2, len(game.project(self.room, self.b)["rolls"]))
         with patch("game.secrets.randbelow", side_effect=[4, 3]):
             coc = self.act(
                 self.a, "roll", {"system": "coc", "attribute": "侦查", "target": 1}

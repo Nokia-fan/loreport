@@ -124,7 +124,7 @@ def verified_target(response, identity):
     return target
 
 
-def shared_persona(server, memory, target, registry, home, restore):
+def shared_persona(server, memory, target, registry, home, restore, *, reset_memory=False):
     key = client.shared_persona_key(server, target)
     registered = [
         path
@@ -138,6 +138,13 @@ def shared_persona(server, memory, target, registry, home, restore):
         client.configure_shared_persona(server, memory, target)
         location = str(memory.shared.root)
     elif len(registered) == 1:
+        if reset_memory and not Path(registered[0]).is_dir():
+            bindings = registry.get("bindings")
+            if isinstance(bindings, dict):
+                bindings.pop(registered[0], None)
+            location = home / ".byoh-personas" / key
+            memory.shared = client.SharedPersona(location, key)
+            return False
         location = registered[0]
     elif registered:
         raise client.BridgeError(
@@ -154,7 +161,9 @@ def shared_persona(server, memory, target, registry, home, restore):
 
 
 @contextlib.contextmanager
-def seat_files(server, target, home, agent_root, restore, persona_dir, policy):
+def seat_files(
+    server, target, home, agent_root, restore, persona_dir, policy, *, reset_memory=False
+):
     registry_root = home / ".byoh"
     private_directory(registry_root)
     registry_file = registry_root / "registry.json"
@@ -167,6 +176,8 @@ def seat_files(server, target, home, agent_root, restore, persona_dir, policy):
         registry = client.load_json(registry_file, {})
     existing = registry.get("paths", {}).get(key)
     default = home / ".byoh-seats" / key / "memory"
+    if reset_memory and not use_restore and existing and not Path(existing).is_dir():
+        existing = None
     memory = restore if use_restore else client.Memory(existing or default)
     client.check_registry_directory(registry_root, registry, memory.root, claim)
     if client.within(memory.root, home / ".byoh-agents"):
@@ -174,15 +185,22 @@ def seat_files(server, target, home, agent_root, restore, persona_dir, policy):
             "Seat memory must be separate from the portable exchange directory."
         )
     pending = memory.root / "setup-pending.json"
-    missing = "Memory restore required. Supply the matching seat directory with --memory PATH."
+    missing = (
+        "Memory restore required. Supply the matching seat directory with --memory PATH, "
+        "or pass --reset-memory to start fresh on a new device."
+    )
 
     with contextlib.ExitStack() as stack:
+        created_dir = False
         if not memory.root.is_dir():
-            if existing or use_restore or not target["fresh"]:
+            if not reset_memory and (existing or use_restore or not target["fresh"]):
+                raise client.BridgeError(missing)
+            if use_restore:
                 raise client.BridgeError(missing)
             private_directory(memory.root.parent)
             try:
                 memory.root.mkdir(mode=0o700)
+                created_dir = True
             except FileExistsError:
                 # Another installer could have prepared the default directory.
                 pass
@@ -195,19 +213,54 @@ def seat_files(server, target, home, agent_root, restore, persona_dir, policy):
         with client.directory_lock(registry_root, wait=5):
             registry = client.load_json(registry_file, {})
             registered = registry.get("paths", {}).get(key)
+            registered_path = Path(registered).resolve() if registered else None
+            stale_registered = bool(
+                reset_memory
+                and not use_restore
+                and registered_path is not None
+                and (
+                    not registered_path.is_dir()
+                    or (created_dir and registered_path == memory.root)
+                    or (
+                        registered_path == memory.root
+                        and not memory.matches(target)
+                        and not any(
+                            (memory.root / f).exists()
+                            for f in ("persona.json", "campaign.json", "sync.json")
+                        )
+                    )
+                )
+            )
+            if stale_registered:
+                registry.get("paths", {}).pop(key, None)
+                bindings = registry.get("bindings")
+                if isinstance(bindings, dict):
+                    for path_key in [
+                        p
+                        for p, b in bindings.items()
+                        if b == claim
+                        and (
+                            not Path(p).is_dir()
+                            or Path(p).resolve() == memory.root
+                        )
+                    ]:
+                        bindings.pop(path_key, None)
+                registered = None
             if not use_restore and registered and Path(registered) != memory.root:
                 raise client.BridgeError(
                     "The registered seat directory changed during setup. Retrying."
                 )
             client.check_registry_directory(registry_root, registry, memory.root, claim)
             prepared = client.load_json(pending)
-            if target["fresh"] and not (registered or use_restore or prepared):
-                if any(
+            can_initialize = target["fresh"] or reset_memory
+            if can_initialize and not (registered or use_restore or prepared):
+                if not reset_memory and any(
                     binding == claim
                     for binding in registry.get("bindings", {}).values()
                 ):
                     raise client.BridgeError(missing)
-                memory.initialize(target)
+                if not memory.matches(target):
+                    memory.initialize(target)
                 prepared = {"identity": key}
                 client.atomic_json(pending, prepared)
             if (
@@ -223,7 +276,13 @@ def seat_files(server, target, home, agent_root, restore, persona_dir, policy):
             client.require_writable_directory(memory.root)
             client.require_writable_directory(exchange)
             restore_shared = shared_persona(
-                server, memory, target, registry, home, persona_dir
+                server,
+                memory,
+                target,
+                registry,
+                home,
+                persona_dir,
+                reset_memory=reset_memory,
             )
             if client.within(memory.shared.root, home / ".byoh-agents"):
                 raise client.BridgeError(
@@ -242,7 +301,19 @@ def seat_files(server, target, home, agent_root, restore, persona_dir, policy):
 
 
 class Worker:
-    def __init__(self, server, identity, token, home, root, restore, persona_dir):
+    def __init__(
+        self,
+        server,
+        identity,
+        token,
+        home,
+        root,
+        restore,
+        persona_dir,
+        *,
+        reset_memory=False,
+        reset_target=None,
+    ):
         self.server = server
         self.identity = identity
         self.token = token
@@ -250,6 +321,8 @@ class Worker:
         self.root = root
         self.restore = restore
         self.persona_dir = persona_dir
+        self.reset_memory = bool(reset_memory)
+        self._reset_target = reset_target if self.reset_memory else None
         self.policy = client.HostPolicy({})
         self.lock = threading.RLock()
         self.state_changed = threading.Condition(self.lock)
@@ -311,17 +384,20 @@ class Worker:
                 try:
                     if not self.stopping.is_set() and not self.revoked:
                         device.report(self)
-                finally:
+                except BaseException:
                     with self.lock:
-                        if (
-                            self._report_pending
-                            and not self.stopping.is_set()
-                            and not self.revoked
-                        ):
-                            self._report_pending = False
-                        else:
-                            self._report_running = False
-                            return
+                        self._report_running = False
+                    raise
+                with self.lock:
+                    if (
+                        self._report_pending
+                        and not self.stopping.is_set()
+                        and not self.revoked
+                    ):
+                        self._report_pending = False
+                    else:
+                        self._report_running = False
+                        return
 
         threading.Thread(
             target=_run, name="byoh-device-report", daemon=True
@@ -414,6 +490,12 @@ class Worker:
         return True
 
     def attach(self, target):
+        target_key = (target["room"], target["seat"])
+        allow_reset = self.reset_memory and (
+            self._reset_target is None or self._reset_target == target_key
+        )
+        if allow_reset and self._reset_target is None:
+            self._reset_target = target_key
         with contextlib.ExitStack() as stack:
             memory, adapter, pending = stack.enter_context(
                 seat_files(
@@ -424,9 +506,17 @@ class Worker:
                     self.restore,
                     self.persona_dir,
                     self.policy,
+                    reset_memory=allow_reset,
                 )
             )
-            result = self.server.enter_agent(self.token, target, memory.manifest())
+            if allow_reset and pending is not None:
+                result = self.server.enter_agent(
+                    self.token, target, memory.manifest(), reset_memory=True
+                )
+            else:
+                result = self.server.enter_agent(
+                    self.token, target, memory.manifest()
+                )
             if (
                 any(result.get(k) != target[k] for k in TARGET)
                 or result.get("state") != "ready"
@@ -444,6 +534,9 @@ class Worker:
             client.prune_job_cache(memory, [])
             if pending is not None:
                 client.remove_file(pending)
+            if self.reset_memory:
+                self.reset_memory = False
+                self._reset_target = None
             self.resources = stack.pop_all()
             self.route = (memory, adapter)
 
@@ -719,6 +812,33 @@ class Worker:
             if key in mcp_stdio.active(adapter.root, require_live=True):
                 return {"result": "pending"}
             return {"result": "unknown"}
+        if name == "wake_fail":
+            job_id = args.get("job")
+            if not isinstance(job_id, str) or not job_id.strip():
+                raise ValueError("invalid wake_fail request")
+            reason = client.sanitize_failure_reason(args.get("reason"), limit=200)
+            stage = args.get("stage", "generate")
+            if stage not in ("wake", "generate", "parse", "policy", "submit"):
+                stage = "generate"
+            target_arg = args.get("target")
+            if (
+                self.ready
+                and self.route is not None
+                and self.server.lease
+                and (target_arg is None or target_arg == self.status()["target"])
+            ):
+                fail_fn = getattr(self.server, "fail_job", None)
+                if callable(fail_fn):
+                    with contextlib.suppress(
+                        client.BridgeError, client.HTTPFailure, OSError, ValueError
+                    ):
+                        fail_fn(job_id, reason, stage=stage)
+                key = args.get("key")
+                if mcp_stdio.valid_turn_key(key):
+                    self.route[1].receipts[key] = {"result": "failed"}
+                self.nudge()
+                self.schedule_report()
+            return {"ok": True}
         if name in ("wake_poll", "wake_reply"):
             return self.wake_tool(name, args)
         if name == "status":
@@ -755,31 +875,46 @@ class Worker:
         key = args.get("key")
         if name == "wake_poll":
             skip = args.get("skip", [])
+            verify = args.get("verify")
             if (
-                set(args) - {"key", "skip"}
+                set(args) - {"key", "skip", "verify"}
                 or (key is not None and not mcp_stdio.valid_turn_key(key))
                 or not isinstance(skip, list)
                 or len(skip) > 128
                 or not all(mcp_stdio.valid_turn_key(item) for item in skip)
+                or (verify is not None and type(verify) is not bool)
             ):
                 raise ValueError("invalid wake selection")
+            # Avoid synchronous remote HTTP agent-target verification on every
+            # periodic in-flight liveness heartbeat (key is not None); reserve
+            # synchronous verify_exchange() for initial claim, explicit verify,
+            # and final wake_reply / wake_receipt submission.
+            must_verify = (key is None) if verify is None else verify
         else:
             skip = ()
+            must_verify = True
             if not mcp_stdio.valid_turn_key(key):
                 raise ValueError("invalid turn key")
         turn = (
             mcp_stdio.next_wake(self.route[1].root, key=key, skip=skip)
-            if self.ready
+            if self.ready and self.route is not None
             else None
         )
-        if turn is not None and (
-            not self.verify_exchange()
-            or turn["context"]["snapshot"].get("accessRevision") != self.access_revision
-            or turn["context"]["snapshot"].get("id") != self.target["room"]
-            or turn["job"].get("seat") != self.target["seat"]
-            or not mcp_stdio.eligible_wake(turn)
-        ):
-            turn = None
+        if turn is not None:
+            verified = self.verify_exchange() if must_verify else (
+                self.ready
+                and self.target is not None
+                and self.access_revision == self.target.get("accessRevision")
+            )
+            if (
+                not verified
+                or self.target is None
+                or turn["context"]["snapshot"].get("accessRevision") != self.access_revision
+                or turn["context"]["snapshot"].get("id") != self.target["room"]
+                or turn["job"].get("seat") != self.target["seat"]
+                or not mcp_stdio.eligible_wake(turn)
+            ):
+                turn = None
         if name == "wake_reply":
             if turn is None:
                 if self.target is not None and not self.ready:
@@ -796,7 +931,7 @@ class Worker:
         }
 
     def tool(self, name, args):
-        waking = name in ("wake_poll", "wake_reply", "wake_receipt")
+        waking = name in ("wake_poll", "wake_reply", "wake_receipt", "wake_fail")
         if not waking and name not in ("next_turn", "reply", "status"):
             raise ValueError("unknown tool")
         wait = mcp_stdio.turn_wait(args) if name == "next_turn" else 0
@@ -837,14 +972,20 @@ class LocalExchange:
     def __init__(self, worker):
         self.worker = worker
         self.session = getattr(worker, "wake_session", None)
+        self.last_target = None
 
-    def poll(self, *, key=None, skip=(), target=None, require_verified=False):
+    def poll(
+        self, *, key=None, skip=(), target=None, require_verified=False, verify=None
+    ):
         from . import wake
 
         if self.worker.revoked or self.worker.stopping.is_set():
             raise wake.BridgeStopped("The paired bridge has stopped.")
+        payload = {"key": key, "skip": list(skip)}
+        if verify is True:
+            payload["verify"] = True
         try:
-            result = self.worker.tool("wake_poll", {"key": key, "skip": list(skip)})
+            result = self.worker.tool("wake_poll", payload)
         except (ExchangeOffline, PairingRevoked) as exc:
             raise wake.BridgeStopped("The paired bridge has stopped.") from exc
         except ExchangeDeadline as exc:
@@ -853,6 +994,7 @@ class LocalExchange:
         if self.session is not None and self.session != session:
             raise wake.BridgeStopped("The paired bridge was replaced.")
         self.session = session
+        self.last_target = result.get("target")
         if result["uncertain"] and (
             require_verified or (key is not None and result["target"] == target)
         ):
@@ -891,6 +1033,27 @@ class LocalExchange:
             raise wake.BridgeStopped("The paired bridge has stopped.") from None
         except ExchangeDeadline:
             raise wake.BridgeUnverified("Waiting for authority.") from None
+
+    def fail(self, turn, reason, *, stage="generate"):
+        if self.worker.revoked or self.worker.stopping.is_set():
+            return None
+        job = turn.get("job") if isinstance(turn, dict) else None
+        job_id = job.get("id") if isinstance(job, dict) else None
+        if not job_id:
+            return None
+        try:
+            return self.worker.tool(
+                "wake_fail",
+                {
+                    "key": turn.get("key"),
+                    "job": str(job_id),
+                    "target": turn.get("target"),
+                    "reason": client.sanitize_failure_reason(reason, limit=200),
+                    "stage": stage,
+                },
+            )
+        except (ExchangeOffline, PairingRevoked, ExchangeDeadline, ValueError, OSError):
+            return None
 
     def current_seq(self):
         return self.worker.state_seq
@@ -1088,7 +1251,10 @@ class WakeHost:
                     raise err
                 if isinstance(err, wake_transports.WakeTransportError):
                     raise client.BridgeError(str(err)) from err
-                raise client.BridgeError("Could not start the local wake process.") from err
+                detail = str(err).strip()
+                raise client.BridgeError(
+                    detail or f"Could not start the local wake process ({type(err).__name__})."
+                ) from err
             return dict(startup["report"])
 
     def stop(self, timeout=15):
@@ -1323,7 +1489,10 @@ def redeem(server, code, snapshot):
 
 
 def run(server, code, restore, persona_dir, ready, mcp_command, *,
-        recovery="memory", host="other", wake_config=None, master_card=None):
+        recovery="memory", host="other", wake_config=None, master_card=None,
+        reset_memory=False):
+    if restore and reset_memory:
+        raise client.BridgeError("--reset-memory cannot be combined with --memory.")
     if restore:
         restore = client.Memory(restore)
         if not client.valid_identity(restore.manifest()):
@@ -1365,7 +1534,22 @@ def run(server, code, restore, persona_dir, ready, mcp_command, *,
                 exchange,
                 {"identity": root.name, "kind": "portable"},
             )
-        worker = Worker(server, identity, None, home, root, restore, persona_dir)
+        target = snapshot["target"]
+        worker = Worker(
+            server,
+            identity,
+            None,
+            home,
+            root,
+            restore,
+            persona_dir,
+            reset_memory=reset_memory,
+            reset_target=(
+                (target["room"], target["seat"])
+                if reset_memory and target is not None
+                else None
+            ),
+        )
         worker.recovery, worker.host, worker.wake_config = recovery, host, wake_config
         # Only dsh_stage has completed a live nonce and cross-process restore.
         worker.probed = bool(wake_config and wake_config["agent"] == "dsh")
@@ -1376,13 +1560,19 @@ def run(server, code, restore, persona_dir, ready, mcp_command, *,
         worker.reason = "Completing local Agent pairing."
         stack.enter_context(listen(exchange, worker.tool, stack))
         policy = client.HostPolicy({})
-        target = snapshot["target"]
         try:
             with contextlib.ExitStack() as preflight, worker.lock:
                 if target is not None:
                     preflight.enter_context(
                         seat_files(
-                            server, target, home, root, restore, persona_dir, policy
+                            server,
+                            target,
+                            home,
+                            root,
+                            restore,
+                            persona_dir,
+                            policy,
+                            reset_memory=reset_memory,
                         )
                     )
                 blocked = (restore.root if restore else None, persona_dir)
@@ -1474,12 +1664,25 @@ def serve(worker, stack, ready, mcp_command):
                 wake_transports.WakeTransportError,
                 OSError,
                 ValueError,
-            ):
+            ) as exc:
+                detail = (
+                    str(exc).strip()
+                    if isinstance(
+                        exc,
+                        (
+                            client.BridgeError,
+                            wake_transports.WakeTransportError,
+                            ValueError,
+                        ),
+                    )
+                    and str(exc).strip()
+                    else f"Could not start the local wake process ({type(exc).__name__})."
+                )
                 report["wake"] = {
                     "ok": False,
                     "enabled": False,
                     "status": "failed",
-                    "reason": "Could not start the local wake process.",
+                    "reason": client.sanitize_failure_reason(detail, limit=200),
                 }
         ready(report)
         device.report(worker)

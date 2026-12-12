@@ -7,6 +7,7 @@ The platform is responsible for authenticating control-event attribution.
 from __future__ import annotations
 
 import argparse
+import base64
 import collections.abc
 import contextlib
 import errno
@@ -90,6 +91,27 @@ class BridgeError(Exception):
 
 class DirectoryBusy(BridgeError):
     pass
+
+
+_SECRET_TOKEN_RE = re.compile(
+    r"(?:Bearer\s+[A-Za-z0-9._~+/=-]+|\b(?:at1|a1)_[A-Za-z0-9_-]{16,}\b|\bsk-[A-Za-z0-9_-]{16,}\b)",
+    re.IGNORECASE,
+)
+_REASON_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/][^\s\"'<>|]+|\\\\[^\s\"'<>|]+[\\/][^\s\"'<>|]+|/(?:Users|home|root|var|tmp|etc|opt|private|mnt)/[^\s\"'<>|]+)",
+    re.IGNORECASE,
+)
+
+
+def sanitize_failure_reason(reason, *, limit=160):
+    if not isinstance(reason, str):
+        return ""
+    cleaned = _SECRET_TOKEN_RE.sub("[redacted]", reason)
+    cleaned = _REASON_PATH_RE.sub("[path]", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > limit:
+        cleaned = cleaned[: max(0, limit - 1)].rstrip() + "…"
+    return cleaned
 
 
 def render_speech(text, aside=None):
@@ -395,6 +417,28 @@ class Memory:
         check_path(self.root)
         self.shared = None
         self.terminal_turns = {}
+        self._snapshot_stat = None
+        self._snapshot_cache = None
+
+    def _load_snapshot(self):
+        path = self.root / "snapshot.json"
+        try:
+            info = path.stat()
+            stamp = (info.st_mtime_ns, info.st_size)
+        except OSError:
+            self._snapshot_stat = None
+            self._snapshot_cache = None
+            return {}
+        if self._snapshot_stat == stamp and self._snapshot_cache is not None:
+            return self._snapshot_cache
+        loaded = load_json(path, {})
+        if isinstance(loaded, dict):
+            self._snapshot_stat = stamp
+            self._snapshot_cache = loaded
+            return loaded
+        self._snapshot_stat = None
+        self._snapshot_cache = None
+        return {}
 
     def manifest(self):
         return load_json(self.root / "manifest.json")
@@ -486,7 +530,7 @@ class Memory:
 
     def sync(self, view, cursor):
         # The server returns incremental events since the last committed cursor.
-        previous = load_json(self.root / "snapshot.json", {})
+        previous = self._load_snapshot()
         prior_events = previous.get("events", []) if isinstance(previous, dict) else []
         if isinstance(view, dict):
             if self.shared and (view.get("events") or view.get("eventsComplete")):
@@ -496,37 +540,57 @@ class Memory:
                      if isinstance(e, dict) and e.get("id") is not None},
                     complete=bool(view.get("eventsComplete")),
                 )
-            events = (
-                {}
-                if view.get("eventsComplete")
-                else {
-                    str(e["id"]): e
-                    for e in prior_events
-                    if isinstance(e, dict)
-                    and e.get("id") is not None
-                    and not e.get("hidden")
-                    and not str(e.get("channel", "")).startswith(
+            events_changed = bool(view.get("eventsComplete")) or bool(view.get("events"))
+            if events_changed:
+                events = (
+                    {}
+                    if view.get("eventsComplete")
+                    else {
+                        str(e["id"]): e
+                        for e in prior_events
+                        if isinstance(e, dict)
+                        and e.get("id") is not None
+                        and not e.get("hidden")
+                        and not str(e.get("channel", "")).startswith(
+                            ("terminal/", "control/")
+                        )
+                    }
+                )
+                for event in view.get("events", []):
+                    if not isinstance(event, dict) or event.get("id") is None:
+                        continue
+                    key = str(event.get("id"))
+                    if event.get("hidden") or str(event.get("channel", "")).startswith(
                         ("terminal/", "control/")
-                    )
-                }
-            )
-            for event in view.get("events", []):
-                if not isinstance(event, dict) or event.get("id") is None:
-                    continue
-                key = str(event.get("id"))
-                if event.get("hidden") or str(event.get("channel", "")).startswith(
-                    ("terminal/", "control/")
-                ):
-                    events.pop(key, None)
-                else:
-                    events[key] = event
-            view = dict(view, events=list(events.values()))
+                    ):
+                        events.pop(key, None)
+                    else:
+                        events[key] = event
+                merged_events = list(events.values())
+            else:
+                merged_events = prior_events
+            view = dict(view, events=merged_events)
+            # Normalize incremental eventsComplete flag so idle polls with no
+            # new events do not trigger a redundant multi-MB snapshot rewrite.
+            if "eventsComplete" in view:
+                view["eventsComplete"] = bool(
+                    view.get("eventsComplete")
+                    or (isinstance(previous, dict) and previous.get("eventsComplete"))
+                )
             # Control requests/results contain local memory and are ephemeral.
             view.pop("controls", None)
         # The snapshot is committed before cursor. A crash can replay events,
         # which are deduplicated above, but cannot skip an uncommitted event.
         if view != previous:
-            atomic_json(self.root / "snapshot.json", view)
+            snap_path = self.root / "snapshot.json"
+            atomic_json(snap_path, view)
+            try:
+                info = snap_path.stat()
+                self._snapshot_stat = (info.st_mtime_ns, info.st_size)
+                self._snapshot_cache = view if isinstance(view, dict) else None
+            except OSError:
+                self._snapshot_stat = None
+                self._snapshot_cache = None
         state = load_json(self.root / "sync.json", {})
         if state.get("cursor") != cursor or "completed" not in state:
             state["cursor"] = cursor
@@ -1313,8 +1377,178 @@ def _make_interruptible_response_class(
     return _InterruptibleHTTPResponse
 
 
+def _no_proxy_match(host, port):
+    if is_loopback(host):
+        return True
+    raw = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+    if not raw.strip():
+        return False
+    host_l = host.strip().lower().rstrip(".")
+    try:
+        host_ip = ipaddress.ip_address(host_l)
+    except ValueError:
+        host_ip = None
+    for entry in raw.split(","):
+        token = entry.strip().lower()
+        if not token:
+            continue
+        if token == "*":
+            return True
+        entry_port = None
+        if token.startswith("["):
+            end = token.find("]")
+            if end < 0:
+                continue
+            entry_host = token[1:end]
+            rest = token[end + 1 :]
+            if rest.startswith(":") and rest[1:].isdigit():
+                entry_port = int(rest[1:])
+        elif token.count(":") == 1 and token.rsplit(":", 1)[1].isdigit():
+            entry_host, p = token.rsplit(":", 1)
+            entry_port = int(p)
+        else:
+            entry_host = token
+        if entry_port is not None and entry_port != port:
+            continue
+        if host_ip is not None:
+            try:
+                if "/" in entry_host:
+                    if host_ip in ipaddress.ip_network(entry_host, strict=False):
+                        return True
+                elif host_ip == ipaddress.ip_address(entry_host):
+                    return True
+            except ValueError:
+                pass
+        entry_clean = entry_host.lstrip(".").rstrip(".")
+        if not entry_clean:
+            continue
+        if host_l == entry_clean or host_l.endswith("." + entry_clean):
+            return True
+    return False
+
+
+def _resolve_proxy(scheme, host, port):
+    if _no_proxy_match(host, port):
+        return None
+    raw = (
+        os.environ.get(scheme.upper() + "_PROXY")
+        or os.environ.get(scheme.lower() + "_proxy")
+        or os.environ.get("ALL_PROXY")
+        or os.environ.get("all_proxy")
+        or ""
+    ).strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = "http://" + raw
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        if parsed.scheme.lower() != "http" or not parsed.hostname:
+            return None
+        proxy_port = parsed.port or 8080
+    except ValueError:
+        return None
+    auth = None
+    if parsed.username is not None:
+        user = urllib.parse.unquote(parsed.username)
+        pwd = urllib.parse.unquote(parsed.password or "")
+        auth = "Basic " + base64.b64encode(f"{user}:{pwd}".encode("utf-8")).decode(
+            "ascii"
+        )
+    return (parsed.hostname, proxy_port, auth)
+
+
+def _build_connection(
+    scheme,
+    host,
+    port,
+    *,
+    timeout,
+    context=None,
+    on_socket=None,
+    wake_r=None,
+    is_aborted=None,
+    connect_timeout=None,
+    wake_notify=None,
+    drain_wake=None,
+    proxy=None,
+):
+    if proxy is not None:
+        proxy_host, proxy_port, proxy_auth = proxy
+        if scheme == "https":
+            conn = _HTTPSConnection(
+                proxy_host,
+                proxy_port,
+                timeout=timeout,
+                context=context if context is not None else ssl.create_default_context(),
+                on_socket=on_socket,
+                wake_r=wake_r,
+                is_aborted=is_aborted,
+                connect_timeout=connect_timeout,
+                wake_notify=wake_notify,
+                drain_wake=drain_wake,
+            )
+            tunnel_headers = {"Proxy-Authorization": proxy_auth} if proxy_auth else None
+            conn.set_tunnel(host, port, headers=tunnel_headers)
+            conn._byoh_proxy = proxy
+            return conn
+        conn = _HTTPConnection(
+            proxy_host,
+            proxy_port,
+            timeout=timeout,
+            on_socket=on_socket,
+            wake_r=wake_r,
+            is_aborted=is_aborted,
+            connect_timeout=connect_timeout,
+            wake_notify=wake_notify,
+            drain_wake=drain_wake,
+        )
+        conn._byoh_proxy = proxy
+        conn._http_proxy_origin = (host, port, proxy_auth)
+        return conn
+    if scheme == "https":
+        conn = _HTTPSConnection(
+            host,
+            port,
+            timeout=timeout,
+            context=context if context is not None else ssl.create_default_context(),
+            on_socket=on_socket,
+            wake_r=wake_r,
+            is_aborted=is_aborted,
+            connect_timeout=connect_timeout,
+            wake_notify=wake_notify,
+            drain_wake=drain_wake,
+        )
+        conn._byoh_proxy = None
+        return conn
+    conn = _HTTPConnection(
+        host,
+        port,
+        timeout=timeout,
+        on_socket=on_socket,
+        wake_r=wake_r,
+        is_aborted=is_aborted,
+        connect_timeout=connect_timeout,
+        wake_notify=wake_notify,
+        drain_wake=drain_wake,
+    )
+    conn._byoh_proxy = None
+    return conn
+
+
 def _execute_on_conn(conn, method, target, data, headers, limit):
-    conn.request(method, target, body=data, headers=headers)
+    req_headers = dict(headers)
+    req_target = target
+    proxy_origin = getattr(conn, "_http_proxy_origin", None)
+    if proxy_origin is not None:
+        p_host, p_port, p_auth = proxy_origin
+        host_fmt = f"[{p_host}]" if ":" in p_host else p_host
+        authority = host_fmt if p_port == 80 else f"{host_fmt}:{p_port}"
+        req_target = f"http://{authority}{target}"
+        req_headers.setdefault("Host", authority)
+        if p_auth:
+            req_headers["Proxy-Authorization"] = p_auth
+    conn.request(method, req_target, body=data, headers=req_headers)
     response = conn.getresponse()
     try:
         status = response.status
@@ -1340,12 +1574,15 @@ def _one_shot_request(
     scheme, host, port, method, target, data, headers, timeout, limit
 ):
     req_headers = dict(headers, Connection="close")
-    if scheme == "https":
-        conn = _HTTPSConnection(
-            host, port, timeout=timeout, context=ssl.create_default_context()
-        )
-    else:
-        conn = _HTTPConnection(host, port, timeout=timeout)
+    proxy = _resolve_proxy(scheme, host, port)
+    conn = _build_connection(
+        scheme,
+        host,
+        port,
+        timeout=timeout,
+        context=ssl.create_default_context() if scheme == "https" else None,
+        proxy=proxy,
+    )
     try:
         body, content_type, _ = _execute_on_conn(
             conn, method, target, data, req_headers, limit
@@ -1387,34 +1624,27 @@ class _ConnectionPool:
         drain_wake=None,
     ):
         scheme, host, port = self.origin
+        proxy = _resolve_proxy(scheme, host, port)
+        ctx = None
         if scheme == "https":
             ctx = (
                 self._context_factory()
                 if self._context_factory is not None
                 else ssl.create_default_context()
             )
-            return _HTTPSConnection(
-                host,
-                port,
-                timeout=timeout,
-                context=ctx,
-                on_socket=on_socket,
-                wake_r=wake_r,
-                is_aborted=is_aborted,
-                connect_timeout=connect_timeout,
-                wake_notify=wake_notify,
-                drain_wake=drain_wake,
-            )
-        return _HTTPConnection(
+        return _build_connection(
+            scheme,
             host,
             port,
             timeout=timeout,
+            context=ctx,
             on_socket=on_socket,
             wake_r=wake_r,
             is_aborted=is_aborted,
             connect_timeout=connect_timeout,
             wake_notify=wake_notify,
             drain_wake=drain_wake,
+            proxy=proxy,
         )
 
     def _create_fresh(
@@ -1456,13 +1686,18 @@ class _ConnectionPool:
         drain_wake=None,
     ):
         now = time.monotonic()
+        expected_proxy = _resolve_proxy(*self.origin)
         expired = []
         chosen = None
         with self._lock:
             reset_gen = self._reset_gen
             kept = []
             for conn, last_used in self._idle:
-                if now - last_used >= self.idle_ttl or conn.sock is None:
+                if (
+                    now - last_used >= self.idle_ttl
+                    or conn.sock is None
+                    or getattr(conn, "_byoh_proxy", None) != expected_proxy
+                ):
                     expired.append(conn)
                 else:
                     kept.append((conn, last_used))
@@ -1991,13 +2226,16 @@ class Server:
             retry_stale=True,
         )
 
-    def enter_agent(self, token, target, manifest):
+    def enter_agent(self, token, target, manifest, *, reset_memory=False):
+        payload = dict(
+            {key: target[key] for key in ("room", "seat", "generation")},
+            manifest=manifest,
+        )
+        if reset_memory:
+            payload["resetMemory"] = True
         return request_json(
             self.base + "/api/bridge/agent-enter",
-            dict(
-                {key: target[key] for key in ("room", "seat", "generation")},
-                manifest=manifest,
-            ),
+            payload,
             token,
             timeout=5,
             pool=self._api_pool,
@@ -2153,6 +2391,27 @@ class Server:
             retry_stale=True,
         )
 
+    def fail_job(self, job_id, reason, *, stage="generate", timeout=10):
+        if not self.lease or not job_id:
+            return False
+        clean_reason = sanitize_failure_reason(reason, limit=200) or "AI turn failed"
+        if stage not in ("wake", "generate", "parse", "policy", "submit"):
+            stage = "generate"
+        try:
+            return self.action(
+                "bridge.fail",
+                {"job": str(job_id), "reason": clean_reason, "stage": stage},
+                "fail:" + str(job_id),
+                job=str(job_id),
+                timeout=timeout,
+            )
+        except HTTPFailure as exc:
+            if exc.status in BUSINESS_REFUSALS:
+                return False
+            return None
+        except (TransportError, BridgeError, OSError):
+            return None
+
     def map_image(self, scene):
         room_id = urllib.parse.quote(self.identity["room"], safe="")
         scene_id = urllib.parse.quote(scene, safe="")
@@ -2179,11 +2438,17 @@ class Server:
         return image, width, height
 
 
-def is_loopback(host):
+def _is_numeric_loopback(host):
     try:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def is_loopback(host):
+    if isinstance(host, str) and host.strip().rstrip(".").lower() == "localhost":
+        return True
+    return _is_numeric_loopback(host)
 
 
 def visible_map(view, scene_id):
@@ -2650,7 +2915,7 @@ class HTTPAdapter:
         if (
             p.scheme != "http"
             or not p.hostname
-            or not is_loopback(p.hostname)
+            or not _is_numeric_loopback(p.hostname)
             or p.username
             or p.password
             or p.query
@@ -3176,6 +3441,9 @@ def append_model_memory(memory, job, result, *, check_audience=False):
                 source = dict(
                     updates[kind][-1]["source"], room=memory.manifest()["room"]
                 )
+                room_name = snapshot.get("name")
+                if isinstance(room_name, str) and room_name.strip():
+                    source["roomName"] = room_name.strip()[:100]
                 # A citation is not proof that the model's prose omits secrets.
                 # Only the verified event's already-public text crosses campaign boundaries.
                 public_entries.append(
@@ -3339,6 +3607,26 @@ def process_once(
     for job in jobs:
         identifier = str(job["id"])
         result = _read_turn(memory, job)
+        if isinstance(result, dict) and result.get("_bridge_pending_fail"):
+            fail_fn = getattr(server, "fail_job", None)
+            if callable(fail_fn):
+                outcome = fail_fn(
+                    identifier,
+                    result.get("reason", "AI turn failed"),
+                    stage=result.get("stage", "generate"),
+                )
+                if outcome is not None:
+                    _save_turn(
+                        memory,
+                        job,
+                        {
+                            "_bridge_failed_reported": True,
+                            "attempts": result.get("attempts", 3),
+                        },
+                    )
+            continue
+        if isinstance(result, dict) and result.get("_bridge_failed_reported"):
+            continue
         pending = (
             result
             if isinstance(result, dict) and result.get("_bridge_pending_generation")
@@ -3368,6 +3656,59 @@ def process_once(
                     )
             except BridgeError as exc:
                 print("generation failed: " + str(exc), file=sys.stderr)
+                if isinstance(adapter, FileAdapter) and str(exc) != "invalid response file":
+                    response_file = adapter.root / (
+                        adapter.exchange_key(job) + ".response.json"
+                    )
+                    if response_file.exists():
+                        remove_file(response_file)
+                    adapter.receipt(job, "rejected")
+                    fail_fn = getattr(server, "fail_job", None)
+                    if callable(fail_fn):
+                        stage = (
+                            "policy"
+                            if any(tok in str(exc) for tok in ("本机资料", "绝对路径", "附带资料"))
+                            else "parse"
+                        )
+                        outcome = fail_fn(identifier, str(exc), stage=stage)
+                        if outcome is None:
+                            _save_turn(
+                                memory,
+                                job,
+                                {
+                                    "_bridge_pending_fail": True,
+                                    "attempts": 1,
+                                    "reason": str(exc),
+                                    "stage": stage,
+                                },
+                            )
+                elif isinstance(adapter, HTTPAdapter) and attempts + 1 >= 3:
+                    fail_fn = getattr(server, "fail_job", None)
+                    outcome = (
+                        fail_fn(identifier, str(exc), stage="generate")
+                        if callable(fail_fn)
+                        else False
+                    )
+                    if outcome is None:
+                        _save_turn(
+                            memory,
+                            job,
+                            {
+                                "_bridge_pending_fail": True,
+                                "attempts": attempts + 1,
+                                "reason": str(exc),
+                                "stage": "generate",
+                            },
+                        )
+                    else:
+                        _save_turn(
+                            memory,
+                            job,
+                            {
+                                "_bridge_failed_reported": True,
+                                "attempts": attempts + 1,
+                            },
+                        )
                 continue
             if result is not None:
                 result = {
@@ -3449,6 +3790,10 @@ def process_once(
             _save_turn(memory, job, result)
             if isinstance(adapter, FileAdapter) and result["_bridge_reply_denials"] >= 3:
                 adapter.receipt(job, "rejected")
+            if result["_bridge_reply_denials"] >= 3:
+                fail_fn = getattr(server, "fail_job", None)
+                if callable(fail_fn):
+                    fail_fn(identifier, str(exc), stage="submit")
         else:
             if isinstance(adapter, FileAdapter):
                 adapter.confirm(job, reply_receipt)

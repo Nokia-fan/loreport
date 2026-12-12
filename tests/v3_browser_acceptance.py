@@ -218,9 +218,9 @@ def coc_tools(page, phone):
     button(dialog, "提交录入").click()
     choose_tool(page, "角色")
     approvals = button(page, "通过")
-    for remaining in (2, 1):
-        expect(approvals).to_have_count(remaining)
-        approvals.first.click()
+    expect(page.get_by_test_id("panel-sheet")).to_contain_text("批量录卡")
+    expect(approvals).to_have_count(1)
+    approvals.first.click()
     expect(approvals).to_have_count(0)
     expect(vitals).to_contain_text("63")
     expect(vitals).to_contain_text("47")
@@ -472,12 +472,12 @@ def acceptance(base, browser, screenshots=None):
             and not view["events"]
             and len(view["seats"]) == 1
         )
-        expect(button(page, "战斗")).to_have_count(0)
+        expect(button(page, "战斗")).to_be_visible()
         capture(page, "fresh-room")
         button(page, "写入剧本").click()
         dialog.get_by_label("名称", exact=True).fill("楼梯下的密室")
         secret = "仅主持人可见的地下室线索"
-        dialog.get_by_label("正文内容").fill(secret)
+        dialog.get_by_label("正文 / 模板备注").fill(secret)
         button(dialog, "保存").click()
         expect(dialog).to_have_count(0)
         assert snapshot(page, base)["modules"][0]["text"] == secret

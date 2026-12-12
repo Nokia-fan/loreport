@@ -48,6 +48,12 @@
   --radius-lg: 18px;
   --scroll-thumb: #23453b40;
   --scroll-thumb-hover: #23453b70;
+  --board-dot: rgba(18, 60, 54, 0.16);
+  --board-edge-stroke: rgba(18, 60, 54, 0.64);
+  --board-edge-proposed: rgba(196, 74, 24, 0.80);
+  --map-mark-bg: rgba(255, 254, 250, 0.96);
+  --map-mark-ink: #0a342e;
+  --map-mark-border: #123c36;
 }
 html, body { min-height: 100%; height: auto; }
 body { color: var(--pine); font-size: 15px; }

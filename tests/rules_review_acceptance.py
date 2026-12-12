@@ -28,7 +28,7 @@ class RulesReview(unittest.TestCase):
                         page.get_by_role("button", name="1d20 检定", exact=True).click()
                     self.assertEqual(reply.value.json()["total"], 15)
                 page.goto(base + "v2/" + room_hash)
-                page.get_by_label("手动调整值").fill("5")
+                page.get_by_label("额外调整值（可与属性叠加）").fill("5")
                 with self.subTest(ui="v2"), patch("game.secrets.randbelow", return_value=9):
                     with page.expect_response(lambda r: r.url == room_url + "/action") as reply:
                         page.get_by_test_id("dice-roll-submit").click()

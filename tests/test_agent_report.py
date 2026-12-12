@@ -114,8 +114,8 @@ class AgentReportTests(unittest.TestCase):
         self.owner.action(
             campaign, "seat.update", {"seat": current["seat"], "draft": True}
         )
-        self.assertIsNone(self.item()["wake"])
-        self.expect_http(409, self.send_report, token, self.payload(current))
+        self.assertIsNotNone(self.item()["wake"])
+        self.assertEqual(self.send_report(token, self.payload(current)), {"ok": True})
         self.action(agent, "room", room="lounge")
         self.assertIsNone(self.item()["bridge"])
         self.expect_http(409, self.send_report, token, self.payload(first))

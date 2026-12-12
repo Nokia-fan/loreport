@@ -23,6 +23,27 @@ class UnavailableRoom(PermissionError):
     pass
 
 
+_SECRET_RE = re.compile(
+    r"(?:at1_[A-Za-z0-9_-]+|a1_[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]+|(?i:bearer)\s+\S+)"
+)
+_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:\\[^\s\"'<>|]+|/(?:Users|home|root|var|tmp|etc)/[^\s\"'<>|]+)"
+)
+
+
+def sanitize_reason(value, limit=160):
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("原因必须是文本")
+    cleaned = re.sub(r"\s+", " ", value).strip()
+    if not cleaned:
+        return ""
+    cleaned = _SECRET_RE.sub("[redacted]", cleaned)
+    cleaned = _PATH_RE.sub("[path]", cleaned)
+    return cleaned[:limit]
+
+
 def _fields(data, expected):
     if data.keys() != expected:
         raise ValueError("参数不完整或包含不支持的字段")
@@ -282,7 +303,15 @@ def create(con, user, data):
         _pause_seat(con, state, seat)
         save(con, state)
         changed.add(rid)
-    changed.update(_default_lounge(con, account, user))
+        if _can_enter(con, state, user["id"]):
+            con.execute(
+                "UPDATE agent_accounts SET active_room=?,generation=generation+1 WHERE id=?",
+                (rid, account["id"]),
+            )
+        else:
+            changed.update(_default_lounge(con, account, user))
+    else:
+        changed.update(_default_lounge(con, account, user))
     con.execute(
         "INSERT INTO agent_creations VALUES(?,?,?,?)",
         (user["id"], request, signature, aid),
@@ -387,6 +416,62 @@ def disconnect(con, account, data):
     return public_agent(con, owned(con, account["id"], account["owner"])), changed
 
 
+def reset_seat(con, account, data):
+    if not data.keys() <= {"room"}:
+        raise ValueError("参数不完整或包含不支持的字段")
+    raw_room = data.get("room")
+    if raw_room is None:
+        rid = account["active_room"]
+    else:
+        rid = rooms.LOUNGE if raw_room == "lounge" else _room_id(raw_room)
+    if not rid:
+        raise ValueError("当前没有可重置的房间席位")
+    if _site_archived(con, rid):
+        raise UnavailableRoom("站点已封存该房间")
+    state = load_room(con, rid)
+    if state.get("archived"):
+        raise UnavailableRoom("房间已结团，无法重置席位")
+    if not _can_enter(con, state, account["owner"]):
+        raise UnavailableRoom("当前无权操作该房间的 AI 席位")
+    seat = _bound_seat(con, state, account)
+    if not seat:
+        raise ValueError("该房间未绑定此 AI 席位")
+    if (
+        seat.get("agentId") != account["id"]
+        or seat.get("kind") != "ai"
+        or seat["owner"] != account["owner"]
+        or seat["admin"] != account["owner"]
+    ):
+        raise PermissionError("无权重置该 AI 席位")
+    _pause_seat(con, state, seat)
+    seat["generation"] = 0
+    save(con, state)
+    con.execute(
+        "UPDATE agent_accounts SET generation=generation+1 WHERE id=?", (account["id"],)
+    )
+    return public_agent(con, owned(con, account["id"], account["owner"])), {rid}
+
+
+def detach_seat(con, state, seat):
+    """Unbind a removed lobby AI seat from a room, moving the account back to lounge if active here."""
+    aid = seat.get("agentId")
+    if not aid:
+        return set()
+    changed = set()
+    account = con.execute("SELECT * FROM agent_accounts WHERE id=?", (aid,)).fetchone()
+    if account and account["active_room"] == state["id"]:
+        user = con.execute(
+            "SELECT id,name FROM users WHERE id=? AND disabled=0 AND reset_required=0",
+            (account["owner"],),
+        ).fetchone()
+        changed.update(_default_lounge(con, account, user, origin=state))
+    con.execute(
+        "DELETE FROM agent_seats WHERE agent=? AND room=? AND seat=?",
+        (aid, state["id"], seat["id"]),
+    )
+    return changed
+
+
 def revoke_user(con, owner):
     changed = set()
     for account in con.execute(
@@ -484,9 +569,52 @@ def bridge_target(con, account):
 
 
 def _runtime_key(account, state, seat):
-    return (account["id"], account["generation"], account["token_hash"],
-            state["id"] if state else None, seat["id"] if seat else None,
-            state.get("accessRevision", 0) if state else None)
+    return (
+        account["id"],
+        account["generation"],
+        account["token_hash"],
+        state["id"] if state else None,
+        seat["id"] if seat else None,
+    )
+
+
+def room_wake_health(con, state):
+    """Return wake failure/retrying health keyed by seat ID for active Lobby AIs in this room."""
+    runtime = getattr(con, "runtime", None)
+    if not runtime or not any(
+        s.get("kind") == "ai" and s.get("agentId") for s in state["seats"].values()
+    ):
+        return {}
+    accounts = con.execute(
+        "SELECT * FROM agent_accounts WHERE active_room=? AND token_hash IS NOT NULL",
+        (state["id"],),
+    ).fetchall()
+    if not accounts:
+        return {}
+    by_agent = {
+        s["agentId"]: s
+        for s in state["seats"].values()
+        if s.get("kind") == "ai" and s.get("agentId")
+    }
+    health = {}
+    for account in accounts:
+        seat = by_agent.get(account["id"])
+        if not seat or seat.get("status") == "standby":
+            continue
+        report_data = runtime.agent_report(_runtime_key(account, state, seat))
+        if not report_data:
+            continue
+        wake = report_data.get("wake") or {}
+        wake_state = wake.get("state")
+        seen_at = (report_data.get("bridge") or {}).get("lastSeenAt")
+        if wake_state in ("failed", "retrying"):
+            entry = {"state": wake_state, "at": seen_at}
+            if wake.get("reason"):
+                entry["reason"] = wake["reason"]
+            health[seat["id"]] = entry
+        elif wake_state in ("waiting", "dispatching", "queued"):
+            health[seat["id"]] = {"state": "ok", "at": seen_at}
+    return health
 
 
 def report(con, account, data):
@@ -499,32 +627,74 @@ def report(con, account, data):
     if target is not None:
         if not isinstance(target, dict):
             raise ValueError("目标无效")
-        _fields(target, {"room", "seat", "accessRevision"})
-        if (not isinstance(target["room"], str) or not isinstance(target["seat"], str)
-                or type(target["accessRevision"]) is not int):
+        if not {"room", "seat"} <= target.keys() <= {"room", "seat", "accessRevision"}:
+            raise ValueError("参数不完整或包含不支持的字段")
+        if (
+            not isinstance(target["room"], str)
+            or not isinstance(target["seat"], str)
+            or (
+                "accessRevision" in target
+                and type(target["accessRevision"]) is not int
+            )
+        ):
             raise ValueError("目标无效")
     if not isinstance(bridge, dict) or not isinstance(wake, dict):
         raise ValueError("状态无效")
     _fields(bridge, {"state", "recovery"})
-    _fields(wake, {"host", "capability", "verification", "state"})
-    enums = ((bridge["state"], ("ready", "waiting", "reconnecting", "stopped")),
-             (bridge["recovery"], ("memory", "secure")),
-             (wake["host"], ("dsh", "codex", "webhook", "qq", "other", "antigravity")),
-             (wake["capability"], ("cold", "session", "manual", "unavailable")),
-             (wake["verification"], ("unknown", "detected", "probed")),
-             (wake["state"], ("disabled", "waiting", "dispatching", "queued", "retrying", "failed", "stopped", "unknown")))
+    if not {"host", "capability", "verification", "state"} <= wake.keys() <= {
+        "host",
+        "capability",
+        "verification",
+        "state",
+        "reason",
+    }:
+        raise ValueError("参数不完整或包含不支持的字段")
+    enums = (
+        (bridge["state"], ("ready", "waiting", "reconnecting", "stopped")),
+        (bridge["recovery"], ("memory", "secure")),
+        (wake["host"], ("dsh", "codex", "webhook", "qq", "other", "antigravity")),
+        (wake["capability"], ("cold", "session", "manual", "unavailable")),
+        (wake["verification"], ("unknown", "detected", "probed")),
+        (
+            wake["state"],
+            (
+                "disabled",
+                "waiting",
+                "dispatching",
+                "queued",
+                "retrying",
+                "failed",
+                "stopped",
+                "unknown",
+            ),
+        ),
+    )
     if any(not isinstance(value, str) or value not in allowed for value, allowed in enums):
         raise ValueError("状态无效")
-    if ((wake["capability"] == "cold" and wake["host"] not in ("dsh", "codex"))
-            or (wake["verification"] == "probed" and wake["host"] != "dsh")
-            or (wake["host"] == "antigravity" and wake["capability"] not in ("manual", "unavailable"))):
+    if (
+        (wake["capability"] == "cold" and wake["host"] not in ("dsh", "codex"))
+        or (wake["verification"] == "probed" and wake["host"] != "dsh")
+        or (
+            wake["host"] == "antigravity"
+            and wake["capability"] not in ("manual", "unavailable")
+        )
+    ):
         raise ValueError("不支持该宿主能力组合")
+    wake_payload = {
+        k: wake[k] for k in ("host", "capability", "verification", "state")
+    }
+    if "reason" in wake and wake["reason"] is not None:
+        if not isinstance(wake["reason"], str) or len(wake["reason"]) > 400:
+            raise ValueError("状态原因无效")
+        cleaned = sanitize_reason(wake["reason"], 160)
+        if cleaned:
+            wake_payload["reason"] = cleaned
     state, seat = _assignment(con, account)
-    expected = ({"room": state["id"], "seat": seat["id"],
-                 "accessRevision": state.get("accessRevision", 0)} if seat else None)
-    if data["generation"] != account["generation"] or target != expected:
+    expected = (state["id"], seat["id"]) if seat else None
+    actual = (target["room"], target["seat"]) if target is not None else None
+    if data["generation"] != account["generation"] or actual != expected:
         raise TargetChanged("AI 活动席位已变化，请重新查询")
-    con.runtime.save_agent_report(_runtime_key(account, state, seat), bridge, wake)
+    con.runtime.save_agent_report(_runtime_key(account, state, seat), bridge, wake_payload)
     return {"ok": True}
 
 
@@ -548,6 +718,9 @@ def record_reply(con, state, seat, result, *, draft=None, review=False):
 def enter(con, account, data):
     state, seat = _assignment(con, account)
     manifest = data.get("manifest")
+    reset_memory = data.get("resetMemory", False)
+    if type(reset_memory) is not bool:
+        raise ValueError("重置标识无效")
     binding = _target(account, state, seat) if seat else None
     if (
         not binding
@@ -561,10 +734,20 @@ def enter(con, account, data):
         )
     ):
         raise TargetChanged("AI 活动席位已变化，请重新查询")
-    seat["generation"] = seat.get("generation", 0) + 1
+    if reset_memory:
+        _drop_room_keys(con, state, seat)
+        scheduler.cancel(state, seat["id"])
+        seat["agentEpoch"] = seat.get("agentEpoch", 0) + 1
+        seat["generation"] = 1
+        binding = dict(binding, fresh=True, memoryReset=True)
+    else:
+        seat["generation"] = seat.get("generation", 0) + 1
     seat["status"] = "online"
     lease = rooms.issue_key(con, state, seat, "agent_lease")
     rooms.seen(con, state, seat)
+    runtime = getattr(con, "runtime", None)
+    if runtime:
+        runtime.save_seat_health(state["id"], seat["id"], "ok")
     save(con, state)
     return dict(binding, agentId=account["id"], lease=lease, state="ready"), {
         state["id"]

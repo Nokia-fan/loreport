@@ -231,9 +231,35 @@ def _revision_for(exchange, turn):
     return revision
 
 
-def _job_id(turn):
+def _job_id(turn, attempt=1):
     job = turn["job"]
-    return client.archive_hash([turn.get("target"), job.get("seat"), job["id"]])
+    parts = [turn.get("target"), job.get("seat"), job["id"]]
+    if isinstance(attempt, int) and attempt > 1:
+        parts.append(attempt)
+    return client.archive_hash(parts)
+
+
+def refresh_turn(exchange, turn):
+    """Reload master card and revision cleanly on retry to avoid a 10-minute deadlock."""
+    if exchange is None or not isinstance(turn, dict):
+        return turn
+    context = turn.get("context")
+    if not isinstance(context, dict):
+        return turn
+    old_card = context.get("master_card")
+    old_rev = context.get("_card_revision")
+    if old_card is None and old_rev is None:
+        return turn
+    base = {
+        k: v for k, v in context.items() if k not in ("master_card", "_card_revision")
+    }
+    refreshed = enrich(base, exchange)
+    if (
+        refreshed.get("master_card") == old_card
+        and refreshed.get("_card_revision") == old_rev
+    ):
+        return turn
+    return dict(turn, context=refreshed)
 
 
 class _TurnReader:
@@ -265,7 +291,7 @@ class _TurnReader:
             return text
 
 
-def mcp_server(exchange, turn):
+def mcp_server(exchange, turn, *, attempt=1):
     """ACP launches this only on the user's device. Never pass a card path."""
     from . import agent_setup
 
@@ -289,7 +315,7 @@ def mcp_server(exchange, turn):
             "--revision",
             revision,
             "--job",
-            _job_id(turn),
+            _job_id(turn, attempt=attempt),
         ],
         "env": [],
     }
@@ -300,7 +326,7 @@ _ABSOLUTE_FILE = re.compile(
     r"""|(?:^|[\s"'“‘(（\[=：])/(?:[^/\s]+/)*[^/\s]+\.(?:md|txt|json|ya?ml)\b""",
     re.IGNORECASE,
 )
-_EXCERPT = 20
+_EXCERPT = 64
 
 
 def _reply_strings(value, path=()):
@@ -372,12 +398,16 @@ def parse_request(text):
     return None
 
 
-def local_rounds(turn, exchange, invoke):
+def local_rounds(turn, exchange, invoke, *, attempt=1):
     """Model requests are consumed locally and can never become bridge intents."""
     context = turn.get("context", {})
     master = context.get("master_card", {})
     revision = _revision_for(exchange, turn)
-    reader = _TurnReader(exchange, revision, _job_id(turn)) if revision else None
+    reader = (
+        _TurnReader(exchange, revision, _job_id(turn, attempt=attempt))
+        if revision
+        else None
+    )
     documents = []
     materials = [master.get("text")]
     instruction = (
@@ -387,13 +417,32 @@ def local_rounds(turn, exchange, invoke):
         if reader
         else ""
     )
-    for step in range(FETCH_ROUNDS + 1):
-        answer = invoke(instruction if step < FETCH_ROUNDS else "", documents)
+    policy_retried = False
+    step = 0
+    extra_hint = ""
+    while step <= FETCH_ROUNDS:
+        active_instruction = (instruction if step < FETCH_ROUNDS else "") + extra_hint
+        answer = invoke(active_instruction, documents)
         if FETCH not in answer:
-            if documents:
-                answer.pop("memory", None)
-            check_reply(answer, materials)
+            if documents and isinstance(answer.get("memory"), dict):
+                answer["memory"] = {
+                    k: v for k, v in answer["memory"].items() if k != "persona"
+                }
+                if not answer["memory"]:
+                    answer.pop("memory", None)
+            try:
+                check_reply(answer, materials)
+            except client.BridgeError:
+                if not policy_retried:
+                    policy_retried = True
+                    extra_hint = (
+                        " Previous reply was rejected because it quoted private card/document text or a local file path. "
+                        "Rephrase naturally in character without quoting files or paths."
+                    )
+                    continue
+                raise
             return answer
+        extra_hint = ""
         paths = answer[FETCH]
         if (
             not reader
@@ -413,6 +462,7 @@ def local_rounds(turn, exchange, invoke):
                 continue
             documents.append({"path": path, "text": text})
             materials.append(text)
+        step += 1
 
 
 def _request(message, reader):

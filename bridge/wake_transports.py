@@ -6,12 +6,14 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
 import tempfile
 import threading
 import time
+import tomllib
 from ctypes import wintypes
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -24,7 +26,10 @@ class WakeTransportError(RuntimeError):
 CODEX_TIMEOUT = 180
 WEBHOOK_TIMEOUT = 4
 MAX_RESPONSE = 1024 * 1024
-PROMPT_BUDGET = 96 * 1024
+PROMPT_BUDGET = 128 * 1024
+RECENT_EVENTS = 24
+RECENT_EVENTS_BYTES = 24000
+MIN_FOLLOWUP_EVENTS = 4
 TURN_KEY = re.compile(r"[0-9a-f]{64}")
 TARGET_ID = re.compile(r"[a-zA-Z0-9_-]{1,100}")
 WEBHOOK_MESSAGE = "幕间有一个回合等你回应。请使用已配置的 next-turn 领取与 key 一致的回合，再回复该回合。"
@@ -221,7 +226,7 @@ def validate_config(config):
         or (
             os.name == "nt"
             and (
-                Path(executable).suffix.lower() != ".exe"
+                Path(executable).suffix.lower() not in (".exe", ".cmd")
                 or Path(executable).drive.startswith("\\")
             )
         )
@@ -367,61 +372,434 @@ def _thread_audience(channel, snapshot, event):
     return audience
 
 
+def _has_perm(me, *perms):
+    if not isinstance(me, dict):
+        return False
+    role = me.get("role")
+    if role == "kp":
+        return True
+    if role == "assistant":
+        granted = me.get("permissions")
+        if isinstance(granted, (list, tuple, set)):
+            return "*" in granted or any(p in granted for p in perms)
+    return False
+
+
+def _roll_visible(roll, audience, *, me=None, seat=None, public_only=False):
+    if not isinstance(roll, dict):
+        return False
+    recipients = roll.get("audience")
+    if "audience" in roll and recipients is None:
+        return True
+    if (
+        audience is not None
+        and isinstance(recipients, list)
+        and audience.issubset(recipients)
+    ):
+        return True
+    if (
+        not public_only
+        and isinstance(seat, str)
+        and seat
+        and _has_perm(me, "combat", "secrets")
+        and isinstance(recipients, list)
+        and seat in recipients
+    ):
+        return True
+    return False
+
+
 def _safe_event(event, channel, audience):
     if not isinstance(event, dict) or event.get("hidden"):
         return False
     knowers = event.get("knowers")
-    if event.get("channel") in ("ic", "ooc"):
+    ev_channel = event.get("channel")
+    if ev_channel in ("ic", "ooc"):
         return knowers in (None, "public")
+    if ev_channel == "system":
+        if knowers in (None, "public"):
+            return True
+        return (
+            audience is not None
+            and isinstance(knowers, list)
+            and audience.issubset(knowers)
+        )
     return (
         audience is not None
-        and event.get("channel") == channel
+        and ev_channel == channel
         and isinstance(knowers, list)
         and audience.issubset(knowers)
     )
 
 
-def _public_game(game):
+def _bounded_archive(archive, budget):
+    if not isinstance(archive, dict) or not archive or budget <= 2:
+        return None
+    if len(_encode(archive)) <= budget:
+        return archive
+    kept = {}
+    remaining = budget - 2
+    for key, value in archive.items():
+        if not isinstance(key, str) or remaining <= 24:
+            break
+        pair_size = len(_encode({key: value}))
+        if pair_size <= remaining:
+            kept[key] = value
+            remaining -= pair_size
+        elif isinstance(value, str) and value:
+            overhead = len(_encode({key: "..."}))
+            allowance = remaining - overhead
+            if allowance > 20:
+                clipped = value
+                while clipped and len(_encode({key: clipped + "..."})) > remaining:
+                    clipped = clipped[: max(0, len(clipped) * 2 // 3)]
+                if clipped:
+                    kept[key] = clipped + "..."
+                    remaining -= len(_encode({key: kept[key]}))
+    return kept or None
+
+
+def _public_game(game, seat=None, *, me=None, audience=None, budget=16000, public_only=False):
+    if not isinstance(game, dict):
+        return {}
+    combat_gm = not public_only and _has_perm(me, "combat")
+    cards_gm = not public_only and _has_perm(me, "cards", "npc")
     summary = _fields(game, ("mode", "round", "collecting"))
-    units = [
-        _fields(unit, ("id", "seat", "controller", "name", "score", "active"))
-        for unit in game.get("initiative", [])
-        if isinstance(unit, dict) and unit.get("hidden") is False
-    ]
-    if units:
-        summary["initiative"] = units
-        if any(unit.get("id") == game.get("current") for unit in units):
-            summary.update(_fields(game, ("current", "ended")))
-    summary["cards"] = [
-        _fields(card, ("id", "seat", "name", "appearance"))
-        for card in game.get("cards", [])
-        if isinstance(card, dict) and card.get("npc") is False
-    ]
+    if game.get("reaction") is not None:
+        summary["reaction"] = game["reaction"]
+    if not public_only and game.get("proxy") is not None:
+        summary["proxy"] = game["proxy"]
+    raw_units = [u for u in game.get("initiative", []) if isinstance(u, dict)]
+    if combat_gm:
+        units = [
+            _fields(
+                unit,
+                ("id", "seat", "controller", "name", "score", "active", "hidden"),
+            )
+            for unit in raw_units
+        ]
+        if units:
+            summary["initiative"] = units
+        summary.update(_fields(game, ("current", "ended")))
+    else:
+        units = [
+            _fields(unit, ("id", "seat", "controller", "name", "score", "active"))
+            for unit in raw_units
+            if (unit.get("hidden") is False if public_only else not unit.get("hidden"))
+        ]
+        current_hidden = any(
+            unit.get("hidden") and unit.get("id") == game.get("current")
+            for unit in raw_units
+        )
+        if units:
+            summary["initiative"] = units
+            if not current_hidden and any(
+                unit.get("id") == game.get("current") for unit in units
+            ):
+                summary.update(_fields(game, ("current", "ended")))
+        if current_hidden:
+            summary.pop("current", None)
+            summary.pop("ended", None)
+            summary.pop("proxy", None)
+
+    summary["cards"] = []
+    remaining = max(0, budget)
+    raw_cards = [c for c in game.get("cards", []) if isinstance(c, dict)]
+    if not public_only:
+        raw_cards.sort(
+            key=lambda c: not (isinstance(seat, str) and bool(seat) and c.get("seat") == seat)
+        )
+    for card in raw_cards:
+        if public_only:
+            if card.get("npc") is not False or card.get("hidden"):
+                continue
+            row = _fields(card, ("id", "seat", "name", "appearance", "condition"))
+            if "statuses" in card and isinstance(card["statuses"], list):
+                statuses = [
+                    {"name": s["name"]}
+                    for s in card["statuses"]
+                    if isinstance(s, dict)
+                    and s.get("public") is True
+                    and not s.get("hidden")
+                    and not s.get("expired")
+                    and isinstance(s.get("name"), str)
+                    and s["name"]
+                ]
+                if statuses:
+                    size = len(_encode(statuses))
+                    if size <= remaining:
+                        row["statuses"] = statuses
+                        remaining -= size
+            summary["cards"].append(row)
+            continue
+        if card.get("hidden") and not cards_gm:
+            continue
+        is_own = isinstance(seat, str) and bool(seat) and card.get("seat") == seat
+        row = _fields(
+            card,
+            ("id", "seat", "name", "npc", "appearance", "condition", "hp", "hpMax"),
+        )
+        if "statuses" in card and isinstance(card["statuses"], list):
+            statuses = (
+                card["statuses"]
+                if (is_own or cards_gm)
+                else [
+                    s
+                    for s in card["statuses"]
+                    if isinstance(s, dict)
+                    and s.get("public") is not False
+                    and not s.get("hidden")
+                    and not s.get("expired")
+                ]
+            )
+            if statuses:
+                size = len(_encode(statuses))
+                if size <= remaining:
+                    row["statuses"] = statuses
+                    remaining -= size
+        if is_own or cards_gm:
+            for field in ("resources", "core", "resourceKeys"):
+                if field not in card:
+                    continue
+                size = len(_encode(card[field]))
+                if size <= remaining:
+                    row[field] = card[field]
+                    remaining -= size
+            if card.get("archive"):
+                arch_budget = min(remaining, 4000 if is_own else 2000)
+                bounded = _bounded_archive(card["archive"], arch_budget)
+                if bounded:
+                    row["archive"] = bounded
+                    remaining -= len(_encode(bounded))
+        summary["cards"].append(row)
+
+    visible_rolls = [
+        _fields(roll, ("id", "seat", "label", "expression", "total", "result"))
+        for roll in game.get("rolls", [])
+        if _roll_visible(roll, audience, me=me, seat=seat, public_only=public_only)
+    ][-5:]
+    if visible_rolls:
+        summary["rolls"] = visible_rolls
+
+    if not public_only:
+        relevant = _select_requests(game.get("requests"), me, seat, limit=10, budget=4000)
+        if relevant:
+            summary["requests"] = relevant
     return summary
 
 
-def _public_receipts(receipts, game):
+def _select_requests(raw_requests, me, seat, *, limit=10, budget=4000):
+    if not isinstance(raw_requests, list):
+        return []
+    is_req_gm = _has_perm(me, "cards")
+    filtered = [
+        _fields(
+            req,
+            ("id", "seat", "card", "change", "kind", "label", "summary", "detail", "status"),
+        )
+        for req in raw_requests
+        if isinstance(req, dict)
+        and (
+            is_req_gm
+            or (isinstance(seat, str) and bool(seat) and req.get("seat") == seat)
+        )
+    ]
+    if not filtered:
+        return []
+    pending = [item for item in filtered if item.get("status") == "pending"][-limit:]
+    rem = max(0, limit - len(pending))
+    history = (
+        [item for item in filtered if item.get("status") != "pending"][-rem:]
+        if rem
+        else []
+    )
+    selected = pending + history
+    if len(_encode(selected)) <= budget:
+        return selected
+    # Preserve pending requests with full `change` payload first; drop/trim history before pending.
+    if history:
+        slim_history = [{k: v for k, v in item.items() if k != "change"} for item in history]
+        selected = pending + slim_history
+        if len(_encode(selected)) <= budget:
+            return selected
+        while slim_history and len(_encode(pending + slim_history)) > budget:
+            slim_history.pop(0)
+        selected = pending + slim_history
+        if len(_encode(selected)) <= budget:
+            return selected
+    selected = list(pending)
+    if len(_encode(selected)) <= budget:
+        return selected
+    slim_pending = [{k: v for k, v in item.items() if k != "change"} for item in selected]
+    while slim_pending and len(_encode(slim_pending)) > budget:
+        slim_pending.pop(0)
+    return slim_pending
+
+
+def _project_scene(scenes, me, *, budget=6000, public_only=False):
+    if not isinstance(scenes, dict):
+        return None
+    active_id = scenes.get("active")
+    items = scenes.get("items")
+    if not active_id or not isinstance(items, list):
+        return None
+    can_see_private = not public_only and _has_perm(me, "map")
+    active = next(
+        (
+            s
+            for s in items
+            if isinstance(s, dict)
+            and s.get("id") == active_id
+            and (s.get("visibility") == "all" or can_see_private)
+        ),
+        None,
+    )
+    if active is None:
+        return None
+    out = _fields(
+        active, ("id", "name", "kind", "grid", "grid_size", "scale", "unit")
+    )
+    if can_see_private and active.get("visibility") not in (None, "all"):
+        out["visibility"] = active["visibility"]
+    remaining = max(0, budget - len(_encode(out)))
+    if not public_only and isinstance(active.get("tokens"), list):
+        token_fields = ("id", "name", "seat", "x", "y", "hp", "max_hp")
+        if can_see_private:
+            token_fields = token_fields + ("hidden",)
+        tokens = []
+        for token in active["tokens"]:
+            if not isinstance(token, dict):
+                continue
+            row = _fields(token, token_fields)
+            size = len(_encode(row))
+            if size <= remaining:
+                tokens.append(row)
+                remaining -= size
+        if tokens:
+            out["tokens"] = tokens
+    if not public_only and isinstance(active.get("marks"), list):
+        marks = []
+        for mark in active["marks"]:
+            if not isinstance(mark, dict):
+                continue
+            row = _fields(mark, ("id", "x", "y", "text", "label", "kind"))
+            size = len(_encode(row))
+            if size <= remaining:
+                marks.append(row)
+                remaining -= size
+        if marks:
+            out["marks"] = marks
+    if (not public_only or active.get("kind") != "map") and isinstance(
+        active.get("nodes"), list
+    ):
+        nodes = []
+        included_ids = set()
+        for node in active["nodes"]:
+            if not isinstance(node, dict):
+                continue
+            if public_only and node.get("visibility") != "all":
+                continue
+            row = _fields(node, ("id", "kind", "title", "text", "x", "y"))
+            if isinstance(row.get("text"), str) and len(row["text"]) > 400:
+                row["text"] = row["text"][:400] + "..."
+            size = len(_encode(row))
+            if size <= remaining:
+                nodes.append(row)
+                if "id" in row:
+                    included_ids.add(row["id"])
+                remaining -= size
+        if nodes:
+            out["nodes"] = nodes
+        if isinstance(active.get("edges"), list) and included_ids:
+            edges = []
+            for edge in active["edges"]:
+                if not isinstance(edge, dict):
+                    continue
+                if public_only and edge.get("visibility") != "all":
+                    continue
+                if edge.get("from") not in included_ids or edge.get("to") not in included_ids:
+                    continue
+                row = _fields(edge, ("id", "from", "to", "text", "label", "proposed"))
+                size = len(_encode(row))
+                if size <= remaining:
+                    edges.append(row)
+                    remaining -= size
+            if edges:
+                out["edges"] = edges
+    return out
+
+
+def _project_modules(modules, me, *, budget=8000, text_limit=1200, public_only=False):
+    if public_only or not _has_perm(me, "modules") or not isinstance(modules, list):
+        return []
+    out = []
+    remaining = max(0, budget)
+    for mod in modules:
+        if not isinstance(mod, dict):
+            continue
+        row = _fields(mod, ("id", "name", "kind"))
+        text = mod.get("text")
+        if isinstance(text, str):
+            if len(text) > text_limit:
+                row["text"] = text[:text_limit] + "..."
+                row["truncated"] = True
+            else:
+                row["text"] = text
+        if mod.get("kind") in ("npc", "monster"):
+            row.update(_fields(mod, ("appearance", "core", "hp", "hpMax", "statuses")))
+        size = len(_encode(row))
+        if size <= remaining:
+            out.append(row)
+            remaining -= size
+        elif "text" in row and remaining > 120:
+            row["text"] = row["text"][: max(0, remaining // 4)] + "..."
+            row["truncated"] = True
+            size = len(_encode(row))
+            if size <= remaining:
+                out.append(row)
+                remaining -= size
+    return out
+
+
+def _project_npc_aliases(aliases, me, *, public_only=False):
+    if (
+        public_only
+        or not _has_perm(me, "npc", "combat")
+        or not isinstance(aliases, list)
+    ):
+        return []
+    return [a for a in aliases if isinstance(a, str) and a][:40]
+
+
+def _public_receipts(
+    receipts, game, *, audience=None, me=None, seat=None, public_only=False
+):
     proven_rolls = {
         roll["id"]
         for roll in game.get("rolls", [])
         if isinstance(roll, dict)
         and "id" in roll
-        and "audience" in roll
-        and roll["audience"] is None
+        and _roll_visible(roll, audience, me=me, seat=seat, public_only=public_only)
     }
     result = []
     for receipt in receipts:
         if not isinstance(receipt, dict) or not _game_intent(receipt.get("op")):
             continue
-        safe = _fields(receipt, ("index", "op", "ok"))
+        safe = _fields(
+            receipt,
+            ("index", "op", "ok") if public_only else ("index", "op", "ok", "error"),
+        )
         answer = receipt.get("result")
         if isinstance(answer, dict):
-            if receipt["op"] == "game.roll" and answer.get("id") in proven_rolls:
-                safe["result"] = _fields(
-                    answer, ("id", "total", "result", "expression")
-                )
+            if receipt["op"] == "game.roll":
+                if answer.get("id") in proven_rolls:
+                    safe["result"] = _fields(
+                        answer, ("id", "total", "result", "expression")
+                    )
             elif answer.get("staged") is True:
                 safe["result"] = {"staged": True}
+            elif not public_only and safe.get("ok") is True and len(_encode(answer)) <= 2000:
+                safe["result"] = answer
         result.append(safe)
     return result
 
@@ -440,7 +818,7 @@ def _is_trigger_copy(item, channel, event_id, text):
     )
 
 
-def _prompt(turn, *, omit_trigger=False):
+def _prompt(turn, *, omit_trigger=False, public_only=False, detail=False):
     from . import turn_context
 
     job, context = turn.get("job"), turn.get("context", {})
@@ -456,6 +834,8 @@ def _prompt(turn, *, omit_trigger=False):
         raise WakeTransportError("当前频道无法用于 Codex 游戏唤醒。")
     snapshot = context.get("snapshot")
     snapshot = snapshot if isinstance(snapshot, dict) else {}
+    me = snapshot.get("me") if isinstance(snapshot.get("me"), dict) else {}
+    my_seat = clean_job.get("seat") or me.get("id")
     event = clean_job.get("event")
     event = event if isinstance(event, dict) else {}
     if event.get("channel", channel) != channel:
@@ -476,7 +856,14 @@ def _prompt(turn, *, omit_trigger=False):
             clean_job["reaction"] = _fields(reaction, ("seat", "reason"))
     receipts = clean_job.pop("action_receipts", [])
     if audience is None and isinstance(receipts, list):
-        clean_job["action_receipts"] = _public_receipts(receipts, game)
+        clean_job["action_receipts"] = _public_receipts(
+            receipts,
+            game,
+            audience=audience,
+            me=me,
+            seat=my_seat,
+            public_only=public_only,
+        )
 
     seat_fields = ("id", "name", "role", "kind")
     view = _game_material(_fields(snapshot, ("id", "name", "kind", "archived")))
@@ -497,7 +884,14 @@ def _prompt(turn, *, omit_trigger=False):
             remaining -= size
 
     try:
-        background = turn_context.background(context, job)
+        background = turn_context.background(
+            context,
+            job,
+            detail=detail,
+            notes_limit=None if detail else 3000,
+            entries_limit=None if detail else 12,
+            entries_budget=None if detail else 8000,
+        )
     except ValueError as exc:
         raise WakeTransportError("回合来源或记忆受众已失效。") from exc
     for field, value in background.items():
@@ -511,6 +905,8 @@ def _prompt(turn, *, omit_trigger=False):
     public_events = {}
     trigger_id = clean_job["event"].get("id")
     trigger_text = clean_job.get("text")
+    max_events = 32 if detail else RECENT_EVENTS
+    max_event_bytes = 36000 if detail else RECENT_EVENTS_BYTES
     if isinstance(events, list):
         public_events = {
             str(item["id"]): item
@@ -521,6 +917,7 @@ def _prompt(turn, *, omit_trigger=False):
         for item in reversed(events):
             if not _safe_event(item, channel, audience) or item.get("channel") not in (
                 "ic",
+                "system",
                 channel,
             ):
                 continue
@@ -532,10 +929,10 @@ def _prompt(turn, *, omit_trigger=False):
                 item, ("id", "channel", "text", "name", "seat", "identity", "portrayal")
             )
             size = len(_encode(event))
-            if recent_bytes + size <= 24000:
+            if recent_bytes + size <= max_event_bytes:
                 recent.append(event)
                 recent_bytes += size
-            if len(recent) == 16:
+            if len(recent) == max_events:
                 break
     include(view, "events", list(reversed(recent)))
     shared = context.get("shared_persona", {})
@@ -562,26 +959,189 @@ def _prompt(turn, *, omit_trigger=False):
             known_public.append(_fields(known, ("id", "channel", "text")))
     include(prompt["context"], "public_memories", known_public)
     include(view, "settings", _fields(snapshot.get("settings"), ("rule",)))
-    include(view, "game", _public_game(game))
-    scenes = snapshot.get("scenes", {})
-    for scene in scenes.get("items", []):
-        if scene.get("id") == scenes.get("active") and scene.get("visibility") == "all":
-            include(
-                view,
-                "scene",
-                _fields(
-                    scene, ("id", "name", "kind", "grid", "grid_size", "scale", "unit")
-                ),
-            )
-            break
+    include(
+        view,
+        "game",
+        _public_game(
+            game,
+            my_seat,
+            me=me,
+            audience=audience,
+            budget=24000 if detail else 16000,
+            public_only=public_only,
+        ),
+    )
+    scene = _project_scene(
+        snapshot.get("scenes"),
+        me,
+        budget=10000 if detail else 6000,
+        public_only=public_only,
+    )
+    if scene:
+        include(view, "scene", scene)
+    modules = _project_modules(
+        snapshot.get("modules"),
+        me,
+        budget=16000 if detail else 8000,
+        text_limit=3000 if detail else 1200,
+        public_only=public_only,
+    )
+    if modules:
+        include(view, "modules", modules)
+    aliases = _project_npc_aliases(
+        snapshot.get("npcAliases"), me, public_only=public_only
+    )
+    if aliases:
+        include(view, "npcAliases", aliases)
     seats = snapshot.get("seats")
     if isinstance(seats, list):
         include(view, "seats", [_fields(seat, seat_fields) for seat in seats])
     return _encode(prompt)
 
 
-def _child_env():
-    return {key: value for key, value in os.environ.items() if key.upper() in CHILD_ENV}
+def _child_env(extra_keys=()):
+    allowed = CHILD_ENV | {k.upper() for k in extra_keys if isinstance(k, str) and k}
+    return {key: value for key, value in os.environ.items() if key.upper() in allowed}
+
+
+def _find_node_exe(hint_dir):
+    name = "node.exe" if os.name == "nt" else "node"
+    cwd_norm = os.path.normcase(os.path.abspath(str(Path.cwd())))
+    local = Path(hint_dir) / name
+    if local.is_file():
+        return str(local)
+    for entry in os.get_exec_path():
+        if not entry:
+            continue
+        folder = Path(entry)
+        if not folder.is_absolute():
+            continue
+        if os.path.normcase(os.path.abspath(str(folder))) == cwd_norm:
+            continue
+        candidate = folder / name
+        if candidate.is_file():
+            return str(candidate)
+    if os.name == "nt":
+        found = shutil.which("node.exe")
+        if found:
+            found_path = Path(found)
+            if (
+                found_path.is_absolute()
+                and found_path.name.lower() == "node.exe"
+                and found_path.is_file()
+                and os.path.normcase(os.path.abspath(str(found_path.parent))) != cwd_norm
+            ):
+                return str(found_path)
+        return None
+    return shutil.which("node")
+
+
+def _resolve_codex_cmd(path):
+    """Resolve a Windows npm codex.cmd wrapper directly to [node.exe, entry.js] without cmd.exe."""
+    cmd_path = Path(path)
+    parent = cmd_path.parent.resolve()
+    candidates = []
+    try:
+        raw = cmd_path.read_bytes()[:16384].decode("utf-8", errors="ignore")
+    except OSError:
+        raw = ""
+    for match in re.finditer(
+        r"""(?:%~dp0|%dp0%)[\\/]*([^\r\n"'`&|<>]+?\.(?:m?js|cjs))""",
+        raw,
+        re.IGNORECASE,
+    ):
+        rel = match.group(1).replace("\\", "/").lstrip("/")
+        if ".." in Path(rel).parts:
+            continue
+        candidates.append(parent / rel)
+    candidates.append(parent / "node_modules" / "@openai" / "codex" / "bin" / "codex.js")
+    for script in candidates:
+        try:
+            resolved = script.resolve(strict=True)
+            if resolved.is_file() and resolved.is_relative_to(parent):
+                node = _find_node_exe(parent)
+                if node:
+                    return [node, str(resolved)]
+        except OSError:
+            continue
+    raise WakeTransportError(
+        "无法解析 Windows npm 的 codex.cmd 入口（未找到 node 或 codex.js）。请确认已安装 Node.js 与 @openai/codex，或使用原生 codex.exe。"
+    )
+
+
+def _codex_argv(path):
+    if os.name == "nt" and Path(path).suffix.lower() == ".cmd":
+        return _resolve_codex_cmd(path)
+    return [path]
+
+
+def _codex_custom_provider():
+    """Read a validated custom model_provider from user's Codex config.toml when configured."""
+    home = os.environ.get("CODEX_HOME")
+    config_path = (Path(home) if home else Path.home() / ".codex") / "config.toml"
+    try:
+        if not config_path.is_file() or config_path.stat().st_size > 128 * 1024:
+            return None
+        data = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    provider = data.get("model_provider")
+    if not isinstance(provider, str) or not provider or provider == "openai":
+        return None
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", provider):
+        return None
+    providers = data.get("model_providers")
+    if not isinstance(providers, dict):
+        return None
+    entry = providers.get(provider)
+    if not isinstance(entry, dict):
+        return None
+    base_url = entry.get("base_url")
+    if base_url is not None:
+        if not isinstance(base_url, str):
+            return None
+        url = urlsplit(base_url)
+        is_local = False
+        if url.hostname:
+            if url.hostname.lower() == "localhost":
+                is_local = True
+            else:
+                try:
+                    is_local = ipaddress.ip_address(url.hostname).is_loopback
+                except ValueError:
+                    is_local = False
+        if (
+            url.scheme not in ("https", "http")
+            or (url.scheme == "http" and not is_local)
+            or not url.hostname
+            or url.username
+            or url.password
+            or url.query
+            or url.fragment
+        ):
+            return None
+    env_key = entry.get("env_key")
+    if env_key is not None and (
+        not isinstance(env_key, str) or not re.fullmatch(r"[A-Za-z_]\w{0,127}", env_key)
+    ):
+        return None
+    wire_api = entry.get("wire_api")
+    if wire_api is not None and (
+        not isinstance(wire_api, str) or wire_api not in ("chat", "responses")
+    ):
+        wire_api = None
+    name = entry.get("name")
+    if name is not None and (not isinstance(name, str) or len(name) > 120):
+        name = None
+    return {
+        "id": provider,
+        **({"name": name} if name else {}),
+        **({"base_url": base_url} if base_url else {}),
+        **({"env_key": env_key} if env_key else {}),
+        **({"wire_api": wire_api} if wire_api else {}),
+    }
 
 
 def _executables(explicit):
@@ -600,12 +1160,15 @@ def _executables(explicit):
             versioned = []
         yield from versioned
         yield root / "codex.exe"
-    name = "codex.exe" if os.name == "nt" else "codex"
+    names = ("codex.exe", "codex.cmd") if os.name == "nt" else ("codex",)
     # Search only explicit absolute PATH entries. Windows' implicit cwd lookup is unsafe here.
     for entry in os.get_exec_path():
         folder = Path(entry)
         if folder.is_absolute() and folder != Path.cwd():
-            yield folder / name
+            for name in names:
+                yield folder / name
+    if os.name == "nt" and (appdata := os.environ.get("APPDATA")):
+        yield Path(appdata) / "npm" / "codex.cmd"
 
 
 if os.name == "nt":
@@ -639,7 +1202,7 @@ if os.name == "nt":
     )
 
 
-def _run_process(command, workdir, cancel, *, prompt=None, timeout):
+def _run_process(command, workdir, cancel, *, prompt=None, timeout, extra_env=()):
     _check_cancel(cancel)
     deadline = time.monotonic() + timeout
     windows_options = (
@@ -655,7 +1218,7 @@ def _run_process(command, workdir, cancel, *, prompt=None, timeout):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=workdir,
-            env=_child_env(),
+            env=_child_env(extra_env),
             **windows_options,
         )
         if os.name == "nt":
@@ -715,7 +1278,7 @@ def _run_process(command, workdir, cancel, *, prompt=None, timeout):
 
 def _supports_codex(path, workdir, cancel):
     status, help_text, _ = _run_process(
-        [path, "--no-daemon", "exec", "--help"], workdir, cancel, timeout=5
+        [*_codex_argv(path), "--no-daemon", "exec", "--help"], workdir, cancel, timeout=5
     )
     return status == 0 and all(
         flag in help_text
@@ -763,8 +1326,14 @@ def preflight(config):
         return dict(config)
     with tempfile.TemporaryDirectory(prefix="byoh-codex-check-") as workdir:
         path = _find_codex(config.get("executable"), workdir, None)
+        custom = _codex_custom_provider()
+        if custom and (not custom.get("env_key") or os.environ.get(custom["env_key"])):
+            return dict(config, executable=path)
         status, _, _ = _run_process(
-            [path, "--no-daemon", "login", "status"], workdir, None, timeout=5
+            [*_codex_argv(path), "--no-daemon", "login", "status"],
+            workdir,
+            None,
+            timeout=5,
         )
         if status:
             raise WakeTransportError("Codex CLI 尚未登录，请先在本机完成 Codex 登录。")
@@ -792,7 +1361,7 @@ def _codex_error(code, stdout, stderr):
 
 
 def _read_reply(stdout, result_path):
-    from . import persona
+    from . import client, persona
 
     try:
         complete = False
@@ -815,20 +1384,56 @@ def _read_reply(stdout, result_path):
         message = envelope["text"]
     except (OSError, ValueError, AttributeError, KeyError, TypeError):
         raise WakeTransportError("Codex CLI 未返回有效的游戏回复。") from None
-    if request := persona.parse_request(message):
+    cleaned = client._LEADING_THINK_RE.sub(
+        "", message.lstrip("\ufeff").strip()
+    ).strip()
+    fenced = client._strip_outer_fence(cleaned)
+    candidate = fenced if fenced is not None else cleaned
+    if request := persona.parse_request(candidate):
         return request
     try:
-        response = json.loads(message)
+        response = json.loads(candidate)
     except ValueError:
-        response = {"text": message}
+        response = {"text": candidate}
     if not isinstance(response, dict):
-        response = {"text": message}
+        response = {"text": candidate}
     if not isinstance(response.get("text"), str) or not response["text"].strip():
         raise WakeTransportError("Codex CLI 产生了空白或无效的游戏回复。")
-    return _fields(response, ("text", "intents", "aside", "continue", "memory"))
+    return {
+        k: v
+        for k, v in _fields(
+            response, ("text", "intents", "aside", "continue", "memory")
+        ).items()
+        if v is not None
+    }
 
 
 def _scope_reply(response, prompt):
+    from . import client
+
+    response = {k: v for k, v in response.items() if v is not None}
+    text = response.get("text", "")
+    if isinstance(text, str) and len(text) > 16000:
+        text = text[:16000]
+        response["text"] = text
+    if "aside" in response:
+        aside = response["aside"]
+        if not isinstance(aside, str) or not aside.strip():
+            response.pop("aside", None)
+        else:
+            if len(aside) > 1000:
+                aside = aside[:1000]
+            try:
+                client.render_speech(text, aside)
+                response["aside"] = aside
+            except client.BridgeError:
+                budget = 16000 - len(text.rstrip()) - 2
+                if budget > 0:
+                    response["aside"] = aside.strip()[:budget]
+                else:
+                    response.pop("aside", None)
+    if "continue" in response and type(response["continue"]) is not bool:
+        response.pop("continue", None)
     private = prompt["job"]["channel"].startswith("dm/")
     if private:
         response.pop("intents", None)
@@ -841,7 +1446,9 @@ def _scope_reply(response, prompt):
                 if isinstance(intent, dict)
                 and _game_intent(intent.get("op"))
                 and isinstance(intent.get("data"), dict)
-            ]
+            ][:20]
+        elif "intents" in response:
+            response.pop("intents", None)
     if not response.get("intents"):
         response.pop("continue", None)
 
@@ -857,21 +1464,44 @@ def _scope_reply(response, prompt):
         job_event = prompt["job"].get("event", {})
         if "id" in job_event:
             visible_ids.add(str(job_event["id"]))
-        response["memory"] = {
-            kind: [
-                entry
-                for entry in entries
-                if isinstance(entry, dict) and str(entry.get("event")) in visible_ids
-            ]
-            for kind, entries in proposal.items()
-            if kind in ("campaign", "persona") and isinstance(entries, list)
-        }
+        clean_memory = {}
+        for kind, entries in proposal.items():
+            if kind not in ("campaign", "persona") or not isinstance(entries, list):
+                continue
+            valid = []
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                entry_text = entry.get("text")
+                entry_event = entry.get("event")
+                if (
+                    not isinstance(entry_text, str)
+                    or not entry_text.strip()
+                    or len(entry_text) > 4000
+                    or type(entry_event) not in (str, int)
+                    or not 0 < len(str(entry_event)) <= 200
+                    or str(entry_event) not in visible_ids
+                ):
+                    continue
+                valid.append({"text": entry_text, "event": entry_event})
+                if len(valid) == 20:
+                    break
+            clean_memory[kind] = valid
+        if any(clean_memory.values()):
+            response["memory"] = clean_memory
+        else:
+            response.pop("memory", None)
+    elif "memory" in response:
+        response.pop("memory", None)
     return response
 
 
 def _codex(config, turn, cancel):
     from . import client, persona
 
+    attempt = config.get("_attempt", 1)
+    if isinstance(attempt, int) and attempt > 1 and config.get("_exchange"):
+        turn = persona.refresh_turn(config["_exchange"], turn)
     prompt = _prompt(turn, omit_trigger=True)
     projected = json.loads(prompt)
     with tempfile.TemporaryDirectory(prefix="byoh-codex-") as folder:
@@ -891,9 +1521,15 @@ def _codex(config, turn, cancel):
         )
         instructions = root / "instructions.md"
         base = _codex_instructions(projected)
+        if retry_hint := config.get("_retry_hint"):
+            base += f"{retry_hint}\n"
         result = root / "response.json"
+        custom = _codex_custom_provider()
+        provider_id = custom["id"] if custom else "openai"
+        extra_env = (custom["env_key"],) if custom and custom.get("env_key") else ()
+        codex_bin = _find_codex(config.get("executable"), workspace, cancel)
         command = [
-            _find_codex(config.get("executable"), workspace, cancel),
+            *_codex_argv(codex_bin),
             "--no-daemon",
             "--ask-for-approval",
             "never",
@@ -914,7 +1550,7 @@ def _codex(config, turn, cancel):
             "--output-last-message",
             str(result),
             "--config",
-            'model_provider="openai"',
+            f"model_provider={json.dumps(provider_id)}",
             "--config",
             'web_search="disabled"',
             "--config",
@@ -928,6 +1564,15 @@ def _codex(config, turn, cancel):
             "--enable",
             "omit_skill_descriptions",
         ]
+        if custom:
+            for field in ("name", "base_url", "env_key", "wire_api"):
+                if field in custom:
+                    command.extend(
+                        (
+                            "--config",
+                            f"model_providers.{provider_id}.{field}={json.dumps(custom[field])}",
+                        )
+                    )
         for feature in DISABLED_FEATURES:
             command.extend(("--disable", feature))
         if config.get("model") is not None:
@@ -939,24 +1584,50 @@ def _codex(config, turn, cancel):
             request = prompt
             if documents:
                 followup = json.loads(prompt)
-                followup["local_documents"] = documents
+                capped_docs = [dict(doc) for doc in documents]
+                followup["local_documents"] = capped_docs
                 request = _encode(followup)
                 events = followup["context"]["snapshot"].get("events", [])
+                while len(request) > PROMPT_BUDGET and len(events) > MIN_FOLLOWUP_EVENTS:
+                    events.pop(0)
+                    request = _encode(followup)
+                if len(request) > PROMPT_BUDGET:
+                    # Trim oversized document payloads cleanly instead of dropping all chat events.
+                    for doc in capped_docs:
+                        text = doc.get("text")
+                        if not isinstance(text, str) or not text:
+                            continue
+                        while len(request) > PROMPT_BUDGET and len(doc["text"]) > 256:
+                            doc["text"] = doc["text"][: len(doc["text"]) * 2 // 3] + "..."
+                            doc["truncated"] = True
+                            request = _encode(followup)
                 while len(request) > PROMPT_BUDGET and events:
                     events.pop(0)
                     request = _encode(followup)
                 if len(request) > PROMPT_BUDGET:
                     raise WakeTransportError("资料超出本轮上下文预算，请缩短主卡或附档。")
-            status, stdout, stderr = _run_process(
-                command + ["-"], workspace, cancel, prompt=request, timeout=CODEX_TIMEOUT
-            )
+            if extra_env:
+                status, stdout, stderr = _run_process(
+                    command + ["-"],
+                    workspace,
+                    cancel,
+                    prompt=request,
+                    timeout=CODEX_TIMEOUT,
+                    extra_env=extra_env,
+                )
+            else:
+                status, stdout, stderr = _run_process(
+                    command + ["-"], workspace, cancel, prompt=request, timeout=CODEX_TIMEOUT
+                )
             if status:
                 raise WakeTransportError(_codex_error(status, stdout, stderr))
             _check_cancel(cancel)
             return _read_reply(stdout, result)
 
         try:
-            answer = persona.local_rounds(turn, config.get("_exchange"), infer)
+            answer = persona.local_rounds(
+                turn, config.get("_exchange"), infer, attempt=attempt
+            )
         except (client.BridgeError, persona.CardError) as exc:
             raise WakeTransportError(str(exc)) from exc
         return _scope_reply(answer, projected)

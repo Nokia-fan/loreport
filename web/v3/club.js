@@ -67,9 +67,15 @@ function joinGame(visit) {
     maxlength: 80,
     spellcheck: "false",
   });
-  const form = el("form", { class: "vertical" }, field("邀请码", code));
+  const seatName = el("input", {
+    type: "text",
+    name: "name",
+    placeholder: "可选，留空则使用账号名",
+    maxlength: 48,
+  });
+  const form = el("form", { class: "vertical" }, field("邀请码", code), field("桌内席位名（选填）", seatName));
   handleForm(form, "加入战役", async (data) => {
-    const result = await api.joinRoom(data.get("invite"));
+    const result = await api.joinRoom(data.get("invite"), data.get("name"));
     if (dialog.open) visit(result.id);
   });
   area.append(form);
@@ -80,7 +86,7 @@ function joinGame(visit) {
 const archived = (r) => Boolean(r.archived || r.siteArchived);
 const roomUrl = (id) => "#room/" + encodeURIComponent(id);
 
-export function mountClub({ page, bar, nav, user, rooms, current, visitRoom, agents, intent }) {
+export function mountClub({ page, bar, nav, user, rooms, current, visitRoom, onAuthInvalid, agents, intent }) {
   const visit = (id) => {
     if (current()) visitRoom(id);
   };
@@ -112,15 +118,29 @@ export function mountClub({ page, bar, nav, user, rooms, current, visitRoom, age
   if (agents) {
     const region = el("section", { class: "agent-desk", "aria-label": "我的 AI" });
     body.append(region);
-    return manageAgents(region, rooms);
+    return manageAgents(region, rooms, { onAuthInvalid });
   }
 
-  const campaigns = rooms.filter((r) => r.type !== "lounge");
+  let allRooms = Array.isArray(rooms) ? [...rooms] : [];
+  let campaigns = allRooms.filter((r) => r.type !== "lounge");
   let last;
   try {
     last = sessionStorage.getItem("loreport.recent." + user.id);
   } catch {}
-  const recent = campaigns.find((r) => r.id === last && !archived(r)) ?? campaigns.find((r) => !archived(r));
+  let recent = campaigns.find((r) => r.id === last && !archived(r)) ?? campaigns.find((r) => !archived(r));
+
+  async function refreshRooms() {
+    try {
+      const session = await api.getMe();
+      if (!current() || !Array.isArray(session.rooms)) return;
+      allRooms = session.rooms;
+      campaigns = allRooms.filter((r) => r.type !== "lounge");
+      recent = campaigns.find((r) => r.id === last && !archived(r)) ?? campaigns.find((r) => !archived(r));
+      draw();
+    } catch {
+      // ignore transient refresh failure
+    }
+  }
   const query = el("input", { type: "search", placeholder: "搜索战役", "aria-label": "搜索战役" });
   const filters = el("div", { class: "status-filter", "aria-label": "战役状态", role: "group" });
   const library = el("section", { class: "collection", "aria-label": "战役目录" });
@@ -198,7 +218,7 @@ export function mountClub({ page, bar, nav, user, rooms, current, visitRoom, age
       el("a", { class: "box-link", href: link }, label, glyph("arrow", 17)),
     );
     if (!archived(room) && room.role !== "observer") {
-      controls.append(action("带 AI 入桌", () => bringAgent({ current, rooms, target: room }), "quiet", "agent"));
+      controls.append(action("带 AI 入桌", () => bringAgent({ current, rooms: allRooms, target: room, onMove: refreshRooms }), "quiet", "agent"));
     }
     return el(
       "article",

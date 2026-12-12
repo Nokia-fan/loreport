@@ -3,11 +3,12 @@ import { ROLE_LABELS } from "/v2/js/contract.js";
 import { mountLobbyAgents } from "/agents.js";
 import { el, field, sheet, handleForm, glyph, toast, uid, action } from "./ui.js";
 
-export function manageAgents(region, rooms) {
+export function manageAgents(region, rooms, { onAuthInvalid } = {}) {
   return mountLobbyAgents(region, {
     rooms,
     actionId: () => uid("ai"),
     notify: (message, kind) => toast(message, kind === "error" ? "error" : "info"),
+    onAuthInvalid,
     api: (url, options = {}) =>
       requestJson(url, {
         ...options,
@@ -87,10 +88,14 @@ export function bringAgent({ current, rooms, target, onMove }) {
     if (target.isOwner || target.role === "kp") allowed.splice(1, 0, "kp", "assistant");
     for (const id of allowed) control.append(el("option", { value: id }, ROLE_LABELS[id]));
     const lounge = target.type === "lounge";
+    const backToList = action("返回列表", () => read(), "outline", "back");
     const form = el(
       "form",
       { class: "vertical" },
-      el("strong", null, agent.name),
+      el("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", flexWrap: "wrap" } },
+        el("strong", null, agent.name),
+        backToList,
+      ),
       el(
         "p",
         null,
@@ -105,7 +110,7 @@ export function bringAgent({ current, rooms, target, onMove }) {
     handleForm(form, "确认派入", async (data) => {
       if (!current() || !dialog.open) return;
       const back = footer.querySelector("button");
-      back.disabled = true;
+      back.disabled = backToList.disabled = true;
       try {
         const moved = await api.moveAgentRoom(
           agent.id,
@@ -117,7 +122,7 @@ export function bringAgent({ current, rooms, target, onMove }) {
         toast(moved.name + " 已入桌", "ok");
         onMove?.();
       } finally {
-        back.disabled = false;
+        back.disabled = backToList.disabled = false;
       }
     });
     list.replaceChildren(form);

@@ -28,6 +28,7 @@ export const RULESETS = Object.freeze({
     badgeClass: "badge-coc",
     tabs: [
       { id: "dice", label: "CoC 检定" },
+      { id: "combat", label: "敏捷战斗" },
       { id: "sheet", label: "调查员" },
       { id: "scenes", label: "场景线索" },
       { id: "studio", label: "团务" },
@@ -291,8 +292,126 @@ export function isSeatThinking(seat) {
 export function isSeatOnline(seat) {
   if (!seat) return false;
   const st = String(seat.status || "").toLowerCase();
+  if (st === "offline" || st === "standby" || st === "handover" || st === "waiting") return false;
+  if (seat.health?.state === "failed") return false;
   if (seat.online === true) return true;
-  return st === "online" || st === "idle" || st === "ready" || isSeatThinking(seat);
+  return st === "online" || st === "idle" || st === "ready" || st === "draft" || isSeatThinking(seat);
+}
+
+/**
+ * Canonical status presentation for AI and human seats across V2 and V3.
+ * Ensures draft / standby / handover / waiting / retrying / failed are never mislabeled as offline.
+ */
+export function getSeatStatusMeta(seat) {
+  if (!seat) {
+    return { key: "offline", label: "离线", dotClass: "", badgeClass: "", title: "", reason: "" };
+  }
+  if (seat.kind !== "ai") {
+    return { key: "human", label: "", dotClass: "human", badgeClass: "", title: "", reason: "" };
+  }
+  const health = seat.health && typeof seat.health === "object" ? seat.health : null;
+  const healthState = String(health?.state || "").toLowerCase();
+  const reason = typeof health?.reason === "string" ? health.reason.trim() : "";
+  const st = String(seat.status || "").toLowerCase();
+
+  if (healthState === "failed") {
+    return {
+      key: "failed",
+      label: "异常",
+      dotClass: "failed",
+      badgeClass: "badge-danger",
+      title: reason || "AI 响应异常",
+      reason,
+    };
+  }
+  if (isSeatThinking(seat)) {
+    if (healthState === "retrying") {
+      return {
+        key: "retrying",
+        label: "重试中",
+        dotClass: "thinking",
+        badgeClass: "badge-warn",
+        title: reason || "AI 正在重试响应",
+        reason,
+      };
+    }
+    return {
+      key: "thinking",
+      label: "思考中",
+      dotClass: "thinking",
+      badgeClass: "badge-accent",
+      title: "正在生成回复",
+      reason: "",
+    };
+  }
+  if (healthState === "retrying") {
+    return {
+      key: "retrying",
+      label: "重试中",
+      dotClass: "warn",
+      badgeClass: "badge-warn",
+      title: reason || "AI 正在重试响应",
+      reason,
+    };
+  }
+  if (st === "draft") {
+    return {
+      key: "draft",
+      label: "待审核",
+      dotClass: "warn",
+      badgeClass: "badge-warn",
+      title: "已提交草稿，等待人类审批",
+      reason: "",
+    };
+  }
+  if (st === "handover") {
+    return {
+      key: "handover",
+      label: "待交接",
+      dotClass: "warn",
+      badgeClass: "badge-warn",
+      title: "凭证已重置或更换管理员，等待重新连接",
+      reason: "",
+    };
+  }
+  if (st === "waiting") {
+    return {
+      key: "waiting",
+      label: "待配对",
+      dotClass: "warn",
+      badgeClass: "badge-warn",
+      title: "等待设备完成配对",
+      reason: "",
+    };
+  }
+  if (st === "standby") {
+    return {
+      key: "standby",
+      label: "未连接此桌",
+      dotClass: "standby",
+      badgeClass: "",
+      title: "该 AI 当前已前往其他房间",
+      reason: "",
+    };
+  }
+  if (seat.online === true || st === "online" || st === "idle" || st === "ready") {
+    return {
+      key: "online",
+      label: "在线",
+      dotClass: "online",
+      badgeClass: "badge-ok",
+      title: "AI 在线就绪",
+      reason: "",
+    };
+  }
+  return {
+    key: "offline",
+    label: "离线",
+    dotClass: "",
+    badgeClass: "",
+    title: "AI 当前离线",
+    reason: "",
+  };
 }
 
 export const ROLE_LABELS = Object.freeze({

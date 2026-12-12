@@ -42,11 +42,19 @@ export async function requestJson(url, { method = "GET", body = undefined, signa
   if (contentType.includes("application/json")) {
     try {
       payload = await res.json();
-    } catch {
+    } catch (err) {
+      if (signal?.aborted || err?.name === "AbortError") throw err;
+      if (res.ok) throw new ApiError("响应解析异常，正在重试", 0);
       payload = null;
     }
   } else {
-    const text = await res.text().catch(() => "");
+    let text = "";
+    try {
+      text = await res.text();
+    } catch (err) {
+      if (signal?.aborted || err?.name === "AbortError") throw err;
+      text = "";
+    }
     if (text) {
       try {
         payload = JSON.parse(text);
@@ -106,11 +114,19 @@ export const api = {
     return requestJson(`/api/rooms/${encodeURIComponent(rid)}${suffix}`, { signal });
   },
 
-  sendRoomAction: (rid, op, data = {}, actionId = uid("act")) =>
-    requestJson(`/api/rooms/${encodeURIComponent(rid)}/action`, {
-      method: "POST",
-      body: { id: actionId, op, data },
-    }),
+  sendRoomAction: async (rid, op, data = {}, actionId = uid("act")) => {
+    const url = `/api/rooms/${encodeURIComponent(rid)}/action`;
+    const body = { id: actionId, op, data };
+    try {
+      return await requestJson(url, { method: "POST", body });
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        return requestJson(url, { method: "POST", body });
+      }
+      throw err;
+    }
+  },
 
   mapImageUrl: (rid, sceneId, rev) =>
     `/api/rooms/${encodeURIComponent(rid)}/maps/${encodeURIComponent(sceneId)}?rev=${encodeURIComponent(String(rev ?? 0))}`,
@@ -148,62 +164,92 @@ export class RoomPoller {
     this.onConnectionChange = onConnectionChange;
     this.view = null;
     this.stopped = false;
+    this.running = false;
     this.abortController = null;
+    this.inFlightLongPoll = false;
+    this.poked = false;
     this.needFullSnapshot = true;
     this.timer = null;
+    this.sleepResolve = null;
+    this._runToken = 0;
   }
 
   start() {
     this.stopped = false;
     this.needFullSnapshot = true;
-    this._loop();
+    const token = ++this._runToken;
+    this.running = true;
+    this._loop(token).finally(() => {
+      if (this._runToken === token) this.running = false;
+    });
   }
 
   /**
-   * Trigger an immediate refresh (e.g. after sending an action) without stacking polls.
+   * Trigger an immediate refresh (e.g. after sending an action) without stacking polls or leaking promises.
    */
   poke() {
     if (this.stopped) return;
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = null;
-      this._loop();
+    if (this.timer || this.sleepResolve) {
+      if (this.timer) {
+        clearTimeout(this.timer);
+        this.timer = null;
+      }
+      const resolve = this.sleepResolve;
+      this.sleepResolve = null;
+      if (resolve) resolve();
+      return;
+    }
+    if (this.inFlightLongPoll && this.abortController) {
+      this.poked = true;
+      this.abortController.abort();
     }
   }
 
   stop() {
     this.stopped = true;
+    this._runToken++;
+    this.poked = false;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
     }
+    const resolve = this.sleepResolve;
+    this.sleepResolve = null;
+    if (resolve) resolve();
     if (this.abortController) {
       this.abortController.abort();
       this.abortController = null;
     }
   }
 
-  async _loop() {
-    while (!this.stopped) {
+  async _loop(token) {
+    while (!this.stopped && this._runToken === token) {
       const controller = new AbortController();
       this.abortController = controller;
+      const useDelta = !this.needFullSnapshot && this.view && this.view.revision !== undefined;
+      const immediate = this.poked;
+      this.poked = false;
+      const waitSec = useDelta && !immediate ? 15 : 0;
+      this.inFlightLongPoll = waitSec > 0;
       try {
-        const useDelta = !this.needFullSnapshot && this.view && this.view.revision !== undefined;
         const payload = await api.getRoomSnapshot(this.roomId, {
           after: useDelta ? this.view.revision : null,
-          wait: useDelta ? 15 : 0,
+          wait: waitSec,
           signal: controller.signal,
         });
-        if (this.stopped) return;
+        if (this.stopped || this._runToken !== token) return;
         this.needFullSnapshot = false;
         if (this.onConnectionChange) this.onConnectionChange(true);
-        if (!payload.unchanged) {
+        if (!payload.unchanged && payload.id && payload.me) {
           this.view = applyRoomView(this.view, payload);
           if (this.onView) this.onView(this.view);
         }
       } catch (err) {
-        if (this.stopped) return;
-        if (err && err.name === "AbortError") return;
+        if (this.stopped || this._runToken !== token) return;
+        if (err && err.name === "AbortError") {
+          if (this.poked) continue;
+          return;
+        }
         if (err instanceof ApiError && (err.status === 401 || err.status === 403 || err.status === 404)) {
           this.stop();
           if (this.onFatal) this.onFatal(err);
@@ -212,14 +258,19 @@ export class RoomPoller {
         this.needFullSnapshot = true;
         if (this.onConnectionChange) this.onConnectionChange(false);
         await new Promise((resolve) => {
+          this.sleepResolve = resolve;
           this.timer = setTimeout(() => {
             this.timer = null;
+            this.sleepResolve = null;
             resolve();
           }, 1800);
         });
       } finally {
-        if (this.abortController === controller) {
-          this.abortController = null;
+        if (this._runToken === token) {
+          this.inFlightLongPoll = false;
+          if (this.abortController === controller) {
+            this.abortController = null;
+          }
         }
       }
     }

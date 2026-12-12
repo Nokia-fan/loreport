@@ -315,9 +315,30 @@ def named_seats(room, channel, text, mentions):
     if "@" not in text and "＠" not in text:
         return ids
     names = defaultdict(list)
+    seen_pairs = set()
+
+    def register(raw_name, seat):
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            return
+        label = raw_name.strip()
+        key = label.casefold()
+        pair = (key, seat["id"])
+        if pair not in seen_pairs:
+            seen_pairs.add(pair)
+            names[key].append((label, seat))
+
     for seat in room["seats"].values():
-        names[seat["name"]].append(seat)
-    ordered = sorted(names, key=len, reverse=True)
+        register(seat.get("name"), seat)
+    for sid, char_name in (combat_state(room).get("characterNames") or {}).items():
+        if sid in room["seats"]:
+            register(char_name, room["seats"][sid])
+
+    # Sort by original label length descending so longer names match before prefixes.
+    ordered = sorted(
+        names.items(),
+        key=lambda item: max(len(label) for label, _ in item[1]),
+        reverse=True,
+    )
     end = 0
     for index, char in enumerate(text):
         if char not in "@＠" or index < end:
@@ -327,19 +348,48 @@ def named_seats(room, channel, text, mentions):
         ):
             continue
         start = index + 1
-        for name in ordered:
-            if not text.startswith(name, start):
+        for key, entries in ordered:
+            matched_len = None
+            for label, _ in entries:
+                length = len(label)
+                if text[start : start + length].casefold() == key:
+                    matched_len = length
+                    break
+            if matched_len is None:
                 continue
-            stop = start + len(name)
+            stop = start + matched_len
             if stop < len(text) and not mention_boundary(text[stop]):
                 break
+            matched_text = text[start:stop]
             matches = [
-                seat["id"]
-                for seat in names[name]
+                (label, seat)
+                for label, seat in entries
                 if channel_access(room, seat, channel)
             ]
             if len(matches) == 1:
-                ids.add(matches[0])
+                ids.add(matches[0][1]["id"])
+            elif len(matches) > 1:
+                ai_matches = [seat for _, seat in matches if seat.get("kind") == "ai"]
+                if len(ai_matches) == 1:
+                    ids.add(ai_matches[0]["id"])
+                elif len(ai_matches) > 1:
+                    active_ai = [s for s in ai_matches if scheduler.accepts_jobs(s)]
+                    if len(active_ai) == 1:
+                        ids.add(active_ai[0]["id"])
+                    else:
+                        exact_ai = [
+                            seat
+                            for label, seat in matches
+                            if seat.get("kind") == "ai" and label == matched_text
+                        ]
+                        if len(exact_ai) == 1:
+                            ids.add(exact_ai[0]["id"])
+                else:
+                    exact = [
+                        seat for label, seat in matches if label == matched_text
+                    ]
+                    if len(exact) == 1:
+                        ids.add(exact[0]["id"])
             end = stop
             break
     return ids
@@ -354,13 +404,30 @@ def visible(room, seat, event):
                 return False
         elif not can(seat, acl["permission"]):
             return False
-    return (audience is None or seat["id"] in audience) and channel_access(
-        room, seat, event["channel"]
-    )
+    channel = event["channel"]
+    if not channel_access(room, seat, channel):
+        return False
+    if audience is None or seat["id"] in audience:
+        return True
+    if channel.startswith("dm/") and not acl:
+        thread = room.get("threads", {}).get(channel[3:])
+        members = thread.get("members", ()) if thread else ()
+        if (
+            members
+            and set(members).issubset(audience)
+            and seat["id"] not in members
+            and can(seat, "secrets")
+        ):
+            return True
+    return False
 
 
 def public_event(event):
-    result = {k: v for k, v in event.items() if k not in ("audience", "acl")}
+    result = {
+        k: v
+        for k, v in event.items()
+        if k not in ("audience", "acl", "restoredFrom")
+    }
     if event["hidden"]:
         result["text"] = ""
     if event.get("audience") is not None:
@@ -484,7 +551,18 @@ def recently_seen(con, room_id, seat_id):
     return bool(runtime and runtime.recently_seen(room_id, seat_id))
 
 
+def _ai_online(con, room_id, seat):
+    if not scheduler.accepts_jobs(seat):
+        return False
+    runtime = getattr(con, "runtime", None)
+    return runtime is None or recently_seen(con, room_id, seat["id"])
+
+
 def project(con, room, seat, since=None, with_events=True):
+    import agent_accounts
+
+    runtime = getattr(con, "runtime", None)
+    wake_health = agent_accounts.room_wake_health(con, room)
     seatlist = []
     activities = None
     for member in room["seats"].values():
@@ -503,6 +581,32 @@ def project(con, room, seat, since=None, with_events=True):
             if activities is None:
                 activities = scheduler.seat_activities(room)
             item["status"] = activities.get(item["id"], item["status"])
+        if item["kind"] == "ai":
+            rt_health = runtime.seat_health(room["id"], item["id"]) if runtime else None
+            wp_health = wake_health.get(item["id"])
+            merged = None
+            if rt_health and wp_health:
+                r_at = rt_health.get("at") or 0
+                w_at = wp_health.get("at") or 0
+                if rt_health["state"] in ("failed", "retrying") and wp_health["state"] == "ok":
+                    merged = rt_health
+                elif wp_health["state"] in ("failed", "retrying") and rt_health["state"] == "ok":
+                    merged = wp_health if w_at >= r_at else rt_health
+                else:
+                    merged = rt_health if r_at >= w_at else wp_health
+            elif rt_health:
+                merged = rt_health
+            elif wp_health:
+                merged = wp_health
+            item["health"] = (
+                {
+                    k: v
+                    for k, v in merged.items()
+                    if k in ("state", "reason", "stage", "at")
+                }
+                if merged
+                else {"state": "ok"}
+            )
         seatlist.append(item)
     ruleset = room_ruleset(room)
     settings = dict(room["settings"], ruleset=ruleset)
@@ -657,6 +761,7 @@ class Commands:
             if (
                 candidate["kind"] != "ai"
                 or sid == seat["id"]
+                or not _ai_online(self.con, room["id"], candidate)
                 or not channel_access(room, candidate, channel, True)
             ):
                 continue
@@ -724,9 +829,17 @@ class Commands:
                 g.get("ended"),
                 g.get("reaction"),
             )
+            before_reaction = before[4]
+            after_reaction = after[4]
+            reaction_completed = (
+                bool(before_reaction)
+                and after_reaction is None
+                and after[0] == "combat"
+                and not after[3]
+            )
             if before != after:
                 scheduler.combat_changed(room)
-            if op == "game.end_turn":
+            if op == "game.end_turn" and not reaction_completed:
                 host = next(
                     (
                         agent
@@ -734,7 +847,7 @@ class Commands:
                         if agent["kind"] == "ai"
                         and agent["role"] == "kp"
                         and agent["id"] != s["id"]
-                        and scheduler.accepts_jobs(agent)
+                        and _ai_online(con, room["id"], agent)
                     ),
                     None,
                 )
@@ -751,13 +864,17 @@ class Commands:
                             "text": "行动已结束，请主持裁决并调度下一位。",
                         },
                     )
-            if before != after and op in (
-                "game.next",
-                "game.focus",
-                "game.reaction",
-                "game.advance",
-                "game.mode",
-                "game.start",
+            if before != after and (
+                op
+                in (
+                    "game.next",
+                    "game.focus",
+                    "game.reaction",
+                    "game.advance",
+                    "game.mode",
+                    "game.start",
+                )
+                or (op == "game.end_turn" and reaction_completed)
             ):
                 g = room.get("game", {})
                 unit = next(
@@ -769,18 +886,32 @@ class Commands:
                     or unit.get("controller")
                     or unit.get("seat")
                 )
-                if sid in room["seats"] and room["seats"][sid]["kind"] == "ai":
+                if (
+                    sid in room["seats"]
+                    and room["seats"][sid]["kind"] == "ai"
+                    and _ai_online(con, room["id"], room["seats"][sid])
+                ):
+                    from_reaction = (
+                        reaction_completed
+                        and isinstance(before_reaction, dict)
+                        and before_reaction.get("seat") == s["id"]
+                    )
                     scheduler.wake_turn(
                         room,
                         s,
                         sid,
                         {
                             "channel": "ic",
-                            "text": "主持人点名，请按当前回合或反应行动",
+                            "text": (
+                                "临时响应已结束，请继续当前回合行动"
+                                if reaction_completed
+                                else "主持人点名，请按当前回合或反应行动"
+                            ),
                             "seat": s["id"],
                             "speakerId": s["owner"] if human(s) else s["id"],
                             "id": uid(),
                         },
+                        from_reaction=from_reaction,
                     )
             return res or {}
         if op.startswith("scene."):
@@ -839,25 +970,39 @@ class Commands:
                 raise LookupError("消息不存在")
             event = event_from_row(row)
             allow(visible(room, s, event))
-            con.execute(
-                "INSERT INTO corrections VALUES(?,?,?)",
-                (event["id"], event["version"], encode(event)),
-            )
             if d.get("restore"):
+                cursor = event.get("restoredFrom", event["version"])
                 old = con.execute(
-                    "SELECT body FROM corrections WHERE event=? AND version<? ORDER BY version DESC LIMIT 1",
-                    (event["id"], event["version"]),
+                    "SELECT version,body FROM corrections WHERE event=? AND version<? ORDER BY version DESC LIMIT 1",
+                    (event["id"], cursor),
                 ).fetchone()
                 if not old:
                     raise ValueError("没有上一版本")
-                original = json.loads(old[0])
-                event.update(text=original["text"], hidden=original["hidden"])
+                original = json.loads(old["body"])
+                con.execute(
+                    "INSERT INTO corrections VALUES(?,?,?)",
+                    (event["id"], event["version"], encode(event)),
+                )
+                event.update(
+                    text=original["text"],
+                    hidden=original["hidden"],
+                    restoredFrom=original.get("restoredFrom", old["version"]),
+                )
             elif d.get("hide"):
+                con.execute(
+                    "INSERT INTO corrections VALUES(?,?,?)",
+                    (event["id"], event["version"], encode(event)),
+                )
+                event.pop("restoredFrom", None)
                 event["hidden"] = True
             else:
-                event.update(
-                    text=string(d.get("text"), "修订内容", 16000), hidden=False
+                new_text = string(d.get("text"), "修订内容", 16000)
+                con.execute(
+                    "INSERT INTO corrections VALUES(?,?,?)",
+                    (event["id"], event["version"], encode(event)),
                 )
+                event.pop("restoredFrom", None)
+                event.update(text=new_text, hidden=False)
             event.update(version=event["version"] + 1, revision=room["revision"] + 1)
             con.execute(
                 "UPDATE events SET revision=?,body=? WHERE id=?",
@@ -919,27 +1064,76 @@ class Commands:
                             _roomRevision=room["revision"] + 1,
                         )
             return {}
-        if op in ("seat.add", "seat.update", "seat.key", "seat.pair"):
+        if op == "invite.rotate":
+            allow(
+                room.get("kind") != "lounge"
+                and human(s)
+                and (s["owner"] == room["owner"] or s["role"] == "kp")
+            )
+            new_invite = secrets.token_urlsafe(12)
+            room["invite"] = new_invite
+            con.execute(
+                "UPDATE rooms SET invite=? WHERE id=?", (new_invite, room["id"])
+            )
+            self.emit("房间邀请码已重置")
+            return {"invite": new_invite}
+        if op == "room.leave":
+            allow(human(s), "只有真人席位可以主动退出房间")
+            allow(s["owner"] != room["owner"], "房主不能退出自己创建的房间")
+            self._remove_seat(s)
+            self.emit(f"{s['name']} 已退出房间")
+            return {"left": True}
+        if op in ("seat.add", "seat.update", "seat.key", "seat.pair", "seat.remove"):
             return self.membership(op, d)
         if op == "ai.wake":
             ai = target(room, d.get("seat"))
             allow(can(s, "chat") or manages(s, ai))
             allow(ai["status"] != "standby", "AI 当前未连接此桌")
-            scheduler.wake(
+            if ai["kind"] != "ai":
+                return {"woken": False, "reason": "只能唤醒 AI 席位"}
+            if d.get("channel") is not None and d.get("channel") != "":
+                ch = string(d.get("channel"), "频道", 100)
+                if ch not in ("ic", "ooc") and not ch.startswith("dm/"):
+                    raise ValueError("唤醒频道无效")
+                if ch == "ic" and (room.get("archived") or room.get("kind") == "lounge"):
+                    return {"woken": False, "reason": "当前仅开放场外频道"}
+                allow(channel_access(room, s, ch, True), "无权在该频道唤醒 AI")
+            else:
+                ch = (
+                    "ooc"
+                    if room.get("archived") or room.get("kind") == "lounge"
+                    else "ic"
+                )
+            if room["settings"].get("frozen"):
+                return {"woken": False, "reason": "房间 AI 已冻结"}
+            if ch == "ic" and (room.get("archived") or room.get("kind") == "lounge"):
+                return {"woken": False, "reason": "当前仅开放场外频道"}
+            if not channel_access(room, ai, ch, True):
+                return {"woken": False, "reason": "该 AI 无权在此频道发言"}
+            if not _ai_online(con, room["id"], ai):
+                return {"woken": False, "reason": "该 AI 当前离线，请先启动本地桥接"}
+            if ch == "ic" and scheduler._out_of_turn(combat_state(room), ai):
+                return {"woken": False, "reason": "战斗轮中尚未轮到该 AI 行动"}
+            activity = scheduler.seat_activity(room, ai["id"])
+            if activity == "draft":
+                return {"woken": False, "reason": "该 AI 有一条待审核草稿，请先审核"}
+            if activity == "thinking":
+                return {"woken": False, "reason": "该 AI 正在思考或处理其他任务"}
+            jid = scheduler.wake(
                 room,
                 ai["id"],
                 {
                     "id": uid(),
                     "seat": s["id"],
                     "speakerId": s["owner"] if human(s) else s["id"],
-                    "channel": "ooc"
-                    if room.get("archived") or room.get("kind") == "lounge"
-                    else "ic",
+                    "channel": ch,
                     "text": "请回应主持点名",
                 },
                 manual=True,
             )
-            return {}
+            if jid:
+                return {"woken": True, "job": jid}
+            return {"woken": False, "reason": "当前无法唤醒该 AI"}
         if op == "ai.draft":
             if type(d.get("approve")) is not bool:
                 raise ValueError("缺少审批决定")
@@ -1063,6 +1257,147 @@ class Commands:
             return {"id": obj["id"]}
         raise ValueError("未知操作")
 
+    def _remove_seat(self, subject):
+        import agent_accounts
+
+        r, con = self.room, self.con
+        sid = subject["id"]
+        if human(subject):
+            con.execute(
+                "DELETE FROM members WHERE room=? AND user=?",
+                (r["id"], subject["owner"]),
+            )
+            for other in list(r["seats"].values()):
+                if other["kind"] == "ai" and not other.get("agentId"):
+                    if other.get("admin") == subject["owner"]:
+                        scheduler.cancel(r, other["id"])
+                        con.execute(
+                            "DELETE FROM keys WHERE room=? AND seat=?",
+                            (r["id"], other["id"]),
+                        )
+                        other["status"] = "handover"
+        else:
+            scheduler.cancel(r, sid)
+            con.execute("DELETE FROM keys WHERE room=? AND seat=?", (r["id"], sid))
+            if subject.get("agentId"):
+                agent_accounts.detach_seat(con, r, subject)
+        r["seats"].pop(sid, None)
+        for thread in r.get("threads", {}).values():
+            if sid in thread.get("members", []):
+                thread["members"] = [m for m in thread["members"] if m != sid]
+
+        def _strip_seat(vis):
+            return [m for m in vis if m != sid] if isinstance(vis, list) else vis
+
+        for scene in r.get("scenes", {}).get("items", []):
+            if isinstance(scene.get("visibility"), list):
+                scene["visibility"] = _strip_seat(scene["visibility"])
+            for token in scene.get("tokens", []):
+                if token.get("seat") == sid:
+                    token["seat"] = None
+                if isinstance(token.get("visibility"), list):
+                    token["visibility"] = _strip_seat(token["visibility"])
+            for collection in ("marks", "nodes", "edges"):
+                for item in scene.get(collection, []):
+                    if isinstance(item.get("visibility"), list):
+                        item["visibility"] = _strip_seat(item["visibility"])
+            if isinstance(scene.get("explored"), dict):
+                scene["explored"].pop(sid, None)
+            if isinstance(scene.get("proposals"), list):
+                scene["proposals"] = [
+                    p for p in scene["proposals"] if p.get("seat") != sid
+                ]
+
+        combat_dirty = False
+        reaction_cleared = False
+        if "game" in r:
+            g = r["game"]
+            current_unit_id = g.get("current")
+            if (g.get("reaction") or {}).get("seat") == sid:
+                g["reaction"] = None
+                combat_dirty = True
+                reaction_cleared = True
+            if (g.get("proxy") or {}).get("seat") == sid:
+                g["proxy"] = None
+                combat_dirty = True
+            if current_unit_id == sid:
+                combat_dirty = True
+            for unit in g.get("initiative", []):
+                is_current_unit = unit.get("id") == current_unit_id
+                if unit.get("seat") == sid:
+                    unit["seat"] = None
+                    if is_current_unit:
+                        combat_dirty = True
+                if unit.get("controller") == sid:
+                    unit["controller"] = None
+                    if is_current_unit:
+                        combat_dirty = True
+            for card in g.get("cards", {}).values():
+                shares = card.get("shares")
+                if isinstance(shares, dict):
+                    for key, recipients in list(shares.items()):
+                        if isinstance(recipients, list) and sid in recipients:
+                            shares[key] = [m for m in recipients if m != sid]
+            if isinstance(g.get("requests"), list):
+                g["requests"] = [
+                    req
+                    for req in g["requests"]
+                    if not (
+                        req.get("status") == "pending"
+                        and (req.get("by") == sid or req.get("seat") == sid)
+                    )
+                ]
+        if combat_dirty:
+            scheduler.combat_changed(r)
+            if (
+                reaction_cleared
+                and "game" in r
+                and r["game"].get("mode") == "combat"
+                and not r["game"].get("ended")
+                and r["game"].get("current")
+            ):
+                g = r["game"]
+                unit = next(
+                    (
+                        u
+                        for u in g.get("initiative", [])
+                        if u.get("id") == g.get("current")
+                    ),
+                    {},
+                )
+                target_sid = unit.get("controller") or unit.get("seat")
+                if (
+                    target_sid in r["seats"]
+                    and r["seats"][target_sid]["kind"] == "ai"
+                    and _ai_online(con, r["id"], r["seats"][target_sid])
+                ):
+                    actor = r["seats"].get(self.seat["id"])
+                    if actor is None:
+                        actor = next(
+                            (
+                                seat_obj
+                                for seat_obj in r["seats"].values()
+                                if seat_obj.get("role") == "kp"
+                            ),
+                            self.seat,
+                        )
+                    scheduler.wake_turn(
+                        r,
+                        actor,
+                        target_sid,
+                        {
+                            "channel": "ic",
+                            "text": "临时响应已结束，请继续当前回合行动",
+                            "seat": actor["id"],
+                            "speakerId": (
+                                actor["owner"] if human(actor) else actor["id"]
+                            ),
+                            "id": uid(),
+                        },
+                        from_reaction=True,
+                    )
+        scheduler.on_seat_removed(r, sid)
+
     def membership(self, op, d):
         r, s = self.room, self.seat
         owner = human(s) and r["owner"] == s["owner"]
@@ -1079,6 +1414,21 @@ class Commands:
             r["seats"][ai["id"]] = ai
             return {"seat": ai["id"], "credential": issue_key(self.con, r, ai)}
         subject = target(r, d.get("seat"))
+        if op == "seat.remove":
+            allow(steward, "只有房主或主持可以移出席位")
+            allow(subject["id"] != s["id"], "不能移出自己的席位，请使用退出房间")
+            allow(
+                not (human(subject) and subject["owner"] == r["owner"]),
+                "不能移出房主席位",
+            )
+            allow(
+                subject["role"] != "kp" or owner,
+                "只有房主可以移出主持席位",
+            )
+            name = subject["name"]
+            self._remove_seat(subject)
+            self.emit(f"{name} 已移出房间")
+            return {"removed": subject["id"]}
         if op in ("seat.key", "seat.pair"):
             allow(manages(s, subject))
             allow(not subject.get("agentId"), "请在大厅管理此 AI 的连接")

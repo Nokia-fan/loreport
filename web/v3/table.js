@@ -20,17 +20,31 @@ const dockItems = {
   studio: ["团务", "tune"],
 };
 
+function permissionsShrunk(prevMe, nextMe) {
+  if (!prevMe || !nextMe) return false;
+  if (prevMe.role !== nextMe.role) return true;
+  const prevPerms = new Set(Array.isArray(prevMe.permissions) ? prevMe.permissions : []);
+  const nextPerms = new Set(Array.isArray(nextMe.permissions) ? nextMe.permissions : []);
+  if (nextPerms.has("*")) return false;
+  for (const p of prevPerms) {
+    if (!nextPerms.has(p)) return true;
+  }
+  return false;
+}
+
 function welcomeAtTable(party, openModule, openSheet) {
-  const title = el("strong");
+  const title = el("strong", null, "正在载入桌面…");
   const note = el("p");
   const invite = action("邀请团友", party.showInvite, "outline", "plus");
   const agent = action("带 AI 入桌", party.showAgents, "outline", "agent");
   const script = action("写入剧本", openModule, "quiet", "book");
   const card = action("填写角色卡", openSheet, "quiet", "card");
-  const keys = el("div", { class: "first-actions" }, invite, agent, script, card);
+  for (const btn of [invite, agent, script, card]) btn.disabled = true;
+  const keys = el("div", { class: "first-actions", hidden: true }, invite, agent, script, card);
   const root = el("div", { class: "first-line" }, glyph("bubble", 34), title, note, keys);
   let previous;
   function update(view, channel) {
+    if (!view) return;
     const playing = channel === "ic" && isRoomWritable(view) && view.me.role !== "observer";
     const canWrite = playing && hasPerm(view, "modules");
     const prepared = canWrite && view.modules?.length > 0;
@@ -54,6 +68,7 @@ function welcomeAtTable(party, openModule, openSheet) {
           ? "可以直接描述开场，也可以先把剧本存进团务。"
           : "写好角色卡，或直接发出你的第一句台词。";
     script.lastChild.textContent = prepared ? "补充剧本" : "写入剧本";
+    for (const btn of [invite, agent, script, card]) btn.disabled = false;
     keys.hidden = !playing;
     invite.hidden = !view.invite;
     script.hidden = !canWrite;
@@ -63,8 +78,9 @@ function welcomeAtTable(party, openModule, openSheet) {
 }
 
 function newThread(view, act, open) {
+  if (!view || !view.me) return;
   const { dialog, area } = sheet("新建私聊");
-  const choices = view.seats.filter((s) => s.id !== view.me.id);
+  const choices = (view.seats || []).filter((s) => s.id !== view.me.id);
   if (!choices.length) {
     area.append(el("p", null, "目前只有你在桌上。邀请团友或带 AI 入桌后即可私聊。"));
     dialog.showModal();
@@ -122,7 +138,7 @@ function modalSupport(page, bar) {
   };
 }
 
-export function mountTable({ page, bar, nav, roomId, user, rooms, current, leaveRoom }) {
+export function mountTable({ page, bar, nav, roomId, user, rooms, current, leaveRoom, onAuthInvalid }) {
   let view;
   let modes = [];
   let lastBindings = "";
@@ -133,12 +149,43 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
   const sound = soundDesk();
   const unfocus = modalSupport(page, bar);
 
+  // Unread tracking across channels
+  let unreadSeeded = false;
+  const lastReadEventByChannel = new Map();
+  const lastReadCtrlByChannel = new Map();
+
   async function act(op, data = {}, id = uid("play")) {
     if (!current() || !view || view.siteArchived) throw new Error("当前战役不可写。");
-    const response = await api.sendRoomAction(roomId, op, data, id);
-    if (!current()) throw new Error("已经离开这张桌子。");
-    poller.poke();
-    return response;
+    const isLeave = op === "room.leave";
+    if (isLeave) poller.stop();
+    try {
+      const response = await api.sendRoomAction(roomId, op, data, id);
+      if (!current()) throw new Error("已经离开这张桌子。");
+      if (!isLeave) poller.poke();
+      return response;
+    } catch (err) {
+      if (isLeave && current() && (err?.status === 403 || err?.status === 404)) {
+        try {
+          await api.getRoomSnapshot(roomId);
+          if (current()) poller.start();
+        } catch (probeErr) {
+          if (probeErr?.status === 403 || probeErr?.status === 404) {
+            return { left: true };
+          }
+          if (probeErr?.status === 401 && current() && typeof onAuthInvalid === "function") {
+            onAuthInvalid(probeErr);
+            throw probeErr;
+          }
+          if (current()) poller.start();
+        }
+      } else if (isLeave && current() && err?.status !== 401) {
+        poller.start();
+      }
+      if (err?.status === 401 && current() && typeof onAuthInvalid === "function") {
+        onAuthInvalid(err);
+      }
+      throw err;
+    }
   }
 
   const heading = el("h1", null, "正在入桌…");
@@ -162,8 +209,11 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
     user,
     current,
     rooms,
+    act,
+    getActiveChannel: () => stage.getChannel(),
     refresh: () => poller.poke(),
     mention: (id) => {
+      if (!view) return;
       if (stage.getChannel().startsWith("terminal/") || input.disabled) {
         toast("请先切换到可发言的聊天频道。", "info");
         return;
@@ -175,15 +225,27 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
   const introduction = welcomeAtTable(
     party,
     () => {
+      if (!view) return;
       panels.studio.update(view);
       panels.studio.newModule();
     },
-    () => select("sheet"),
+    () => {
+      if (!view) return;
+      select("sheet");
+    },
   );
   const stage = createStageTimeline({
+    roomId,
     act,
     onOpenQuickDice: () => select("dice"),
-    onChannelChange: reflectChannel,
+    onChannelChange: (channel) => {
+      if (view) {
+        markChannelRead(view, channel);
+        syncChannel();
+        updateDockBadges();
+      }
+      reflectChannel(channel);
+    },
     compactComposer: true,
     emptyState: introduction.root,
   });
@@ -198,36 +260,51 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
   const quick = stage.el.querySelector(".composer-toolbar-right button");
   quick.replaceChildren(glyph("die", 18), "检定");
 
-  const ic = action("场内", () => stage.setChannel("ic"), "quiet");
-  const ooc = action("场外", () => stage.setChannel("ooc"), "quiet");
+  const icUnread = el("span", { class: "channel-badge", "aria-hidden": "true", hidden: true }, "0");
+  const oocUnread = el("span", { class: "channel-badge", "aria-hidden": "true", hidden: true }, "0");
+  const dmUnread = el("span", { class: "channel-badge", "aria-hidden": "true", hidden: true }, "0");
+
+  const ic = action("场内", () => { if (view) stage.setChannel("ic"); }, "quiet");
+  ic.append(icUnread);
+  ic.disabled = true;
+
+  const ooc = action("场外", () => { if (view) stage.setChannel("ooc"); }, "quiet");
+  ooc.append(oocUnread);
+  ooc.disabled = true;
+
   const privateChannel = el("select", {
     "aria-label": "私聊和终端",
+    disabled: true,
     onChange: () => {
-      if (privateChannel.value) stage.setChannel(privateChannel.value);
+      if (view && privateChannel.value) stage.setChannel(privateChannel.value);
     },
   });
-  const create = iconAction("新建私聊", "plus", () =>
+  const privateWrap = el("div", { class: "channel-select-wrap" }, privateChannel, dmUnread);
+
+  const create = iconAction("新建私聊", "plus", () => {
+    if (!view) return;
     newThread(view, act, (channel) => {
       requestedChannel = channel;
       syncChannel();
-    }),
-  );
+    });
+  });
+  create.disabled = true;
+
   const controls = el(
     "div",
     { class: "chat-channels", role: "group", "aria-label": "切换频道" },
     ic,
     ooc,
-    privateChannel,
+    privateWrap,
     create,
     sound.resume,
+    sound.controls,
   );
   const journal = el("section", { class: "journal-pane", "aria-label": "桌面记录" }, controls, stage.el);
   const work = el("section", { class: "work-pane", "aria-label": "跑团工具" });
   const dock = el("nav", { class: "tool-dock", "aria-label": "桌上工具" });
   const desk = el("div", { class: "play-table" }, party.root, journal, work, dock);
   page.replaceChildren(desk);
-  const timelineSize = new ResizeObserver(() => stage.resize());
-  timelineSize.observe(stage.el.querySelector(".stage-timeline"));
 
   const dice = createDicePanel({ act });
   const panels = {
@@ -241,10 +318,89 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
     }),
     scenes: createScenesPanel({ act, roomId }),
     combat: createCombatPanel({ act }),
-    studio: createStudioPanel({ act, roomId, user, onBringAgent: party.showAgents, manageAgentHref: "#agents" }),
+    studio: createStudioPanel({
+      act,
+      roomId,
+      user,
+      onBringAgent: party.showAgents,
+      manageAgentHref: "#agents",
+      getActiveChannel: () => stage.getChannel(),
+      audioControl: sound.control,
+      onLeaveRoom: () => {
+        poller.stop();
+        return leaveRoom();
+      },
+    }),
   };
 
+  // ---- Unread helpers ----
+  function getEventsForChannel(snap, ch) {
+    const events = snap?.events || [];
+    if (ch === "ic") return events.filter((ev) => ev.channel === "ic" || ev.channel === "system" || !ev.channel);
+    return events.filter((ev) => ev.channel === ch);
+  }
+
+  function getControlsForTerminal(snap, ch) {
+    const sid = ch.slice("terminal/".length);
+    return (snap?.controls || []).filter((c) => c.seat === sid || c.channel === ch);
+  }
+
+  function markChannelRead(snap, ch) {
+    if (!snap || !ch) return;
+    if (ch.startsWith("terminal/")) {
+      const seenSet = lastReadCtrlByChannel.get(ch) || new Set();
+      for (const c of getControlsForTerminal(snap, ch)) {
+        if (c.id) seenSet.add(String(c.id));
+      }
+      lastReadCtrlByChannel.set(ch, seenSet);
+    } else {
+      let maxId = lastReadEventByChannel.get(ch) || 0;
+      for (const ev of getEventsForChannel(snap, ch)) {
+        if (typeof ev.id === "number" && ev.id > maxId) maxId = ev.id;
+      }
+      lastReadEventByChannel.set(ch, maxId);
+    }
+  }
+
+  function getUnreadCount(snap, ch) {
+    if (!unreadSeeded || !snap) return 0;
+    const readingActiveChannel = ch === stage.getChannel() && (tool === "messages" || (!compact.matches && tool !== "scenes"));
+    if (readingActiveChannel) return 0;
+    const meId = snap.me?.id;
+    if (ch.startsWith("terminal/")) {
+      const seenSet = lastReadCtrlByChannel.get(ch);
+      const items = getControlsForTerminal(snap, ch);
+      if (!seenSet) return items.filter((c) => c.speaker !== meId).length;
+      return items.filter((c) => c.id && !seenSet.has(String(c.id)) && c.speaker !== meId).length;
+    }
+    const lastId = lastReadEventByChannel.get(ch) ?? 0;
+    return getEventsForChannel(snap, ch).filter((ev) => typeof ev.id === "number" && ev.id > lastId && ev.seat !== meId).length;
+  }
+
+  function syncUnreadTracking(snap) {
+    const allChannels = [
+      "ic",
+      "ooc",
+      ...(snap.threads || []).map((t) => "dm/" + t.id),
+      ...(snap.seats || []).filter((s) => s.kind === "ai" && s.admin === user.id).map((s) => "terminal/" + s.id),
+    ];
+    if (!unreadSeeded) {
+      unreadSeeded = true;
+      for (const ch of allChannels) markChannelRead(snap, ch);
+      return;
+    }
+    const readingMessages = tool === "messages" || (!compact.matches && tool !== "scenes");
+    if (readingMessages) {
+      markChannelRead(snap, stage.getChannel());
+    }
+  }
+
+  function formatBadgeCount(n) {
+    return n > 99 ? "99+" : String(n);
+  }
+
   function reflectChannel(channel) {
+    if (!view) return;
     introduction.update(view, channel);
     ic.setAttribute("aria-pressed", String(channel === "ic"));
     ooc.setAttribute("aria-pressed", String(channel === "ooc"));
@@ -253,15 +409,42 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
   }
 
   function syncChannel() {
+    if (!view) return;
     const lounge = view.kind === "lounge";
     ic.hidden = quick.hidden = lounge;
+    ic.disabled = false;
+    ooc.disabled = false;
     create.disabled = view.siteArchived || view.me.role === "observer";
+
+    const icCount = lounge ? 0 : getUnreadCount(view, "ic");
+    const oocCount = getUnreadCount(view, "ooc");
+    icUnread.hidden = icCount === 0;
+    icUnread.textContent = formatBadgeCount(icCount);
+    ic.title = icCount > 0 ? `场内（${icCount} 条未读）` : "场内";
+    oocUnread.hidden = oocCount === 0;
+    oocUnread.textContent = formatBadgeCount(oocCount);
+    ooc.title = oocCount > 0 ? `场外（${oocCount} 条未读）` : "场外";
+
+    let privUnreadTotal = 0;
     const entries = [
-      ...view.threads.map((t) => ["dm/" + t.id, "私聊 · " + (t.name || "未命名")]),
-      ...view.seats
+      ...(view.threads || []).map((t) => {
+        const ch = "dm/" + t.id;
+        const cnt = getUnreadCount(view, ch);
+        privUnreadTotal += cnt;
+        return [ch, `私聊 · ${t.name || "未命名"}${cnt > 0 ? ` (${formatBadgeCount(cnt)})` : ""}`];
+      }),
+      ...(view.seats || [])
         .filter((s) => s.kind === "ai" && s.admin === user.id)
-        .map((s) => ["terminal/" + s.id, "终端 · " + s.name]),
+        .map((s) => {
+          const ch = "terminal/" + s.id;
+          const cnt = getUnreadCount(view, ch);
+          privUnreadTotal += cnt;
+          return [ch, `终端 · ${s.name}${cnt > 0 ? ` (${formatBadgeCount(cnt)})` : ""}`];
+        }),
     ];
+    dmUnread.hidden = privUnreadTotal === 0;
+    dmUnread.textContent = formatBadgeCount(privUnreadTotal);
+
     const key = JSON.stringify(entries);
     if (lastBindings !== key) {
       lastBindings = key;
@@ -282,7 +465,38 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
     reflectChannel(stage.getChannel());
   }
 
+  function updateDockBadges() {
+    if (!view) return;
+    const lounge = view.kind === "lounge";
+    const channels = [
+      ...(lounge ? [] : ["ic"]),
+      "ooc",
+      ...(view.threads || []).map((t) => "dm/" + t.id),
+      ...(view.seats || []).filter((s) => s.kind === "ai" && s.admin === user.id).map((s) => "terminal/" + s.id),
+    ];
+    let totalUnread = 0;
+    for (const ch of channels) totalUnread += getUnreadCount(view, ch);
+    const pendingDrafts = Array.isArray(view.drafts) ? view.drafts.length : 0;
+    const pendingApprovals = (view.game?.requests || []).filter((r) => r.status === "pending").length;
+    const pendingMoves = (view.scenes?.items || []).reduce((acc, sc) => acc + (sc.proposals?.length || 0), 0);
+
+    const badgeCounts = {
+      messages: totalUnread + pendingDrafts,
+      sheet: pendingApprovals,
+      scenes: pendingMoves,
+    };
+
+    for (const btn of dock.children) {
+      const b = btn.querySelector(".dock-badge");
+      if (!b) continue;
+      const n = badgeCounts[btn.dataset.tool] || 0;
+      b.hidden = n === 0;
+      b.textContent = formatBadgeCount(n);
+    }
+  }
+
   function layout() {
+    if (!view) return;
     const bigMap = tool === "scenes";
     const people = tool === "party";
     const reading = tool === "messages";
@@ -291,6 +505,9 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
     party.root.hidden = bigMap || (collapsed.matches && !people);
     work.hidden = reading || people;
     for (const btn of dock.children) btn.setAttribute("aria-pressed", String(btn.dataset.tool === tool));
+    if (reading || (!compact.matches && !bigMap)) {
+      markChannelRead(view, stage.getChannel());
+    }
     if (!work.hidden) {
       const panel = panels[tool];
       if (panel.el !== work.firstChild) {
@@ -299,6 +516,8 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
       }
       panel.update(view);
     }
+    syncChannel();
+    updateDockBadges();
   }
 
   function select(next) {
@@ -320,6 +539,7 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
           const [label, symbol] = dockItems[key];
           const btn = action(label, () => select(key), "tool-key", symbol);
           btn.dataset.tool = key;
+          btn.append(el("span", { class: "dock-badge", "aria-hidden": "true", hidden: true }, "0"));
           return btn;
         }),
       );
@@ -330,15 +550,21 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
 
   function stopWithError(err) {
     if (!current()) return;
+    if (err?.status === 401 && typeof onAuthInvalid === "function") {
+      onAuthInvalid(err);
+      return;
+    }
     leaveRoom().then(() => toast(err.message, "error"));
   }
+
   function update(snapshot) {
     if (!current()) return;
     if (snapshot.me?.owner !== user.id || (view && snapshot.me.id !== view.me.id)) {
       stopWithError(new Error("当前席位发生变化，请重新入桌。"));
       return;
     }
-    if (view && snapshot.accessRevision !== view.accessRevision) {
+    // Only close open modals/dialogs if role changed, permissions shrunk, or room became site-archived!
+    if (view && (permissionsShrunk(view.me, snapshot.me) || (!view.siteArchived && snapshot.siteArchived))) {
       closeModal();
       page.querySelectorAll("dialog[open]").forEach((d) => d.close());
     }
@@ -362,9 +588,12 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
     syncDock();
     introduction.update(view, stage.getChannel());
     stage.update(view);
+    syncUnreadTracking(view);
     syncChannel();
+    updateDockBadges();
     sound.update(view.audio);
   }
+
   const poller = new RoomPoller(roomId, {
     onView: update,
     onFatal: stopWithError,
@@ -377,7 +606,7 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
   poller.start();
   return () => {
     poller.stop();
-    timelineSize.disconnect();
+    stage.destroy();
     compact.removeEventListener("change", syncDock);
     collapsed.removeEventListener("change", syncDock);
     sound.close();

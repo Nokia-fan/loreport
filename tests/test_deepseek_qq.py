@@ -216,6 +216,247 @@ class TableSessionTests(unittest.TestCase):
         self.assertTrue(status["linked"])
         self.assertFalse(status["seatReady"] or status["qqListener"])
 
+    def test_kp_public_material_leaks_zero_hidden_npcs_private_cards_fog_or_requests(self):
+        import game as game_mod
+        import scenes as scenes_mod
+
+        kp = {"id": "kp-seat", "name": "守秘人", "role": "kp", "permissions": []}
+        pl = {"id": "pl-seat", "name": "调查员", "role": "pl", "permissions": []}
+        room = {
+            "seats": {kp["id"]: kp, pl["id"]: pl},
+            "settings": {"teamHP": "fuzzy", "cardApproval": True},
+        }
+        emit = lambda *_a, **_kw: None
+        # KP-created hidden NPC defaults seat=kp-seat and has no "hidden" key in game.project().
+        npc_id = "npc-cultist"
+        game_mod.apply(
+            room,
+            kp,
+            "game.card_create",
+            {"id": npc_id, "npc": True, "name": "邪教祭司"},
+            emit,
+        )
+        game_mod.apply(
+            room,
+            kp,
+            "game.change",
+            {"card": npc_id, "change": {"kind": "appearance", "value": "HIDDEN_CULTIST_APPEARANCE"}},
+            emit,
+        )
+        game_mod.apply(
+            room,
+            kp,
+            "game.change",
+            {
+                "card": npc_id,
+                "change": {
+                    "kind": "import",
+                    "core": {"HP": 15, "SECRET_CULT_STAT": 88},
+                    "archive": {"阴谋": "HIDDEN_CULT_ARCHIVE"},
+                },
+            },
+            emit,
+        )
+        game_mod.apply(
+            room,
+            kp,
+            "game.change",
+            {"card": npc_id, "change": {"kind": "status", "name": "暗影伪装", "public": False}},
+            emit,
+        )
+        # KP also owns a PC card with private core/archive/status + public status, and PL owns a PC card.
+        game_mod.apply(
+            room,
+            kp,
+            "game.card_create",
+            {"id": kp["id"], "seat": kp["id"], "npc": False, "name": "守秘人化身"},
+            emit,
+        )
+        game_mod.apply(
+            room,
+            kp,
+            "game.change",
+            {"card": kp["id"], "change": {"kind": "appearance", "value": "公开黑袍"}},
+            emit,
+        )
+        game_mod.apply(
+            room,
+            kp,
+            "game.change",
+            {
+                "card": kp["id"],
+                "change": {
+                    "kind": "import",
+                    "core": {"HP": 10, "HPMax": 10, "KP_OWN_SECRET": 77},
+                    "archive": {"笔记": "KP_OWN_PRIVATE_ARCHIVE"},
+                },
+            },
+            emit,
+        )
+        game_mod.apply(
+            room,
+            kp,
+            "game.change",
+            {"card": kp["id"], "change": {"kind": "status", "name": "淋雨", "public": True}},
+            emit,
+        )
+        game_mod.apply(
+            room,
+            kp,
+            "game.change",
+            {"card": kp["id"], "change": {"kind": "status", "name": "私密诅咒", "public": False}},
+            emit,
+        )
+        game_mod.apply(
+            room,
+            pl,
+            "game.card_create",
+            {"id": pl["id"], "seat": pl["id"], "npc": False, "name": "调查员苏婉"},
+            emit,
+        )
+        game_mod.apply(
+            room,
+            kp,
+            "game.change",
+            {"card": pl["id"], "change": {"kind": "appearance", "value": "手持油灯"}},
+            emit,
+        )
+        game_mod.apply(
+            room,
+            kp,
+            "game.change",
+            {
+                "card": pl["id"],
+                "change": {
+                    "kind": "import",
+                    "core": {"HP": 8, "HPMax": 12, "PL_SECRET_SKILL": 95},
+                    "archive": {"秘密": "PL_PRIVATE_ARCHIVE"},
+                },
+            },
+            emit,
+        )
+        game_mod.apply(
+            room,
+            kp,
+            "game.change",
+            {"card": pl["id"], "change": {"kind": "status", "name": "警戒", "public": True}},
+            emit,
+        )
+        game_mod.apply(
+            room,
+            kp,
+            "game.change",
+            {"card": pl["id"], "change": {"kind": "status", "name": "秘密恐惧", "public": False}},
+            emit,
+        )
+        # Pending change request containing private edit details.
+        req_res = game_mod.apply(
+            room,
+            pl,
+            "game.change",
+            {"card": pl["id"], "change": {"kind": "archive", "key": "绝密", "value": "PENDING_REQ_SECRET"}},
+            emit,
+        )
+        self.assertTrue(req_res["pending"])
+        # Hidden initiative unit + map scene with fogged & hidden-unit tokens/marks.
+        game_mod.apply(room, kp, "game.mode", {"mode": "combat"}, emit)
+        hidden_unit = "unit-hidden-cultist"
+        game_mod.apply(
+            room,
+            kp,
+            "game.unit",
+            {"id": hidden_unit, "name": "隐形潜伏者", "score": 20, "hidden": True, "card": npc_id},
+            emit,
+        )
+        map_id = scenes_mod.apply(
+            room, kp, "scene.create", {"kind": "map", "name": "黑水宅邸", "visibility": "all"}, emit
+        )["id"]
+        scenes_mod.apply(room, kp, "scene.settings", {"scene": map_id, "fog": True}, emit)
+        scenes_mod.apply(
+            room,
+            kp,
+            "scene.token",
+            {
+                "scene": map_id,
+                "name": "FOGGED_HIDDEN_TOKEN",
+                "x": 90,
+                "y": 90,
+                "initiative": hidden_unit,
+                "visibility": "all",
+            },
+            emit,
+        )
+        scenes_mod.apply(
+            room,
+            kp,
+            "scene.mark",
+            {"scene": map_id, "x": 85, "y": 85, "text": "FOGGED_SECRET_MARK", "kind": "mark"},
+            emit,
+        )
+        scenes_mod.apply(
+            room,
+            kp,
+            "scene.mark",
+            {"scene": map_id, "x": 20, "y": 20, "text": "KP_ONLY_SECRET_MARK", "kind": "secret"},
+            emit,
+        )
+
+        kp_turn = {
+            "key": "b" * 64,
+            "target": {"room": "room-A", "seat": kp["id"], "generation": 1},
+            "job": {
+                "id": "kp-qq-job",
+                "seat": kp["id"],
+                "channel": "ic",
+                "text": "雨声渐大。",
+                "event": {"id": 1, "channel": "ic", "text": "雨声渐大。"},
+            },
+            "context": {
+                "snapshot": {
+                    "id": "room-A",
+                    "me": dict(kp),
+                    "events": [{"id": 1, "channel": "ic", "text": "雨声渐大。"}],
+                    "game": game_mod.project(room, kp),
+                    "scenes": scenes_mod.project(room, kp),
+                    "modules": [{"id": "m1", "name": "模组", "kind": "scenario", "text": "KP_MOD_SECRET"}],
+                    "npcAliases": ["邪教祭司"],
+                }
+            },
+        }
+        material = deepseek_qq.public_material(kp_turn)
+        self.assertIsNotNone(material)
+        snap = material["context"]["snapshot"]
+        dumped = json.dumps(material, ensure_ascii=False)
+        for forbidden in (
+            "邪教祭司",
+            "HIDDEN_CULTIST_APPEARANCE",
+            "SECRET_CULT_STAT",
+            "HIDDEN_CULT_ARCHIVE",
+            "暗影伪装",
+            "KP_OWN_SECRET",
+            "KP_OWN_PRIVATE_ARCHIVE",
+            "私密诅咒",
+            "PL_SECRET_SKILL",
+            "PL_PRIVATE_ARCHIVE",
+            "秘密恐惧",
+            "PENDING_REQ_SECRET",
+            "隐形潜伏者",
+            "FOGGED_HIDDEN_TOKEN",
+            "FOGGED_SECRET_MARK",
+            "KP_ONLY_SECRET_MARK",
+            "KP_MOD_SECRET",
+        ):
+            self.assertNotIn(forbidden, dumped)
+        self.assertNotIn("requests", snap["game"])
+        self.assertEqual({c["id"] for c in snap["game"]["cards"]}, {kp["id"], pl["id"]})
+        for card in snap["game"]["cards"]:
+            self.assertTrue({"core", "archive", "resources", "resourceKeys", "hp", "hpMax"}.isdisjoint(card))
+        kp_card = next(c for c in snap["game"]["cards"] if c["id"] == kp["id"])
+        self.assertEqual(kp_card["statuses"], [{"name": "淋雨"}])
+        self.assertEqual(snap["scene"]["id"], map_id)
+        self.assertNotIn("tokens", snap["scene"])
+        self.assertNotIn("marks", snap["scene"])
+
 
 @unittest.skipUnless(
     os.environ.get("BYOH_TEST_QQ_BRIDGE"),

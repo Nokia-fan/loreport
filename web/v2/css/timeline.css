@@ -509,6 +509,16 @@
   opacity: 1;
 }
 
+@media (hover: none), (pointer: coarse) {
+  .msg-actions {
+    opacity: 1;
+  }
+
+  .seat-row-actions {
+    opacity: 1;
+  }
+}
+
 .msg-body {
   font-size: 14.5px;
   line-height: 1.74;

@@ -9,12 +9,22 @@ from unittest.mock import patch
 from bridge import persona_files as files
 
 
+def _ordinary_temp_parent():
+    if os.name != "nt":
+        return None
+    repo = Path(__file__).resolve().parents[1]
+    if not any(part.startswith(".") or part.lower() == "appdata" for part in repo.parts):
+        return repo
+    home = Path.home()
+    if not any(part.startswith(".") or part.lower() == "appdata" for part in home.parts):
+        return home
+    return repo
+
+
 class PersonaFilesTests(unittest.TestCase):
     def setUp(self):
         # The Windows default temp directory is inside the protected AppData tree.
-        ordinary_parent = (
-            Path(__file__).resolve().parents[1] if os.name == "nt" else None
-        )
+        ordinary_parent = _ordinary_temp_parent()
         temporary = tempfile.TemporaryDirectory(dir=ordinary_parent)
         self.addCleanup(temporary.cleanup)
         self.base = Path(temporary.name).resolve()

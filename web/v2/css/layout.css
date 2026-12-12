@@ -169,6 +169,7 @@
 
 .auth-shell {
   min-height: 100vh;
+  min-height: 100dvh;
   display: flex;
   flex-direction: column;
 }
@@ -564,12 +565,33 @@
   animation: studio-pulse 1.2s ease-in-out infinite;
 }
 
+.agent-status-dot.warn {
+  background: var(--status-warn);
+  box-shadow: 0 0 6px var(--status-warn);
+}
+
+.agent-status-dot.failed {
+  background: var(--status-danger);
+  box-shadow: 0 0 8px var(--status-danger);
+}
+
+.agent-status-dot.standby {
+  background: transparent;
+  border: 1.5px solid var(--ink-muted);
+}
+
+.agent-status-dot.human {
+  background: var(--ink-secondary);
+  opacity: 0.65;
+}
+
 /* ==========================================================================
    Room 3-Column Studio Workspace
    ========================================================================== */
 
 .room-shell {
   height: 100vh;
+  height: 100dvh;
   display: flex;
   flex-direction: column;
   overflow: hidden;

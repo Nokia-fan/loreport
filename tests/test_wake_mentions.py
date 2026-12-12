@@ -96,6 +96,7 @@ class WakeMentionTests(unittest.TestCase):
 
     def test_human_mention_replaces_free_work_before_first_bridge_poll(self):
         bot = self.seat("Echo", wake="free")
+        lease = self.connect(bot)
         self.act("room.settings", publicLimit=1)
         self.send("ordinary chatter")
         with self.db.transaction() as con:
@@ -104,7 +105,6 @@ class WakeMentionTests(unittest.TestCase):
             self.assertEqual(old["wakeReason"], "free")
 
         event = self.send("@Echo 请回答这条")
-        lease = self.connect(bot)
         job = self.assert_wake(lease, "mention", event)
         self.assertNotEqual(job["id"], old["id"])
         self.assertEqual(job["text"], "@Echo 请回答这条")
@@ -116,6 +116,7 @@ class WakeMentionTests(unittest.TestCase):
 
     def test_human_mention_replaces_unconsumed_dm_in_another_thread(self):
         bot = self.seat("Echo")
+        lease = self.connect(bot)
         old_channel, new_channel = self.thread(bot), self.thread(bot)
         self.act("room.settings", privateLimit=1)
         self.send("ordinary private message", old_channel)
@@ -125,7 +126,6 @@ class WakeMentionTests(unittest.TestCase):
             self.assertEqual(old["wakeReason"], "direct")
 
         event = self.send("@Echo respond here", new_channel)
-        lease = self.connect(bot)
         job = self.assert_wake(lease, "mention", event, channel=new_channel)
         self.assertEqual(job["text"], "@Echo respond here")
         with self.assertRaises(HTTPError) as rejected:

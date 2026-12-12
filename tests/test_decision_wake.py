@@ -129,7 +129,7 @@ class DecisionWakeTests(unittest.TestCase):
             (unit, "hidden", True),
             (player, "wake", "manual"),
             (player, "status", "standby"),
-            (player, "role", "kp"),
+            (player, "role", "observer"),
             (room["settings"], "frozen", True),
         ):
             with self.subTest(key=key):

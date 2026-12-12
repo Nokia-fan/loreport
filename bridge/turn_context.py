@@ -114,11 +114,13 @@ def _matches_source(entry, field, event):
         return False
     if "fingerprint" in source and not client.matches_fingerprint(entry, event):
         return False
-    return field != "public_memories" or (
-        event.get("channel") in ("ic", "ooc")
-        and isinstance(event.get("text"), str)
-        and entry["text"] == event["text"][:500]
-    )
+    if field == "public_memories":
+        return (
+            event.get("channel") in ("ic", "ooc")
+            and isinstance(event.get("text"), str)
+            and entry["text"] == event["text"][:500]
+        )
+    return True
 
 
 def verified_sources(context, full):
@@ -151,11 +153,23 @@ def verified_sources(context, full):
     return sources
 
 
-def _notebook(book, field, snapshot, visible, trigger, detail, verified):
+def _notebook(
+    book,
+    field,
+    snapshot,
+    visible,
+    trigger,
+    detail,
+    verified,
+    *,
+    notes_limit=None,
+    entries_limit=None,
+    entries_budget=None,
+):
     """Keep authored notes and only sourced facts with a compatible audience."""
     result = {}
     if isinstance(book.get("notes"), str):
-        limit = 8192 if detail else 600
+        limit = notes_limit if notes_limit is not None else (8192 if detail else 600)
         notes = book["notes"]
         result["notes"] = notes[:limit]
         if len(notes) > limit:
@@ -163,7 +177,14 @@ def _notebook(book, field, snapshot, visible, trigger, detail, verified):
     if field not in book:
         return result
     selected = []
-    remaining = 16000 if detail else 2000
+    remaining = (
+        entries_budget
+        if entries_budget is not None
+        else (16000 if detail else 2000)
+    )
+    max_entries = (
+        entries_limit if entries_limit is not None else (20 if detail else 4)
+    )
     for entry in reversed(book[field] if isinstance(book[field], list) else []):
         if not isinstance(entry, dict) or not isinstance(entry.get("text"), str):
             continue
@@ -171,7 +192,7 @@ def _notebook(book, field, snapshot, visible, trigger, detail, verified):
         if not isinstance(source, dict) or source.get("event") is None:
             continue
         if source.get("room", snapshot.get("id")) != snapshot.get("id"):
-            # The shared notebook stores the verified public event, never model prose.
+            # Only public memories from other rooms may cross campaign boundaries.
             if (
                 field != "public_memories"
                 or not source.get("room")
@@ -191,33 +212,28 @@ def _notebook(book, field, snapshot, visible, trigger, detail, verified):
                 continue
         item = {
             "text": entry["text"],
-            "source": wake._fields(source, ("room", "event", "channel")),
+            "source": wake._fields(source, ("room", "roomName", "event", "channel")),
         }
         size = len(wake._encode(item))
         if size <= remaining:
             selected.append(item)
             remaining -= size
-        if len(selected) == (20 if detail else 4):
+        if len(selected) == max_entries:
             break
     result[field] = list(reversed(selected))
     return result
 
 
-def _roll_visible(roll, audience):
-    recipients = roll.get("audience")
-    return ("audience" in roll and recipients is None) or (
-        audience is not None
-        and isinstance(recipients, list)
-        and audience.issubset(recipients)
-    )
+def _roll_visible(roll, audience, *, me=None, seat=None):
+    return wake._roll_visible(roll, audience, me=me, seat=seat)
 
 
-def _receipts(receipts, game, audience, detail):
+def _receipts(receipts, game, audience, detail, *, me=None, seat=None):
     """Retain each disposition; disclose roll values only to a proven audience."""
     rolls = {
         r["id"]
         for r in game.get("rolls", [])
-        if "id" in r and _roll_visible(r, audience)
+        if "id" in r and _roll_visible(r, audience, me=me, seat=seat)
     }
     selected = []
     budget = 65536 if detail else 16384
@@ -245,7 +261,8 @@ def _receipts(receipts, game, audience, detail):
     return selected
 
 
-def _game(game, seat, detail, audience):
+def _game(game, seat, detail, audience, *, me=None):
+    combat_gm = wake._has_perm(me, "combat")
     result = wake._fields(
         game, ("mode", "round", "current", "ended", "collecting", "reaction", "proxy")
     )
@@ -254,9 +271,9 @@ def _game(game, seat, detail, audience):
             unit, ("id", "seat", "controller", "name", "score", "active", "hidden")
         )
         for unit in game.get("initiative", [])
-        if not unit.get("hidden")
+        if combat_gm or not unit.get("hidden")
     ]
-    if any(
+    if not combat_gm and any(
         u.get("hidden") and u.get("id") == game.get("current")
         for u in game.get("initiative", [])
     ):
@@ -264,8 +281,11 @@ def _game(game, seat, detail, audience):
         result.pop("proxy", None)
     result["cards"] = []
     remaining = 48000 if detail else 8000
+    cards_gm = wake._has_perm(me, "cards", "npc")
     # Keep battle status and resource shortcuts ahead of large archives.
     for card in sorted(game.get("cards", []), key=lambda c: c.get("seat") != seat):
+        if card.get("hidden") and not cards_gm:
+            continue
         row = wake._fields(
             card, ("id", "seat", "name", "npc", "hp", "hpMax", "condition")
         )
@@ -285,18 +305,41 @@ def _game(game, seat, detail, audience):
                 row.setdefault("omitted", []).append(field)
         result["cards"].append(row)
     if detail:
-        for name in ("macros", "requests"):
-            if name in game and len(wake._encode(game[name])) <= 16000:
-                result[name] = game[name]
+        if "macros" in game and len(wake._encode(game["macros"])) <= 16000:
+            result["macros"] = game["macros"]
+        if isinstance(game.get("requests"), list):
+            if len(wake._encode(game["requests"])) <= 16000:
+                result["requests"] = game["requests"]
+            else:
+                relevant = wake._select_requests(
+                    game["requests"], me, seat, limit=50, budget=16000
+                )
+                if relevant:
+                    result["requests"] = relevant
+    elif isinstance(game.get("requests"), list):
+        relevant = wake._select_requests(
+            game["requests"], me, seat, limit=10, budget=4000
+        )
+        if relevant:
+            result["requests"] = relevant
     result["rolls"] = [
         wake._fields(roll, ("id", "seat", "label", "expression", "total", "result"))
         for roll in game.get("rolls", [])
-        if _roll_visible(roll, audience)
+        if _roll_visible(roll, audience, me=me, seat=seat)
     ][-(12 if detail else 3) :]
     return result
 
 
-def background(context, job, *, detail=False, include_notes=True):
+def background(
+    context,
+    job,
+    *,
+    detail=False,
+    include_notes=True,
+    notes_limit=None,
+    entries_limit=None,
+    entries_budget=None,
+):
     """The only model-facing projection of master identity and long-term notes."""
     snapshot = context.get("snapshot", {})
     channel, audience = _scope(job, snapshot)
@@ -339,7 +382,16 @@ def background(context, job, *, detail=False, include_notes=True):
     for name, field in NOTEBOOKS:
         if include_notes and isinstance(context.get(name), dict):
             compact[name] = _notebook(
-                context[name], field, snapshot, visible, trigger, detail, verified
+                context[name],
+                field,
+                snapshot,
+                visible,
+                trigger,
+                detail,
+                verified,
+                notes_limit=notes_limit,
+                entries_limit=entries_limit,
+                entries_budget=entries_budget,
             )
     return compact
 
@@ -405,19 +457,37 @@ def project(turn, args, *, local_documents=False):
             for thread in snapshot["threads"]
             if thread.get("id") == channel[3:]
         ]
+    me = snapshot.get("me") if isinstance(snapshot.get("me"), dict) else None
+    my_seat = job.get("seat") or (me.get("id") if me else None)
     if "game" in snapshot:
-        view["game"] = _game(snapshot["game"], job.get("seat"), detail, audience)
+        view["game"] = _game(
+            snapshot["game"], my_seat, detail, audience, me=me
+        )
     if "action_receipts" in job:
         job["action_receipts"] = _receipts(
-            job["action_receipts"], snapshot.get("game", {}), audience, detail
+            job["action_receipts"],
+            snapshot.get("game", {}),
+            audience,
+            detail,
+            me=me,
+            seat=my_seat,
         )
-    scenes = snapshot.get("scenes", {})
-    for scene in scenes.get("items", []):
-        if scene.get("id") == scenes.get("active") and scene.get("visibility") == "all":
-            view["scene"] = wake._fields(
-                scene, ("id", "name", "kind", "grid", "grid_size", "scale", "unit")
-            )
-            break
+    scene = wake._project_scene(
+        snapshot.get("scenes"), me, budget=16000 if detail else 6000
+    )
+    if scene:
+        view["scene"] = scene
+    modules = wake._project_modules(
+        snapshot.get("modules"),
+        me,
+        budget=24000 if detail else 8000,
+        text_limit=4000 if detail else 1200,
+    )
+    if modules:
+        view["modules"] = modules
+    aliases = wake._project_npc_aliases(snapshot.get("npcAliases"), me)
+    if aliases:
+        view["npcAliases"] = aliases
 
     recent = []
     remaining = 96000 if history > DEFAULT_HISTORY else 24000
