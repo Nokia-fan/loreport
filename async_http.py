@@ -38,9 +38,10 @@ class Response:
 
 
 class RequestRejected(Exception):
-    def __init__(self, status, message):
+    def __init__(self, status, message, *, head=False):
         super().__init__(message)
         self.status = status
+        self.head = head
 
 
 class SocketInput:
@@ -248,7 +249,9 @@ class AsyncHTTPServer:
                     )
                     return
                 except RequestRejected as exc:
-                    await self._reject(conn, sock, exc.status, str(exc))
+                    await self._reject(
+                        conn, sock, exc.status, str(exc), head=exc.head
+                    )
                     return
                 if request is None:
                     return
@@ -275,78 +278,89 @@ class AsyncHTTPServer:
         headers = Message()
         body = bytearray()
         got_request = False
+        is_head = False
         header_deadline = loop.time() + IO_TIMEOUT
         body_deadline = None
-        while True:
-            event = conn.next_event()
-            if event is h11.NEED_DATA:
-                now = loop.time()
-                if not got_request:
-                    remaining = header_deadline - now
-                else:
-                    remaining = min(IO_TIMEOUT, body_deadline - now)
-                if remaining <= 0:
-                    raise TimeoutError()
-                async with asyncio.timeout(remaining):
-                    conn.receive_data(await stream.read())
-            elif isinstance(event, h11.Request):
-                got_request = True
-                body_deadline = loop.time() + BODY_TIMEOUT
-                if len(event.target) > 8192 or not event.target.isascii():
-                    raise RequestRejected(400, "HTTP 请求路径无效")
-                for name, value in event.headers:
-                    headers[name.decode("ascii")] = value.decode("latin-1")
-                te_headers = headers.get_all("Transfer-Encoding", [])
-                cl_headers = headers.get_all("Content-Length", [])
-                if te_headers:
-                    if cl_headers:
-                        raise RequestRejected(400, "请求大小无效")
-                    encodings = [
-                        part.strip().lower()
-                        for header in te_headers
-                        for part in header.split(",")
-                        if part.strip()
-                    ]
-                    if encodings != ["chunked"]:
-                        raise RequestRejected(400, "请求大小无效")
-                elif cl_headers:
-                    try:
-                        content_length = int(cl_headers[0])
-                    except ValueError as exc:
-                        raise RequestRejected(400, "请求大小无效") from exc
-                    if content_length < 0 or content_length > MAX_REQUEST_BODY:
-                        raise RequestRejected(400, "请求大小无效")
-                method = event.method.decode("ascii")
-                path = event.target.decode("ascii")
-                if conn.client_is_waiting_for_100_continue:
-                    async with asyncio.timeout(IO_TIMEOUT):
-                        await stream.loop.sock_sendall(
-                            stream.sock,
-                            conn.send(
-                                h11.InformationalResponse(status_code=100, headers=[])
-                            ),
-                        )
-            elif isinstance(event, h11.Data):
-                if len(body) + len(event.data) > MAX_REQUEST_BODY:
-                    raise RequestRejected(413, "请求体过大")
-                body.extend(event.data)
-            elif isinstance(event, h11.EndOfMessage):
-                return Request(
-                    method,
-                    path,
-                    headers,
-                    bytes(body),
-                    address,
-                    stream.watch,
-                )
-            elif isinstance(event, h11.ConnectionClosed):
-                return None
+        try:
+            while True:
+                event = conn.next_event()
+                if event is h11.NEED_DATA:
+                    now = loop.time()
+                    if not got_request:
+                        remaining = header_deadline - now
+                    else:
+                        remaining = min(IO_TIMEOUT, body_deadline - now)
+                    if remaining <= 0:
+                        raise TimeoutError()
+                    async with asyncio.timeout(remaining):
+                        conn.receive_data(await stream.read())
+                elif isinstance(event, h11.Request):
+                    got_request = True
+                    is_head = event.method == b"HEAD"
+                    body_deadline = loop.time() + BODY_TIMEOUT
+                    if len(event.target) > 8192 or not event.target.isascii():
+                        raise RequestRejected(400, "HTTP 请求路径无效", head=is_head)
+                    for name, value in event.headers:
+                        headers[name.decode("ascii")] = value.decode("latin-1")
+                    te_headers = headers.get_all("Transfer-Encoding", [])
+                    cl_headers = headers.get_all("Content-Length", [])
+                    if te_headers:
+                        if cl_headers:
+                            raise RequestRejected(400, "请求大小无效", head=is_head)
+                        encodings = [
+                            part.strip().lower()
+                            for header in te_headers
+                            for part in header.split(",")
+                            if part.strip()
+                        ]
+                        if encodings != ["chunked"]:
+                            raise RequestRejected(400, "请求大小无效", head=is_head)
+                    elif cl_headers:
+                        try:
+                            content_length = int(cl_headers[0])
+                        except ValueError as exc:
+                            raise RequestRejected(
+                                400, "请求大小无效", head=is_head
+                            ) from exc
+                        if content_length < 0 or content_length > MAX_REQUEST_BODY:
+                            raise RequestRejected(400, "请求大小无效", head=is_head)
+                    method = event.method.decode("ascii")
+                    path = event.target.decode("ascii")
+                    if conn.client_is_waiting_for_100_continue:
+                        async with asyncio.timeout(IO_TIMEOUT):
+                            await stream.loop.sock_sendall(
+                                stream.sock,
+                                conn.send(
+                                    h11.InformationalResponse(
+                                        status_code=100, headers=[]
+                                    )
+                                ),
+                            )
+                elif isinstance(event, h11.Data):
+                    if len(body) + len(event.data) > MAX_REQUEST_BODY:
+                        raise RequestRejected(413, "请求体过大", head=is_head)
+                    body.extend(event.data)
+                elif isinstance(event, h11.EndOfMessage):
+                    return Request(
+                        method,
+                        path,
+                        headers,
+                        bytes(body),
+                        address,
+                        stream.watch,
+                    )
+                elif isinstance(event, h11.ConnectionClosed):
+                    return None
+        except h11.RemoteProtocolError as exc:
+            raise RequestRejected(
+                exc.error_status_hint, "HTTP 请求格式无效", head=is_head
+            ) from exc
 
-    async def _reject(self, conn, sock, status, message):
+    async def _reject(self, conn, sock, status, message, *, head=False):
         response = self.error_response(status, {"error": message})
         response.headers.append(("Connection", "close"))
         async with asyncio.timeout(IO_TIMEOUT):
-            await self._send(conn, sock, response)
+            await self._send(conn, sock, response, head=head)
 
     @staticmethod
     async def _send(conn, sock, response, *, head=False):

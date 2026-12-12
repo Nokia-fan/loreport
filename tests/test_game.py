@@ -627,10 +627,10 @@ class GameTests(unittest.TestCase):
                     "roll",
                     {"system": "dnd", "expression": "1d20", "modifier": "bad", "advantage": "normal"},
                 )
-        # An explicit expression already specifies every die and modifier.
+        # Non-d20 expressions still evaluate their own dice and apply any explicit modifier.
         with patch("game.secrets.randbelow", return_value=1):
             damage = self.act(self.a, "roll", {"system": "dnd", "expression": "2d6+3", "modifier": 5})
-        self.assertEqual(damage["total"], 7)
+        self.assertEqual((damage["expression"], damage["total"]), ("2d6+3+5", 12))
 
     def test_dnd_card_check_uses_authoritative_modifier_and_returns_visible_receipt(
         self,

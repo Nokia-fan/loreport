@@ -83,6 +83,17 @@ def _visibility(room, value):
     return list(dict.fromkeys(value))
 
 
+def _existing_visibility(room, value):
+    if value == "all":
+        return "all"
+    if isinstance(value, list):
+        seats = room.get("seats", {})
+        return list(
+            dict.fromkeys(x for x in value if isinstance(x, str) and x in seats)
+        )
+    return "all"
+
+
 def _visible(item, seat):
     visibility = item.get("visibility", "all")
     return _manager(seat) or visibility == "all" or _seat_id(seat) in visibility
@@ -489,14 +500,22 @@ def _map_apply(room, seat, scene, action, data, emit):
             "status": _text(
                 data.get("status", token.get("status") if token else ""), 100
             ),
-            "visibility": _visibility(
-                room,
-                data.get("visibility", token.get("visibility") if token else "all"),
+            "visibility": (
+                _visibility(room, data["visibility"])
+                if "visibility" in data
+                else _existing_visibility(
+                    room, token.get("visibility") if token else "all"
+                )
             ),
         }
-        owner = data.get("seat", token.get("seat") if token else None)
-        if owner is not None and owner not in room.get("seats", {}):
-            raise ValueError("席位不存在")
+        if "seat" in data:
+            owner = data["seat"]
+            if owner is not None and owner not in room.get("seats", {}):
+                raise ValueError("席位不存在")
+        else:
+            owner = token.get("seat") if token else None
+            if owner is not None and owner not in room.get("seats", {}):
+                owner = None
         values["seat"] = owner
         initiative = data.get("initiative", token.get("initiative") if token else None)
         if initiative is not None and (
@@ -689,8 +708,10 @@ def _board_apply(room, seat, scene, action, data, emit):
             "link": link,
         }
         values["visibility"] = (
-            _visibility(
-                room, data.get("visibility", node["visibility"] if node else "all")
+            (
+                _visibility(room, data["visibility"])
+                if "visibility" in data
+                else _existing_visibility(room, node["visibility"] if node else "all")
             )
             if manager
             else [_seat_id(seat)]
@@ -717,8 +738,10 @@ def _board_apply(room, seat, scene, action, data, emit):
             "from": a["id"],
             "to": b["id"],
             "text": _text(data.get("text", edge["text"] if edge else ""), 200),
-            "visibility": _visibility(
-                room, data.get("visibility", edge["visibility"] if edge else "all")
+            "visibility": (
+                _visibility(room, data["visibility"])
+                if "visibility" in data
+                else _existing_visibility(room, edge["visibility"] if edge else "all")
             )
             if manager
             else [_seat_id(seat)],

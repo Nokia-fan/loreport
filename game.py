@@ -309,54 +309,128 @@ def _coc_roll(bonus):
     ]
 
 
-_ST_ENTRY = re.compile(
-    r"""
-    \s*[,，;；]?\s*
-    (?:
-        # 1) Explicit separator (:：=)
-        (?P<k1>(?:(?:\d+[^\W\d_]|[^\W\d_])[^\d\s,，;；:：=]*|(?:\d+[^\W\d_]|[^\W\d_])[^\s,，;；:：=]*\d+(?=\s*[:：=]))(?:\s+(?:(?:\d+[^\W\d_]|[^\W\d_])[^\d\s,，;；:：=]*|\d+(?=\s+[^\W\d_])))*)\s*[:：=]\s*(?P<v1>[+-]?\d+)
-        |
-        # 2a) Space-separated multi-word name (no trailing digits on intermediate words) + value
-        (?P<k2>(?:\d+[^\W\d_]|[^\W\d_])[^\d\s,，;；:：=+-]*(?:\s+(?:\d+[^\W\d_]|[^\W\d_])[^\d\s,，;；:：=+-]*)*)\s+(?P<v2>[+-]?\d+)(?![^\W\d_])
-        |
-        # 2b) Single-token name with trailing/internal digits + space + value (e.g. MK2 50)
-        (?P<k2b>(?:\d+[^\W\d_]|[^\W\d_])[^\s,，;；:：=+-]*)\s+(?P<v2b>[+-]?\d+)(?![^\W\d_])
-        |
-        # 3) Compact glued name + value (e.g. 力量60, 1环法术位3, HP12)
-        (?P<k3>(?:\d+[^\W\d_]|[^\W\d_])[^\d\s,，;；:：=+-]*?)(?P<v3>[+-]?\d+)
-    )
-    \s*[%％]?
-    """,
-    re.UNICODE | re.VERBOSE,
+_ST_TOKEN = re.compile(
+    r"(?P<sep>[,，;；])|(?P<assign>[:：=])|(?P<pct>[%％])|(?P<chunk>[^\s,，;；:：=%％]+)",
+    re.UNICODE,
+)
+_ST_INT = re.compile(r"[+-]?\d+")
+_ST_LEAD_INT = re.compile(r"([+-]?\d+)(.*)")
+_ST_KEY_WORD = re.compile(
+    r"(?:\d+[^\W\d_]|[^\W\d_])(?:[^\d\s,，;；:：=%％+-]|[+-](?=[^\d\s,，;；:：=%％+-]))*",
+    re.UNICODE,
+)
+_ST_SINGLE_KEY = re.compile(
+    r"(?:\d+[^\W\d_]|[^\W\d_])(?:[^\s,，;；:：=%％+-]|[+-](?=[^\s,，;；:：=%％+-]))*",
+    re.UNICODE,
+)
+_ST_GLUED_PART = re.compile(
+    r"(?P<k>(?:\d+[^\W\d_]|[^\W\d_])(?:[^\d\s,，;；:：=%％+-]|[+-](?=[^\d\s,，;；:：=%％+-]))*)(?P<v>[+-]?\d+)",
+    re.UNICODE,
 )
 
 
 def _parse_st(text):
     text = _text(text, "录卡指令", 4000)
     text = re.sub(r"^\.st\s*", "", text, flags=re.I)
+    tokens = [(m.lastgroup, m.group()) for m in _ST_TOKEN.finditer(text)]
     result = []
-    pos = 0
-    while pos < len(text):
-        match = _ST_ENTRY.match(text, pos)
-        if not match:
-            if not text[pos:].strip():
-                break
-            raise ValueError("录卡格式错误，请使用 .st 力量60敏捷50 HP12")
-        raw_key = (
-            match.group("k1")
-            or match.group("k2")
-            or match.group("k2b")
-            or match.group("k3")
-        )
-        raw_val = (
-            match.group("v1")
-            or match.group("v2")
-            or match.group("v2b")
-            or match.group("v3")
-        )
-        key = re.sub(r"\s+", " ", raw_key.strip())
-        result.append((key, _num(int(raw_val))))
-        pos = match.end()
+    i = 0
+    n = len(tokens)
+    bad = "录卡格式错误，请使用 .st 力量60敏捷50 HP12"
+
+    def consume_assigned(key, idx):
+        if idx >= n or tokens[idx][0] != "chunk":
+            raise ValueError(bad)
+        m = _ST_LEAD_INT.fullmatch(tokens[idx][1])
+        if not m:
+            raise ValueError(bad)
+        result.append((key, _num(int(m.group(1)))))
+        rest = m.group(2)
+        if rest:
+            tokens[idx] = ("chunk", rest)
+            return idx
+        nxt = idx + 1
+        if nxt < n and tokens[nxt][0] == "pct":
+            nxt += 1
+        return nxt
+
+    while i < n:
+        if tokens[i][0] == "sep":
+            i += 1
+            if i >= n or tokens[i][0] == "sep":
+                raise ValueError(bad)
+        kind, tok = tokens[i]
+        if kind != "chunk":
+            raise ValueError(bad)
+        if _ST_KEY_WORD.fullmatch(tok):
+            words = [tok]
+            j = i + 1
+            while (
+                j < n
+                and tokens[j][0] == "chunk"
+                and _ST_KEY_WORD.fullmatch(tokens[j][1])
+            ):
+                words.append(tokens[j][1])
+                j += 1
+            if j < n and tokens[j][0] == "assign":
+                i = consume_assigned(" ".join(words), j + 1)
+                continue
+            if (
+                j < n
+                and tokens[j][0] == "chunk"
+                and _ST_INT.fullmatch(tokens[j][1])
+            ):
+                if (
+                    j + 1 < n
+                    and tokens[j + 1][0] == "assign"
+                    and tokens[j][1].isdigit()
+                ):
+                    words.append(tokens[j][1])
+                    i = consume_assigned(" ".join(words), j + 2)
+                    continue
+                result.append((" ".join(words), _num(int(tokens[j][1]))))
+                i = j + 1
+                if i < n and tokens[i][0] == "pct":
+                    i += 1
+                continue
+            if (
+                j + 1 < n
+                and tokens[j][0] == "chunk"
+                and tokens[j + 1][0] == "assign"
+                and _ST_SINGLE_KEY.fullmatch(tokens[j][1])
+            ):
+                words.append(tokens[j][1])
+                i = consume_assigned(" ".join(words), j + 2)
+                continue
+            raise ValueError(bad)
+        if (
+            i + 1 < n
+            and tokens[i + 1][0] == "assign"
+            and _ST_SINGLE_KEY.fullmatch(tok)
+        ):
+            i = consume_assigned(tok, i + 2)
+            continue
+        if (
+            i + 1 < n
+            and tokens[i + 1][0] == "chunk"
+            and _ST_INT.fullmatch(tokens[i + 1][1])
+            and _ST_SINGLE_KEY.fullmatch(tok)
+        ):
+            result.append((tok, _num(int(tokens[i + 1][1]))))
+            i += 2
+            if i < n and tokens[i][0] == "pct":
+                i += 1
+            continue
+        pos = 0
+        while pos < len(tok):
+            m = _ST_GLUED_PART.match(tok, pos)
+            if not m:
+                raise ValueError(bad)
+            result.append((m.group("k"), _num(int(m.group("v")))))
+            pos = m.end()
+        i += 1
+        if i < n and tokens[i][0] == "pct":
+            i += 1
     if not result or len(result) > 100 or any(len(key) > 80 for key, _ in result):
         raise ValueError("录卡需要 1 至 100 个数值")
     if len({key for key, _ in result}) != len(result):
@@ -734,6 +808,10 @@ def _validate_change(card, change):
             raise ValueError("资源数值名称无效")
     elif kind == "status":
         _status(change)
+    elif kind == "card_rename":
+        _text(change.get("name"), "角色名", 100)
+    elif kind == "card_delete":
+        pass
     else:
         raise ValueError("未知变更类型")
 
@@ -758,7 +836,7 @@ def _consume_item(lines, item):
     raise ValueError("背包中没有该物品")
 
 
-def _change(room, game, card, actor, change, emit):
+def _change(room, game, card, actor, change, emit, *, exclude_request_id=None):
     kind = change.get("kind")
     if kind == "core":
         key = _text(change.get("key"), "数值名称", 80)
@@ -883,6 +961,46 @@ def _change(room, game, card, actor, change, emit):
         note = name + (
             " 已移除" if change.get("remove") else f"（{rounds or '持续'}轮）"
         )
+    elif kind == "card_rename":
+        new_name = _text(change.get("name"), "角色名", 100)
+        old_name = card["name"]
+        card["name"] = new_name
+        _record(
+            room,
+            game,
+            card,
+            actor,
+            f"角色改名：{old_name} → {new_name}",
+            {"kind": "card_rename", "from": old_name, "to": new_name},
+            emit,
+        )
+        return
+    elif kind == "card_delete":
+        cid = card["id"]
+        name = card["name"]
+        del game["cards"][cid]
+        game["requests"] = [
+            r
+            for r in game["requests"]
+            if not (
+                r["card"] == cid
+                and r["status"] == "pending"
+                and r["id"] != exclude_request_id
+            )
+        ]
+        for unit in game["initiative"]:
+            if unit.get("card") == cid:
+                unit["card"] = None
+        _record(
+            room,
+            game,
+            card,
+            actor,
+            f"删除角色卡：{name}",
+            {"kind": "card_delete", "name": name},
+            emit,
+        )
+        return
     else:
         raise ValueError("未知变更类型")
     _record(room, game, card, actor, note, copy.deepcopy(change), emit)
@@ -1093,6 +1211,15 @@ def apply(room, seat, op, data, emit):
                 dnd_chat_detail = (values, chosen, modifier, advantage)
             else:
                 total, detail = _dice(expr)
+                raw_modifier = data.get("modifier")
+                if raw_modifier not in (None, "") and not (
+                    isinstance(raw_modifier, str) and not raw_modifier.strip()
+                ):
+                    extra_mod = _num(raw_modifier, "检定修正")
+                    if extra_mod != 0:
+                        total += extra_mod
+                        detail.append({"modifier": extra_mod})
+                        expr = f"{expr.strip()}{extra_mod:+d}"
                 if (
                     len(detail) >= 1
                     and detail[0].get("dice") in ("1d20", "d20")
@@ -1609,35 +1736,44 @@ def apply(room, seat, op, data, emit):
         if not _read_card(seat, card):
             raise PermissionError("无权修改角色卡")
         new_name = _text(data.get("name"), "角色名", 100)
-        old_name = card["name"]
-        card["name"] = new_name
-        _record(
-            room,
-            g,
-            card,
-            seat,
-            f"角色改名：{old_name} → {new_name}",
-            {"kind": "card_rename", "from": old_name, "to": new_name},
-            emit,
-        )
+        change = {"kind": "card_rename", "name": new_name}
+        _validate_change(card, change)
+        if not _gm(seat, "cards") and room.get("settings", {}).get(
+            "cardApproval", False
+        ):
+            request = {
+                "id": _id(),
+                "card": card["id"],
+                "seat": sid,
+                "change": change,
+                "status": "pending",
+            }
+            _enqueue_requests(g, [request])
+            emit("角色卡改名待审核", _audience(room, sid))
+            return {"status": "pending", "pending": True, "requestId": request["id"]}
+        _change(room, g, card, seat, change, emit)
         return {"card": card["id"], "name": new_name}
     elif op == "game.card_delete":
         card = _card(g, data.get("card", sid))
         if not _read_card(seat, card):
             raise PermissionError("无权删除角色卡")
+        change = {"kind": "card_delete"}
+        _validate_change(card, change)
+        if not _gm(seat, "cards") and room.get("settings", {}).get(
+            "cardApproval", False
+        ):
+            request = {
+                "id": _id(),
+                "card": card["id"],
+                "seat": sid,
+                "change": change,
+                "status": "pending",
+            }
+            _enqueue_requests(g, [request])
+            emit("角色卡删除待审核", _audience(room, sid))
+            return {"status": "pending", "pending": True, "requestId": request["id"]}
         cid = card["id"]
-        name = card["name"]
-        owner_seat = card.get("seat")
-        del g["cards"][cid]
-        g["requests"] = [
-            r
-            for r in g["requests"]
-            if not (r["card"] == cid and r["status"] == "pending")
-        ]
-        for unit in g["initiative"]:
-            if unit.get("card") == cid:
-                unit["card"] = None
-        emit(f"角色卡已删除：{name}", _audience(room, owner_seat))
+        _change(room, g, card, seat, change, emit)
         return {"deleted": cid}
     elif op == "game.card_visibility":
         _require_gm(seat, "cards")
@@ -1728,6 +1864,7 @@ def apply(room, seat, op, data, emit):
                             seat,
                             req["change"],
                             None,
+                            exclude_request_id=req["id"],
                         )
                     except (ValueError, PermissionError) as exc:
                         failed.append({"id": req["id"], "error": str(exc)})
@@ -1751,7 +1888,15 @@ def apply(room, seat, op, data, emit):
         if not request or request["status"] != "pending":
             raise ValueError("申请不存在或已处理")
         if approve:
-            _change(room, g, _card(g, request["card"]), seat, request["change"], emit)
+            _change(
+                room,
+                g,
+                _card(g, request["card"]),
+                seat,
+                request["change"],
+                emit,
+                exclude_request_id=request["id"],
+            )
         request["status"] = "approved" if approve else "rejected"
         emit(
             "角色卡申请已" + ("通过" if approve else "拒绝"),
@@ -1855,6 +2000,8 @@ def project(room, seat):
             "npc": card["npc"],
             "appearance": card.get("appearance", ""),
         }
+        if card.get("npc"):
+            result["public"] = bool(card.get("public", False))
         if _read_card(seat, card):
             result.update(
                 core=copy.deepcopy(card["core"]),
@@ -1908,6 +2055,7 @@ def project(room, seat):
                 "appearance": "更新公开外貌",
                 "archive": "修改档案",
                 "archive_sync": "同步档案",
+                "card_delete": "删除角色卡",
                 "card_rename": "角色改名",
                 "core": "修改数值",
                 "import": "导入角色卡",

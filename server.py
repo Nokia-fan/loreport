@@ -103,13 +103,14 @@ def parse_trusted_proxies(value):
     return tuple(networks)
 
 
-def _origin_matches_host(origin, host):
+def _origin_matches_host(origin, host, *, secure_cookie=False):
     if not host or any(ch in host for ch in "/?#@ \t\r\n"):
         return False
     try:
         parsed = urlsplit(origin)
+        allowed_schemes = ("https",) if secure_cookie else ("http", "https")
         if (
-            parsed.scheme not in ("http", "https")
+            parsed.scheme not in allowed_schemes
             or not parsed.hostname
             or parsed.username is not None
             or parsed.password is not None
@@ -886,7 +887,11 @@ class Handler:
         if not 2 <= length <= MAX_REQUEST_BODY:
             raise ValueError("请求大小无效")
         origin = self.headers.get("Origin")
-        if origin and not _origin_matches_host(origin, self.headers.get("Host")):
+        if origin and not _origin_matches_host(
+            origin,
+            self.headers.get("Host"),
+            secure_cookie=self.server.secure_cookie,
+        ):
             raise PermissionError("来源不匹配")
         data = json.loads(self.request.body)
         if not isinstance(data, dict):

@@ -411,10 +411,11 @@ def visible(room, seat, event):
         return True
     if channel.startswith("dm/") and not acl:
         thread = room.get("threads", {}).get(channel[3:])
+        members = thread.get("members", ()) if thread else ()
         if (
-            thread
-            and set(thread.get("members", ())).issubset(audience)
-            and seat["id"] not in thread.get("members", ())
+            members
+            and set(members).issubset(audience)
+            and seat["id"] not in members
             and can(seat, "secrets")
         ):
             return True
@@ -1262,17 +1263,64 @@ class Commands:
         for thread in r.get("threads", {}).values():
             if sid in thread.get("members", []):
                 thread["members"] = [m for m in thread["members"] if m != sid]
+
+        def _strip_seat(vis):
+            return [m for m in vis if m != sid] if isinstance(vis, list) else vis
+
+        for scene in r.get("scenes", {}).get("items", []):
+            if isinstance(scene.get("visibility"), list):
+                scene["visibility"] = _strip_seat(scene["visibility"])
+            for token in scene.get("tokens", []):
+                if token.get("seat") == sid:
+                    token["seat"] = None
+                if isinstance(token.get("visibility"), list):
+                    token["visibility"] = _strip_seat(token["visibility"])
+            for collection in ("marks", "nodes", "edges"):
+                for item in scene.get(collection, []):
+                    if isinstance(item.get("visibility"), list):
+                        item["visibility"] = _strip_seat(item["visibility"])
+            if isinstance(scene.get("explored"), dict):
+                scene["explored"].pop(sid, None)
+            if isinstance(scene.get("proposals"), list):
+                scene["proposals"] = [
+                    p for p in scene["proposals"] if p.get("seat") != sid
+                ]
+
+        combat_dirty = False
         if "game" in r:
             g = r["game"]
             if (g.get("reaction") or {}).get("seat") == sid:
                 g["reaction"] = None
+                combat_dirty = True
             if (g.get("proxy") or {}).get("seat") == sid:
                 g["proxy"] = None
+                combat_dirty = True
+            if g.get("current") == sid:
+                combat_dirty = True
             for unit in g.get("initiative", []):
                 if unit.get("seat") == sid:
                     unit["seat"] = None
+                    combat_dirty = True
                 if unit.get("controller") == sid:
                     unit["controller"] = None
+                    combat_dirty = True
+            for card in g.get("cards", {}).values():
+                shares = card.get("shares")
+                if isinstance(shares, dict):
+                    for key, recipients in list(shares.items()):
+                        if isinstance(recipients, list) and sid in recipients:
+                            shares[key] = [m for m in recipients if m != sid]
+            if isinstance(g.get("requests"), list):
+                g["requests"] = [
+                    req
+                    for req in g["requests"]
+                    if not (
+                        req.get("status") == "pending"
+                        and (req.get("by") == sid or req.get("seat") == sid)
+                    )
+                ]
+        if combat_dirty:
+            scheduler.combat_changed(r)
 
     def membership(self, op, d):
         r, s = self.room, self.seat

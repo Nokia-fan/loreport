@@ -8,6 +8,7 @@ import os
 import socket
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -253,6 +254,115 @@ class HTTPAndProxyAuditTests(unittest.TestCase):
             headers={
                 "Content-Type": "application/json",
                 "Host": "EXAMPLE.COM:443",
+                "Origin": "https://example.com",
+            },
+        )
+        with conn.getresponse() as resp:
+            self.assertEqual(resp.status, 200)
+            resp.read()
+
+    def test_head_reject_returns_400_and_413_with_empty_body(self):
+        svc = self._start()
+        host, port = svc.server_address
+
+        def send_raw(raw_bytes):
+            with socket.create_connection((host, port), timeout=3) as sock:
+                sock.sendall(raw_bytes)
+                with sock.makefile("rb") as reader:
+                    status_line = reader.readline().decode("latin-1")
+                    self.assertTrue(status_line.startswith("HTTP/1.1 "), status_line)
+                    code = int(status_line.split()[1])
+                    hdrs = http.client.parse_headers(reader)
+                    body = reader.read()
+                    return code, hdrs, body
+
+        # 1. Oversize URI on HEAD -> 400 with 0-byte body (not h11 LocalProtocolError drop).
+        long_path = "/" + "a" * 9000
+        code, hdrs, body = send_raw(
+            f"HEAD {long_path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n".encode(
+                "ascii"
+            )
+        )
+        self.assertEqual(code, 400)
+        self.assertEqual(body, b"")
+
+        # 2. Invalid/oversize Content-Length on HEAD -> 400 with 0-byte body.
+        code2, _, body2 = send_raw(
+            (
+                f"HEAD / HTTP/1.1\r\nHost: {host}:{port}\r\n"
+                f"Content-Length: 999999999\r\nConnection: close\r\n\r\n"
+            ).encode("ascii")
+        )
+        self.assertEqual(code2, 400)
+        self.assertEqual(body2, b"")
+
+        # 3. Oversize chunked body on HEAD -> 413 with 0-byte body.
+        with patch.object(async_http, "MAX_REQUEST_BODY", 32):
+            chunk = b"x" * 64
+            raw_chunked = (
+                f"HEAD / HTTP/1.1\r\nHost: {host}:{port}\r\n"
+                f"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                f"{len(chunk):x}\r\n"
+            ).encode("ascii") + chunk + b"\r\n0\r\n\r\n"
+            code3, _, body3 = send_raw(raw_chunked)
+            self.assertEqual(code3, 413)
+            self.assertEqual(body3, b"")
+
+    def test_secure_cookie_rejects_http_origin_with_403(self):
+        self.assertFalse(
+            server._origin_matches_host(
+                "http://example.com", "example.com", secure_cookie=True
+            )
+        )
+        self.assertFalse(
+            server._origin_matches_host(
+                "http://example.com:80", "example.com", secure_cookie=True
+            )
+        )
+        self.assertTrue(
+            server._origin_matches_host(
+                "https://example.com", "example.com", secure_cookie=True
+            )
+        )
+        self.assertTrue(
+            server._origin_matches_host(
+                "https://Example.COM:443", "example.com", secure_cookie=True
+            )
+        )
+        self.assertTrue(
+            server._origin_matches_host(
+                "http://example.com", "example.com", secure_cookie=False
+            )
+        )
+
+        svc = self._start(secure_cookie=True)
+        host, port = svc.server_address
+        conn = http.client.HTTPConnection(host, port, timeout=3)
+        self.addCleanup(conn.close)
+        payload = json.dumps(
+            {"name": "HttpsOriginUser", "password": "origin-password-1"}
+        ).encode()
+        conn.request(
+            "POST",
+            "/api/register",
+            body=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Host": "example.com",
+                "Origin": "http://example.com",
+            },
+        )
+        with conn.getresponse() as resp:
+            self.assertEqual(resp.status, 403)
+            resp.read()
+
+        conn.request(
+            "POST",
+            "/api/register",
+            body=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Host": "example.com",
                 "Origin": "https://example.com",
             },
         )
@@ -859,6 +969,22 @@ class SchedulerRoomAndAgentAuditTests(unittest.TestCase):
                     {"channel": ch, "audience": [bob_seat]},
                 )
             )
+            # Empty thread members list MUST NOT vacuously satisfy issubset!
+            state["threads"][ch[3:]]["members"] = []
+            self.assertFalse(
+                room.visible(
+                    state,
+                    kp_seat,
+                    {"channel": ch, "audience": []},
+                )
+            )
+            self.assertFalse(
+                room.visible(
+                    state,
+                    kp_seat,
+                    {"channel": ch, "audience": [bob_seat]},
+                )
+            )
 
     def test_mention_case_insensitive_card_name_and_human_ai_tie_break(self):
         # AI named "Alice" (same name as human player Alice!) + character card "Sherlock".
@@ -1025,6 +1151,267 @@ class SchedulerRoomAndAgentAuditTests(unittest.TestCase):
         with self.svc.app.db.transaction() as con:
             self.assertEqual(load_room(con, self.rid)["revision"], site_rev)
 
+    def test_remove_seat_cleans_scenes_cards_requests_and_combat_scheduler(self):
+        kp_seat = self.kp.api(f"/api/rooms/{self.rid}")["me"]["id"]
+        pl_seat = self.pl.api(f"/api/rooms/{self.rid}")["me"]["id"]
+        bot_seat, bot_lease = self._connect_legacy_ai(self.kp, "CombatBot")
+
+        # 1. Create map scene + token + explored + mark + move proposal for pl_seat.
+        self.kp.action(self.rid, "room.settings", {"map_move_approval": True, "cardApproval": True})
+        map_id = self.kp.action(
+            self.rid,
+            "scene.create",
+            {"kind": "map", "name": "Crypt", "visibility": [kp_seat, pl_seat]},
+        )["id"]
+        self.kp.action(
+            self.rid,
+            "scene.token",
+            {
+                "scene": map_id,
+                "name": "AliceToken",
+                "seat": pl_seat,
+                "x": 100,
+                "y": 100,
+                "sight": 50,
+                "visibility": [pl_seat],
+            },
+        )
+        map_view = self.kp.api(f"/api/rooms/{self.rid}")["scenes"]["items"][0]
+        token_id = map_view["tokens"][0]["id"]
+        self.kp.action(
+            self.rid,
+            "scene.mark",
+            {
+                "scene": map_id,
+                "x": 120,
+                "y": 120,
+                "text": "Clue",
+                "visibility": [pl_seat],
+            },
+        )
+        self.pl.action(
+            self.rid,
+            "scene.move",
+            {"scene": map_id, "id": token_id, "x": 150, "y": 150},
+        )
+
+        # 2. Create board scene + player notes + proposed edge (all have visibility=[pl_seat]).
+        board_id = self.kp.action(
+            self.rid,
+            "scene.create",
+            {"kind": "board", "name": "Evidence", "visibility": [kp_seat, pl_seat]},
+        )["id"]
+        self.pl.action(
+            self.rid,
+            "scene.node",
+            {"scene": board_id, "title": "Note A", "text": "suspect", "x": 100, "y": 100},
+        )
+        self.pl.action(
+            self.rid,
+            "scene.node",
+            {"scene": board_id, "title": "Note B", "text": "alibi", "x": 300, "y": 100},
+        )
+        board_view = next(
+            s
+            for s in self.kp.api(f"/api/rooms/{self.rid}")["scenes"]["items"]
+            if s["id"] == board_id
+        )
+        node_a_id, node_b_id = board_view["nodes"][0]["id"], board_view["nodes"][1]["id"]
+        self.pl.action(
+            self.rid,
+            "scene.edge",
+            {"scene": board_id, "from": node_a_id, "to": node_b_id, "text": "linked"},
+        )
+        board_view = next(
+            s
+            for s in self.kp.api(f"/api/rooms/{self.rid}")["scenes"]["items"]
+            if s["id"] == board_id
+        )
+        edge_id = board_view["edges"][0]["id"]
+
+        # 3. Card share with pl_seat + pending card request from pl_seat.
+        self.kp.action(self.rid, "game.card_create", {"name": "KP卡"})
+        self.kp.action(
+            self.rid,
+            "game.change",
+            {"card": kp_seat, "change": {"kind": "archive", "key": "线索", "value": "密室"}},
+        )
+        self.kp.action(
+            self.rid, "game.share", {"card": kp_seat, "key": "线索", "seats": [pl_seat]}
+        )
+        self.pl.action(self.rid, "game.card_create", {"name": "Alice卡"})
+        self.pl.action(
+            self.rid,
+            "game.change",
+            {"card": pl_seat, "change": {"kind": "core", "key": "HP", "value": 9}},
+        )
+
+        # 4. Combat state referencing pl_seat + active turn job on bot_seat.
+        self.kp.action(self.rid, "game.mode", {"mode": "combat"})
+        self.kp.action(
+            self.rid,
+            "game.unit",
+            {"id": "u-bot", "name": "BotUnit", "seat": bot_seat, "score": 20},
+        )
+        self.kp.action(
+            self.rid,
+            "game.unit",
+            {
+                "id": "u-pl",
+                "name": "AliceUnit",
+                "seat": pl_seat,
+                "controller": pl_seat,
+                "score": 10,
+            },
+        )
+        self.kp.action(self.rid, "game.next", {})
+        self.assertEqual(len(self.kp.api("/api/bridge/state", token=bot_lease)["jobs"]), 1)
+        self.kp.action(self.rid, "game.reaction", {"seat": pl_seat, "reason": "闪避"})
+        with self.svc.app.db.transaction() as con:
+            turn_before = load_room(con, self.rid).get("scheduler", {}).get("turn", 0)
+
+        # 5. Remove pl_seat -> cleans scenes, cards.shares, pending requests, and combat scheduler!
+        self.kp.action(self.rid, "seat.remove", {"seat": pl_seat})
+
+        with self.svc.app.db.transaction() as con:
+            st = load_room(con, self.rid)
+            m_scene = next(s for s in st["scenes"]["items"] if s["id"] == map_id)
+            b_scene = next(s for s in st["scenes"]["items"] if s["id"] == board_id)
+            self.assertNotIn(pl_seat, m_scene["visibility"])
+            self.assertIsNone(m_scene["tokens"][0]["seat"])
+            self.assertNotIn(pl_seat, m_scene["tokens"][0]["visibility"])
+            self.assertNotIn(pl_seat, m_scene["marks"][0]["visibility"])
+            self.assertNotIn(pl_seat, m_scene["explored"])
+            self.assertEqual(m_scene["proposals"], [])
+            self.assertNotIn(pl_seat, b_scene["visibility"])
+            self.assertNotIn(pl_seat, b_scene["nodes"][0]["visibility"])
+            self.assertNotIn(pl_seat, b_scene["edges"][0]["visibility"])
+            self.assertNotIn(pl_seat, st["game"]["cards"][kp_seat]["shares"]["线索"])
+            self.assertEqual(
+                [r for r in st["game"]["requests"] if r["status"] == "pending"], []
+            )
+            self.assertIsNone(st["game"]["reaction"])
+            u_pl = next(u for u in st["game"]["initiative"] if u["id"] == "u-pl")
+            self.assertIsNone(u_pl["seat"])
+            self.assertIsNone(u_pl["controller"])
+            self.assertGreater(st["scheduler"]["turn"], turn_before)
+
+        # 6. KP dragging removed player's whiteboard note, edge, and editing token all return 200!
+        self.assertEqual(
+            self.kp.action(
+                self.rid,
+                "scene.node",
+                {"scene": board_id, "id": node_a_id, "x": 220, "y": 180},
+            ),
+            {"ok": True},
+        )
+        self.assertEqual(
+            self.kp.action(
+                self.rid,
+                "scene.edge",
+                {"scene": board_id, "id": edge_id, "text": "confirmed"},
+            ),
+            {"ok": True},
+        )
+        self.assertEqual(
+            self.kp.action(
+                self.rid,
+                "scene.token",
+                {"scene": map_id, "id": token_id, "x": 260, "y": 240},
+            ),
+            {"ok": True},
+        )
+
+    def test_scheduler_releases_handoff_on_fail_job_and_expiry_without_recursion(self):
+        bot_seat, bot_lease = self._connect_legacy_ai(self.kp, "HandoffBot", role="pl")
+        kp_ai_seat, kp_ai_lease = self._connect_legacy_ai(self.kp, "RefereeBot", role="kp")
+
+        # Part A: Busy AI PL gets a combat turn handoff -> bridge.fail releases handoff!
+        ooc = self.kp.action(self.rid, "ai.wake", {"seat": bot_seat, "channel": "ooc"})
+        self.assertTrue(ooc["woken"])
+        self.kp.api(
+            "/api/bridge/action",
+            {"id": uid(), "op": "bridge.status", "data": {"status": "thinking"}},
+            token=bot_lease,
+        )
+        self.kp.action(self.rid, "game.mode", {"mode": "combat"})
+        self.kp.action(
+            self.rid,
+            "game.unit",
+            {"id": "u-hbot", "name": "HandoffBot", "seat": bot_seat, "score": 20},
+        )
+        self.kp.action(self.rid, "game.next", {})
+        # OOC job is still running and now carries the combat turn handoff.
+        jobs_before = self.kp.api("/api/bridge/state", token=bot_lease)["jobs"]
+        self.assertEqual([j["id"] for j in jobs_before], [ooc["job"]])
+
+        self.kp.api(
+            "/api/bridge/action",
+            {
+                "id": uid(),
+                "op": "bridge.fail",
+                "data": {"job": ooc["job"], "reason": "timeout", "stage": "generate"},
+            },
+            token=bot_lease,
+        )
+        jobs_after = self.kp.api("/api/bridge/state", token=bot_lease)["jobs"]
+        self.assertEqual(len(jobs_after), 1)
+        self.assertNotEqual(jobs_after[0]["id"], ooc["job"])
+        self.assertEqual(jobs_after[0]["channel"], "ic")
+        self.assertEqual(jobs_after[0]["wakeReason"], "turn")
+        self.assertEqual(jobs_after[0]["decision"], "combat")
+        # Persisted seat status was reset from thinking->online, while projected view shows
+        # thinking for the newly scheduled combat handoff job.
+        with self.svc.app.db.transaction() as con:
+            st_mid = load_room(con, self.rid)
+            self.assertEqual(st_mid["seats"][bot_seat]["status"], "online")
+        seat_view = next(
+            s for s in self.kp.api(f"/api/rooms/{self.rid}")["seats"] if s["id"] == bot_seat
+        )
+        self.assertEqual(seat_view["status"], "thinking")
+
+        # Part B: Busy AI KP gets a referee handoff -> expiring job in _clean releases handoff!
+        kp_ooc = self.kp.action(self.rid, "ai.wake", {"seat": kp_ai_seat, "channel": "ooc"})
+        self.assertTrue(kp_ooc["woken"])
+        self.kp.api(
+            "/api/bridge/action",
+            {"id": uid(), "op": "bridge.status", "data": {"status": "thinking"}},
+            token=kp_ai_lease,
+        )
+        self.kp.action(self.rid, "game.end_turn", {})
+
+        with self.svc.app.db.transaction() as con:
+            st = load_room(con, self.rid)
+            self.assertIn("handoff", st["scheduler"]["jobs"][kp_ooc["job"]])
+            # Expire the OOC job via wall/monotonic clock advance and run scheduler.jobs (_clean).
+            future_t = time.time() + scheduler.JOB_TTL + 5
+            future_m = time.monotonic() + scheduler.JOB_TTL + 5
+            with (
+                patch.object(scheduler.time, "time", return_value=future_t),
+                patch.object(scheduler.time, "monotonic", return_value=future_m),
+            ):
+                released_jobs = scheduler.jobs(st, kp_ai_seat)
+            self.assertEqual(len(released_jobs), 1)
+            self.assertNotEqual(released_jobs[0]["id"], kp_ooc["job"])
+            self.assertEqual(released_jobs[0]["channel"], "ic")
+            self.assertEqual(released_jobs[0]["wakeReason"], "turn")
+            self.assertEqual(released_jobs[0]["decision"], "combat")
+            self.assertEqual(st["seats"][kp_ai_seat]["status"], "online")
+
+            # Recursion guard: even if JOB_TTL <= 0 makes the woken handoff immediately expired,
+            # _clean MUST NOT recurse infinitely.
+            st["scheduler"]["jobs"][released_jobs[0]["id"]]["handoff"] = {
+                "kind": "referee",
+                "turn": scheduler._turn(st),
+                "event": released_jobs[0]["event"],
+            }
+            with (
+                patch.object(scheduler, "JOB_TTL", 0),
+                patch.object(scheduler.time, "time", return_value=future_t + 10),
+                patch.object(scheduler.time, "monotonic", return_value=future_m + 10),
+            ):
+                scheduler._clean(st)
+
 
 class GameAndScenesAuditTests(unittest.TestCase):
     def setUp(self):
@@ -1086,6 +1473,39 @@ class GameAndScenesAuditTests(unittest.TestCase):
                 {"system": "dnd", "expression": "2d6+3", "advantage": "advantage"},
             )
         self.assertEqual((dmg["expression"], dmg["total"]), ("2d6+3", 11))
+
+        # Explicit modifier on D&D non-d20 damage expression is applied to total, detail, and expr.
+        with patch("game.secrets.randbelow", return_value=3):  # each d6 -> 4
+            dmg_mod = self.act(
+                self.a,
+                "roll",
+                {"system": "dnd", "expression": "2d6", "modifier": 3},
+            )
+            dmg_neg = self.act(
+                self.a,
+                "roll",
+                {"system": "dnd", "expression": "2d6", "modifier": -2},
+            )
+            dmg_zero = self.act(
+                self.a,
+                "roll",
+                {"system": "dnd", "expression": "2d6", "modifier": 0},
+            )
+        self.assertEqual((dmg_mod["expression"], dmg_mod["total"]), ("2d6+3", 11))
+        self.assertEqual(
+            game.project(self.room, self.a)["rolls"][-3]["detail"][-1], {"modifier": 3}
+        )
+        self.assertEqual((dmg_neg["expression"], dmg_neg["total"]), ("2d6-2", 6))
+        self.assertEqual(
+            game.project(self.room, self.a)["rolls"][-2]["detail"][-1], {"modifier": -2}
+        )
+        self.assertEqual((dmg_zero["expression"], dmg_zero["total"]), ("2d6", 8))
+        with self.assertRaises(ValueError):
+            self.act(
+                self.a,
+                "roll",
+                {"system": "dnd", "expression": "2d6", "modifier": "bad"},
+            )
 
         # Nat 1 marker appears on disadvantage roll of 1.
         with patch("game.secrets.randbelow", side_effect=[0, 14]):  # 1 and 15
@@ -1234,16 +1654,194 @@ class GameAndScenesAuditTests(unittest.TestCase):
         peer = game.project(self.room, self.b)["cards"][0]
         self.assertEqual((peer["hp"], peer["hpMax"]), (5, 12))
 
-        # card_rename and card_delete update hot_summary cleanly.
-        self.act(self.a, "card_rename", {"card": "a", "name": "新名字"})
+        # card_rename and card_delete respect cardApproval=True and update hot_summary + ledger on approval.
+        ren_req = self.act(self.a, "card_rename", {"card": "a", "name": "新名字"})
+        self.assertTrue(ren_req["pending"])
+        self.assertEqual(game.hot_summary(self.room["game"])["characterNames"]["a"], "旧名字")
+        self.act(self.kp, "review", {"id": ren_req["requestId"], "approve": True})
         self.assertEqual(game.hot_summary(self.room["game"])["characterNames"]["a"], "新名字")
-        self.act(self.a, "card_delete", {"card": "a"})
+        self.assertEqual(
+            game.project(self.room, self.kp)["ledger"][-1]["detail"]["kind"],
+            "card_rename",
+        )
+        del_req = self.act(self.a, "card_delete", {"card": "a"})
+        self.assertTrue(del_req["pending"])
+        self.assertIn("a", game.hot_summary(self.room["game"])["characterNames"])
+        self.act(self.kp, "review", {"id": del_req["requestId"], "approve": True})
         self.assertNotIn("a", game.hot_summary(self.room["game"])["characterNames"])
+        self.assertEqual(
+            game.project(self.room, self.kp)["ledger"][-1]["detail"]["kind"],
+            "card_delete",
+        )
 
         # Rolls & ledger are capped at MAX_ROLLS / MAX_LEDGER.
         for _ in range(game.MAX_ROLLS + 25):
             self.act(self.kp, "roll", {"expression": "1d6"})
         self.assertEqual(len(self.room["game"]["rolls"]), game.MAX_ROLLS)
+
+    def test_card_rename_and_delete_approval_rejection_direct_and_ledger(self):
+        self.act(self.a, "card_create", {"name": "初始卡"})
+        self.act(
+            self.kp,
+            "unit",
+            {"id": "ua", "name": "甲单位", "seat": "a", "card": "a", "score": 10},
+        )
+        self.room["settings"]["cardApproval"] = True
+
+        # Rejecting card_rename leaves name untouched.
+        r1 = self.act(self.a, "card_rename", {"card": "a", "name": "未批准名"})
+        self.assertEqual(r1["status"], "pending")
+        self.assertEqual(self.room["game"]["cards"]["a"]["name"], "初始卡")
+        self.act(self.kp, "review", {"id": r1["requestId"], "approve": False})
+        self.assertEqual(self.room["game"]["cards"]["a"]["name"], "初始卡")
+
+        # Empty rename is rejected at submission time even under cardApproval.
+        with self.assertRaises(ValueError):
+            self.act(self.a, "card_rename", {"card": "a", "name": "   "})
+        with self.assertRaises(ValueError):
+            self.act(self.a, "request", {"change": {"kind": "card_rename", "name": ""}})
+
+        # Pending core change + pending card_delete: rejecting delete keeps card & core request.
+        core_req = self.act(
+            self.a,
+            "change",
+            {"change": {"kind": "core", "key": "HP", "value": 8}},
+        )
+        d1 = self.act(self.a, "card_delete", {"card": "a"})
+        self.assertTrue(d1["pending"])
+        self.assertIn("a", self.room["game"]["cards"])
+        self.act(self.kp, "review", {"id": d1["requestId"], "approve": False})
+        self.assertIn("a", self.room["game"]["cards"])
+        self.assertTrue(
+            any(
+                r["id"] == core_req["requestId"] and r["status"] == "pending"
+                for r in self.room["game"]["requests"]
+            )
+        )
+
+        # Approving card_delete removes card, clears other pending requests for card,
+        # unbinds unit["card"], marks delete request approved, and writes a ledger entry.
+        d2 = self.act(self.a, "card_delete", {"card": "a"})
+        self.act(self.kp, "review", {"id": d2["requestId"], "approve": True})
+        self.assertNotIn("a", self.room["game"]["cards"])
+        self.assertIsNone(self.room["game"]["initiative"][0]["card"])
+        self.assertEqual(
+            [r for r in self.room["game"]["requests"] if r["status"] == "pending"], []
+        )
+        self.assertTrue(
+            any(
+                r["id"] == d2["requestId"] and r["status"] == "approved"
+                for r in self.room["game"]["requests"]
+            )
+        )
+        last_ledger = game.project(self.room, self.kp)["ledger"][-1]
+        self.assertEqual(last_ledger["detail"]["kind"], "card_delete")
+        self.assertEqual(last_ledger["card"], "a")
+
+        # Direct GM execution under cardApproval=True writes ledger immediately.
+        self.act(self.a, "card_create", {"name": "GM直接卡"})
+        res_ren = self.act(self.kp, "card_rename", {"card": "a", "name": "GM改名"})
+        self.assertEqual(res_ren, {"card": "a", "name": "GM改名"})
+        self.assertEqual(
+            game.project(self.room, self.kp)["ledger"][-1]["detail"],
+            {"kind": "card_rename", "from": "GM直接卡", "to": "GM改名"},
+        )
+        res_del = self.act(self.kp, "card_delete", {"card": "a"})
+        self.assertEqual(res_del, {"deleted": "a"})
+        self.assertEqual(
+            game.project(self.room, self.kp)["ledger"][-1]["detail"],
+            {"kind": "card_delete", "name": "GM改名"},
+        )
+
+        # Direct player execution when cardApproval=False writes ledger immediately.
+        self.room["settings"]["cardApproval"] = False
+        self.act(self.a, "card_create", {"name": "自由卡"})
+        self.assertEqual(
+            self.act(self.a, "card_rename", {"card": "a", "name": "自由改名"}),
+            {"card": "a", "name": "自由改名"},
+        )
+        self.assertEqual(
+            game.project(self.room, self.kp)["ledger"][-1]["detail"]["kind"],
+            "card_rename",
+        )
+        self.assertEqual(self.act(self.a, "card_delete", {"card": "a"}), {"deleted": "a"})
+        self.assertEqual(
+            game.project(self.room, self.kp)["ledger"][-1]["detail"]["kind"],
+            "card_delete",
+        )
+
+    def test_st_hyphens_negatives_multiword_digits_and_linear_time_malformed(self):
+        self.act(self.a, "card_create", {"name": "技能测试"})
+        self.act(
+            self.a,
+            "st",
+            {
+                "text": (
+                    ".st First-Aid 50, Sleight-of-Hand 5, 侦查-隐藏 50, "
+                    "HP-2 敏捷-5, Sleight of Hand 5, 1环法术位3, MK-2 40"
+                )
+            },
+        )
+        core = game.project(self.room, self.a)["cards"][0]["core"]
+        self.assertEqual(
+            core,
+            {
+                "First-Aid": 50,
+                "Sleight-of-Hand": 5,
+                "侦查-隐藏": 50,
+                "HP": -2,
+                "敏捷": -5,
+                "Sleight of Hand": 5,
+                "1环法术位": 3,
+                "MK-2": 40,
+            },
+        )
+        # Tight negative glued onto hyphenated skill name & glued negative-positive pairs.
+        self.assertEqual(
+            game._parse_st(".st First-Aid-5 HP-2SAN55 侦查-隐藏：60"),
+            [("First-Aid", -5), ("HP", -2), ("SAN", 55), ("侦查-隐藏", 60)],
+        )
+        # 4KB malformed inputs must fail cleanly in linear time (no quadratic backtracking).
+        adversarial = [
+            " " * 3990 + "!",
+            "a " * 1990 + "!",
+            "1" * 3990 + "!",
+            "a-" * 1990 + "!",
+            "a" * 3990 + "!",
+            "a1" * 1990 + "!",
+            "First-Aid " * 390 + "!",
+        ]
+        started = time.perf_counter()
+        for bad in adversarial:
+            with self.assertRaises(ValueError):
+                game._parse_st(bad)
+        elapsed = time.perf_counter() - started
+        self.assertLess(elapsed, 0.5)
+
+    def test_npc_card_projects_public_boolean(self):
+        self.act(self.a, "card_create", {"name": "调查员"})
+        self.act(self.kp, "card_create", {"id": "npc-1", "npc": True, "name": "旅店老板"})
+        kp_cards = {c["id"]: c for c in game.project(self.room, self.kp)["cards"]}
+        self.assertNotIn("public", kp_cards["a"])
+        self.assertIs(kp_cards["npc-1"]["public"], False)
+        self.assertNotIn(
+            "npc-1", {c["id"] for c in game.project(self.room, self.a)["cards"]}
+        )
+
+        self.act(self.kp, "card_visibility", {"card": "npc-1", "public": True})
+        kp_cards2 = {c["id"]: c for c in game.project(self.room, self.kp)["cards"]}
+        pl_cards2 = {c["id"]: c for c in game.project(self.room, self.a)["cards"]}
+        self.assertIs(kp_cards2["npc-1"]["public"], True)
+        self.assertIs(pl_cards2["npc-1"]["public"], True)
+
+        self.act(self.kp, "card_visibility", {"card": "npc-1", "public": False})
+        self.act(
+            self.kp,
+            "unit",
+            {"id": "u-npc", "name": "旅店老板", "card": "npc-1", "score": 5, "hidden": False},
+        )
+        pl_cards3 = {c["id"]: c for c in game.project(self.room, self.a)["cards"]}
+        self.assertIs(pl_cards3["npc-1"]["public"], False)
 
     def test_scenes_fog_compaction_reset_revision_and_approval_audience(self):
         self.room["settings"]["map_move_approval"] = True
@@ -1331,6 +1929,47 @@ class GameAndScenesAuditTests(unittest.TestCase):
         self.assertEqual(set(priv_aud), {"k", "assist"})
         self.assertNotIn("a", priv_aud)
         self.assertNotIn("b", priv_aud)
+
+        # Defense-in-depth: legacy pre-existing stale seat refs on node/token/edge
+        # still allow KP edits while explicit invalid visibility/seat inputs are rejected.
+        board_sid = scenes.apply(
+            self.room,
+            self.kp,
+            "scene.create",
+            {"kind": "board", "name": "LegacyBoard"},
+            lambda text, audience=None: self.events.append((text, audience)),
+        )["id"]
+        board = next(s for s in self.room["scenes"]["items"] if s["id"] == board_sid)
+        board["nodes"].append(
+            {
+                "id": "stale-note",
+                "author": "ghost",
+                "kind": "note",
+                "title": "GhostNote",
+                "text": "old",
+                "x": 100,
+                "y": 100,
+                "link": None,
+                "visibility": ["ghost"],
+            }
+        )
+        scenes.apply(
+            self.room,
+            self.kp,
+            "scene.node",
+            {"scene": board_sid, "id": "stale-note", "x": 200, "y": 250},
+            lambda text, audience=None: self.events.append((text, audience)),
+        )
+        self.assertEqual(board["nodes"][0]["visibility"], [])
+        self.assertEqual((board["nodes"][0]["x"], board["nodes"][0]["y"]), (200, 250))
+        with self.assertRaises(ValueError):
+            scenes.apply(
+                self.room,
+                self.kp,
+                "scene.node",
+                {"scene": board_sid, "id": "stale-note", "visibility": ["ghost"]},
+                lambda text, audience=None: self.events.append((text, audience)),
+            )
 
 
 if __name__ == "__main__":

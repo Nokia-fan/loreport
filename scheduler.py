@@ -3,6 +3,7 @@
 import copy
 import json
 import re
+import threading
 import time
 import uuid
 
@@ -14,6 +15,7 @@ MAX_INTENTS = 20
 MAX_STAGED_BYTES = 9 * 1024 * 1024
 _PROCESS = uuid.uuid4().hex
 _ASIDE = re.compile(r"\([^()（）\n]{1,80}\)|（[^()（）\n]{1,80}）")
+_CLEANING = threading.local()
 
 
 def _state(room):
@@ -139,6 +141,7 @@ def _clean(room):
     state = _state(room)
     now, monotonic = time.time(), time.monotonic()
     cleared_seats = set()
+    handoffs = []
     for lane in ("jobs", "mentions"):
         jobs = state.get(lane, {})
         for key, job in list(jobs.items()):
@@ -159,12 +162,28 @@ def _clean(room):
                 del jobs[key]
                 if lane == "jobs":
                     cleared_seats.add(job["seat"])
+                    if job.get("handoff"):
+                        handoffs.append(job)
     for seat_id in cleared_seats:
         _reset_thinking(room, seat_id)
     for draft_id, draft in list(state["drafts"].items()):
         seat = room["seats"].get(draft["seat"])
         if not _valid(room, draft, seat) or not _has_reviewer(room, seat, draft):
             del state["drafts"][draft_id]
+            if draft.get("handoff"):
+                handoffs.append(draft)
+    if handoffs:
+        active = getattr(_CLEANING, "rooms", None)
+        if active is None:
+            active = _CLEANING.rooms = set()
+        room_key = id(room)
+        if room_key not in active:
+            active.add(room_key)
+            try:
+                for work in handoffs:
+                    _release_handoff(room, work)
+            finally:
+                active.discard(room_key)
     pending = state.get("mentions", {})
     if pending:
         busy = {
@@ -225,11 +244,12 @@ def fail_job(room, seat_id, job_id):
     if job is not None:
         if job["seat"] != seat_id:
             raise PermissionError("无权取消其他席位的任务")
-        del state["jobs"][job_id]
+        job = state["jobs"].pop(job_id)
         chain = state["chains"].get(_scope(job["channel"]))
         if chain and chain.get("epoch") == job.get("epoch") and chain["count"] > 0:
             chain["count"] -= 1
         _reset_thinking(room, seat_id)
+        _release_handoff(room, job)
         _clean(room)
         return True
     return False
