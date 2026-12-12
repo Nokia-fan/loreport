@@ -224,6 +224,7 @@ export function renderScenes(container, ctx) {
     pendingToolStart: null,
     rulerHint: null,
     uploading: false,
+    resettingFog: false,
     deferredRender: false,
     isInteracting() {
       return (
@@ -318,6 +319,7 @@ export function renderScenes(container, ctx) {
       workspace.pendingToolStart = null;
       workspace.rulerHint = null;
       workspace.uploading = false;
+      workspace.resettingFog = false;
       workspace.deferredRender = false;
       ctx.workspace.cachedImages.clear();
       container.replaceChildren();
@@ -627,6 +629,23 @@ function renderMap(container, ctx, scene, send, isManager, canPlay, roomId) {
     tools.append(
       button("添加棋子", () => editToken(container, ctx, scene, send)),
     );
+    if (scene.fog !== false) {
+      const resetFogBtn = button("重置迷雾", async () => {
+        if (workspace.resettingFog || resetFogBtn.disabled) return;
+        if (!window.confirm("确定重置当前地图的迷雾与探索记录吗？")) return;
+        workspace.resettingFog = true;
+        resetFogBtn.disabled = true;
+        try {
+          const ok = await send("fog_reset", { scene: scene.id });
+          if (ok) notifyScene(ctx, "地图迷雾已重置", "success");
+        } finally {
+          workspace.resettingFog = false;
+          if (resetFogBtn.isConnected) resetFogBtn.disabled = false;
+        }
+      });
+      resetFogBtn.disabled = workspace.resettingFog;
+      tools.append(resetFogBtn);
+    }
     if (scene.can_undo_draw)
       tools.append(
         button("撤销上笔", () => send("undo_draw", { scene: scene.id })),

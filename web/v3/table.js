@@ -159,7 +159,8 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
     try {
       const response = await api.sendRoomAction(roomId, op, data, id);
       if (!current()) throw new Error("已经离开这张桌子。");
-      poller.poke();
+      if (op === "room.leave") poller.stop();
+      else poller.poke();
       return response;
     } catch (err) {
       if (err?.status === 401 && current() && typeof onAuthInvalid === "function") {
@@ -307,6 +308,10 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
       manageAgentHref: "#agents",
       getActiveChannel: () => stage.getChannel(),
       audioControl: sound.control,
+      onLeaveRoom: () => {
+        poller.stop();
+        return leaveRoom();
+      },
     }),
   };
 

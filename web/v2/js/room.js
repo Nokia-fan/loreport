@@ -108,7 +108,11 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
   async function act(op, data = {}, actionId = uid("act")) {
     try {
       const res = await api.sendRoomAction(roomId, op, data, actionId);
-      if (poller) poller.poke();
+      if (op === "room.leave") {
+        if (poller) poller.stop();
+      } else if (poller) {
+        poller.poke();
+      }
       return res;
     } catch (err) {
       if (err && err.status === 401 && typeof onAuthInvalid === "function") {
@@ -125,16 +129,73 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
   const statusBadge = el("span", { class: "badge", hidden: true }, "");
   const connBadge = el("span", { class: "badge badge-danger", hidden: true }, "重连中…");
 
+  function openInviteModal() {
+    if (!currentView?.invite || currentView.siteArchived || currentView.kind === "lounge") return;
+    let currentCode = currentView.invite;
+    const hintEl = el("div", { class: "field-hint" }, "将下方邀请码分享给团友，对方在大厅输入即可加入本房间。");
+    const codeEl = el(
+      "code",
+      {
+        class: "copy-box",
+        style: { display: "block", textAlign: "center", fontSize: "16px", userSelect: "all" },
+      },
+      currentCode
+    );
+
+    openModal({
+      title: "邀请团友",
+      buildBody: (body) => {
+        body.append(hintEl, codeEl);
+      },
+      buildFooter: (footer, close) => {
+        const rotateBtn = el("button", {
+          type: "button",
+          class: "btn-danger",
+          style: { marginRight: "auto" },
+          onClick: async () => {
+            if (rotateBtn.disabled) return;
+            if (!window.confirm("重置后旧邀请码立即失效，继续吗？")) return;
+            rotateBtn.disabled = true;
+            try {
+              const res = await act("invite.rotate", {});
+              if (res?.invite) {
+                currentCode = res.invite;
+                codeEl.textContent = currentCode;
+                if (currentView) currentView.invite = currentCode;
+                inviteBtn.textContent = `邀请码: ${currentCode}`;
+              }
+              hintEl.textContent = "邀请码已重置，旧邀请码已立即失效。";
+              toast("邀请码已重置", "ok");
+            } catch (err) {
+              toast(err.message || "重置邀请码失败", "error");
+            } finally {
+              if (rotateBtn.isConnected) rotateBtn.disabled = false;
+            }
+          },
+        }, "重置邀请码");
+        const copyBtn = el("button", {
+          type: "button",
+          class: "btn-primary",
+          onClick: async () => {
+            const ok = await copyText(currentCode);
+            toast(ok ? `已复制邀请码：${currentCode}` : `邀请码：${currentCode}`, ok ? "ok" : "info");
+          },
+        }, "复制邀请码");
+        footer.append(
+          rotateBtn,
+          el("button", { type: "button", class: "btn-ghost", onClick: close }, "关闭"),
+          copyBtn
+        );
+      },
+    });
+  }
+
   const inviteBtn = el("button", {
     type: "button",
     class: "btn-ghost btn-sm font-mono",
     hidden: true,
     "data-testid": "copy-invite-btn",
-    onClick: async () => {
-      if (!currentView?.invite) return;
-      const ok = await copyText(currentView.invite);
-      toast(ok ? `已复制邀请码：${currentView.invite}` : `邀请码：${currentView.invite}`, ok ? "ok" : "info");
-    },
+    onClick: openInviteModal,
   }, "");
 
   const muteBtn = el("button", {
@@ -346,6 +407,10 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
     manageAgentHref: "/v2/#agents",
     getActiveChannel: () => stage.getChannel(),
     audioControl,
+    onLeaveRoom: () => {
+      if (poller) poller.stop();
+      return onLeave();
+    },
   });
 
   const rightPanelsById = {
@@ -909,7 +974,7 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
       statusBadge.hidden = true;
     }
 
-    if (view.invite) {
+    if (view.invite && !view.siteArchived && view.kind !== "lounge") {
       inviteBtn.hidden = false;
       inviteBtn.textContent = `邀请码: ${view.invite}`;
     } else {

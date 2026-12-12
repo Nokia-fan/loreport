@@ -274,7 +274,7 @@ export function mountRoom(root, ctx) {
   const roomHash = ctx.roomId
     ? `#room/${encodeURIComponent(ctx.roomId)}`
     : location.hash || "";
-  root.innerHTML = `<div class="room-shell"><header class="room-header"><div><span class="room-eyebrow">LOREPORT / 跑团工作台</span><div class="room-title-row"><h1 data-room-name>房间</h1><span class="room-ruleset-badge" data-room-ruleset hidden></span></div></div><div class="room-header-actions"><button class="room-icon-button" type="button" data-action="full-chat" aria-pressed="false">聊天全屏</button><span class="room-live"><i></i> <span data-room-state>实时房间</span></span><button class="room-icon-button" data-action="archive" data-archive>结团封存</button><button class="room-icon-button" data-action="freeze" data-freeze>冻结 AI</button><button class="room-icon-button" data-action="invite">邀请</button><button class="room-icon-button" data-action="settings">房间设置</button><nav class="room-ui-switcher" aria-label="界面切换" data-testid="ui-switcher"><a class="room-ui-switcher-item active" href="/?ui=classic${esc(roomHash)}" data-action="switch-ui" data-ui-version="classic" data-testid="ui-switch-classic" aria-current="page" title="经典界面">经典</a><a class="room-ui-switcher-item" href="/v2/${esc(roomHash)}" data-action="switch-ui" data-ui-version="v2" data-testid="ui-switch-v2" title="Studio V2 工坊">V2</a><a class="room-ui-switcher-item" href="/v3/${esc(roomHash)}" data-action="switch-ui" data-ui-version="v3" data-testid="ui-switch-v3" title="幕间跑团桌 V3">V3</a></nav><button class="room-icon-button" data-action="leave">离开</button></div></header><div class="room-layout"><aside class="room-sidebar"><div data-navigation></div><div data-members></div><div data-audio></div></aside><main class="room-main"><div class="room-main-top"><div><span class="room-eyebrow">ROOM CHANNEL</span><h2 data-channel-title>场内叙事</h2><p data-channel-hint></p></div><button class="room-icon-button" data-action="thread">＋ 新建私聊</button></div><div class="room-thinking-banner" data-thinking-banner role="status" aria-live="polite" hidden><span class="room-thinking-dot" aria-hidden="true"></span><span data-thinking-text></span></div><div class="room-messages-wrap"><div class="room-messages" data-messages tabindex="0" aria-label="聊天消息流"></div><button class="room-jump-bottom" type="button" data-action="scroll-bottom" data-jump-bottom hidden aria-label="回到底部"><span class="room-jump-icon" aria-hidden="true">↓</span><span data-jump-label>回到底部</span><span class="room-jump-badge" data-jump-count hidden>0</span></button></div><div data-composer></div></main><div class="room-divider" role="separator" tabindex="0" aria-label="调整聊天和工具区宽度" aria-orientation="vertical" aria-valuemin="0" aria-valuemax="100" aria-valuenow="38"></div><aside class="room-workspace"><div class="room-workspace-head"><div><span class="room-eyebrow" data-workspace-eyebrow>TABLE TOOLS</span><h2 data-workspace-title>游戏桌面</h2></div><button class="room-icon-button" data-action="expand" title="展开工具区">↗</button></div><div class="room-tabs"><button data-panel="game">战斗与角色</button><button data-panel="scenes">地图与线索</button><button data-panel="library">模组与 NPC</button><button data-panel="review">草稿与记录<span class="room-tab-badge" data-draft-badge hidden></span></button></div><div class="room-workspace-content"><div data-game></div><div data-scenes hidden></div><div data-library hidden></div><div data-review hidden></div></div></aside></div><div data-modal></div></div>`;
+  root.innerHTML = `<div class="room-shell"><header class="room-header"><div><span class="room-eyebrow">LOREPORT / 跑团工作台</span><div class="room-title-row"><h1 data-room-name>房间</h1><span class="room-ruleset-badge" data-room-ruleset hidden></span></div></div><div class="room-header-actions"><button class="room-icon-button" type="button" data-action="full-chat" aria-pressed="false">聊天全屏</button><span class="room-live"><i></i> <span data-room-state>实时房间</span></span><button class="room-icon-button" data-action="archive" data-archive>结团封存</button><button class="room-icon-button" data-action="freeze" data-freeze>冻结 AI</button><button class="room-icon-button" data-action="invite">邀请</button><button class="room-icon-button" data-action="settings">房间设置</button><button class="room-icon-button room-danger-button" type="button" data-action="leave-room" data-leave-room hidden>退出房间</button><nav class="room-ui-switcher" aria-label="界面切换" data-testid="ui-switcher"><a class="room-ui-switcher-item active" href="/?ui=classic${esc(roomHash)}" data-action="switch-ui" data-ui-version="classic" data-testid="ui-switch-classic" aria-current="page" title="经典界面">经典</a><a class="room-ui-switcher-item" href="/v2/${esc(roomHash)}" data-action="switch-ui" data-ui-version="v2" data-testid="ui-switch-v2" title="Studio V2 工坊">V2</a><a class="room-ui-switcher-item" href="/v3/${esc(roomHash)}" data-action="switch-ui" data-ui-version="v3" data-testid="ui-switch-v3" title="幕间跑团桌 V3">V3</a></nav><button class="room-icon-button" data-action="leave">离开</button></div></header><div class="room-layout"><aside class="room-sidebar"><div data-navigation></div><div data-members></div><div data-audio></div></aside><main class="room-main"><div class="room-main-top"><div><span class="room-eyebrow">ROOM CHANNEL</span><h2 data-channel-title>场内叙事</h2><p data-channel-hint></p></div><button class="room-icon-button" data-action="thread">＋ 新建私聊</button></div><div class="room-thinking-banner" data-thinking-banner role="status" aria-live="polite" hidden><span class="room-thinking-dot" aria-hidden="true"></span><span data-thinking-text></span></div><div class="room-messages-wrap"><div class="room-messages" data-messages tabindex="0" aria-label="聊天消息流"></div><button class="room-jump-bottom" type="button" data-action="scroll-bottom" data-jump-bottom hidden aria-label="回到底部"><span class="room-jump-icon" aria-hidden="true">↓</span><span data-jump-label>回到底部</span><span class="room-jump-badge" data-jump-count hidden>0</span></button></div><div data-composer></div></main><div class="room-divider" role="separator" tabindex="0" aria-label="调整聊天和工具区宽度" aria-orientation="vertical" aria-valuemin="0" aria-valuemax="100" aria-valuenow="38"></div><aside class="room-workspace"><div class="room-workspace-head"><div><span class="room-eyebrow" data-workspace-eyebrow>TABLE TOOLS</span><h2 data-workspace-title>游戏桌面</h2></div><button class="room-icon-button" data-action="expand" title="展开工具区">↗</button></div><div class="room-tabs"><button data-panel="game">战斗与角色</button><button data-panel="scenes">地图与线索</button><button data-panel="library">模组与 NPC</button><button data-panel="review">草稿与记录<span class="room-tab-badge" data-draft-badge hidden></span></button></div><div class="room-workspace-content"><div data-game></div><div data-scenes hidden></div><div data-library hidden></div><div data-review hidden></div></div></aside></div><div data-modal></div></div>`;
   const q = (s) => root.querySelector(s);
   const shell = q(".room-shell");
   const layout = q(".room-layout");
@@ -1853,6 +1853,12 @@ export function mountRoom(root, ctx) {
       lounge || view.siteArchived || mySeat()?.role !== "kp";
     q('[data-action="invite"]').hidden =
       lounge || view.siteArchived || !view.invite;
+    q("[data-leave-room]").hidden =
+      lounge ||
+      view.siteArchived ||
+      mySeat()?.kind !== "human" ||
+      !myUser() ||
+      myUser() === view.owner;
     nav();
     members();
     audioPanel();
@@ -1938,6 +1944,15 @@ export function mountRoom(root, ctx) {
     const rename = manager || s.id === myId();
     const reviewers = canManage() || manager;
     const canDraft = s.kind === "ai" && (manager || can("drafts"));
+    const isOwner = mySeat()?.kind === "human" && myUser() === view.owner;
+    const isKp = mySeat()?.kind === "human" && mySeat()?.role === "kp";
+    const isOwnerHumanSeat = s.kind !== "ai" && s.owner === view.owner;
+    const canRemoveSeat =
+      !view.siteArchived &&
+      view.kind !== "lounge" &&
+      (isOwner || (isKp && s.role !== "kp")) &&
+      s.id !== myId() &&
+      !isOwnerHumanSeat;
     const health = seatHealthInfo(s);
     showModal(
       `${modalHead(s.name)}<div class="room-identity-card"><span class="room-avatar" style="--avatar-color:${color(s.id)}">${esc((s.name || "?").slice(0, 1))}</span><div><strong>${esc(s.name)}</strong><p>${esc(label(s.kind))} · ${esc(label(s.status))}</p><code title="真实席位 ID">${esc(s.id)}</code>${s.kind === "ai" ? `<p>本体标识：${esc(s.persona)}</p>` : ""}${health ? `<p class="room-health-note" data-health="${esc(health.state)}">${esc(health.tooltip)}</p>` : ""}</div></div><form data-form="seat" class="room-form"><input type="hidden" name="seat" value="${esc(s.id)}">${rename ? `<label>${s.agentId ? "房内显示名称" : "显示名称"}<input name="name" value="${esc(s.name)}" required></label>` : ""}${
@@ -1979,7 +1994,7 @@ export function mountRoom(root, ctx) {
               s.wake,
             )}</select></label>`
           : ""
-      }${canDraft ? `<label class="room-check"><input type="checkbox" name="draft" ${s.draft ? "checked" : ""}> 发言前审核草稿</label>` : ""}${manager && s.agentId ? '<p class="room-dialog-intro">这个席位已绑定到站点 AI。可在<a href="#">大厅的「我的 AI」</a>管理连接和所在房间。</p>' : ""}<div class="room-form-actions">${rename || steward || manager || canDraft ? '<button class="room-primary">保存席位</button>' : ""}${s.kind === "ai" && reviewers ? `<button type="button" data-wake="${esc(s.id)}" aria-describedby="room-wake-note">唤醒 AI</button>` : ""}${canPairSeat(s.id) ? `<button type="button" data-action="pair-seat" data-pair-seat="${esc(s.id)}">连接 Agent</button><button type="button" data-key="${esc(s.id)}">重置接入凭证</button>` : ""}</div>${s.kind === "ai" && reviewers ? `<p id="room-wake-note" class="room-dialog-intro" hidden>${standbyReason}，暂时无法唤醒。</p>` : ""}</form>`,
+      }${canDraft ? `<label class="room-check"><input type="checkbox" name="draft" ${s.draft ? "checked" : ""}> 发言前审核草稿</label>` : ""}${manager && s.agentId ? '<p class="room-dialog-intro">这个席位已绑定到站点 AI。可在<a href="#">大厅的「我的 AI」</a>管理连接和所在房间。</p>' : ""}<div class="room-form-actions">${rename || steward || manager || canDraft ? '<button class="room-primary">保存席位</button>' : ""}${s.kind === "ai" && reviewers ? `<button type="button" data-wake="${esc(s.id)}" aria-describedby="room-wake-note">唤醒 AI</button>` : ""}${canPairSeat(s.id) ? `<button type="button" data-action="pair-seat" data-pair-seat="${esc(s.id)}">连接 Agent</button><button type="button" data-key="${esc(s.id)}">重置接入凭证</button>` : ""}${canRemoveSeat ? `<button type="button" class="room-danger-button" data-remove-seat="${esc(s.id)}">移出房间</button>` : ""}</div>${s.kind === "ai" && reviewers ? `<p id="room-wake-note" class="room-dialog-intro" hidden>${standbyReason}，暂时无法唤醒。</p>` : ""}</form>`,
     );
     updateAgentActions();
   };
@@ -2112,7 +2127,26 @@ export function mountRoom(root, ctx) {
       saveLocalAudioPrefs();
       syncLocalAudioUi();
     } else if (action === "leave") ctx.leave?.();
-    else if (action === "switch-ui" || action === "switch-v2") {
+    else if (action === "leave-room") {
+      if (
+        view.kind === "lounge" ||
+        view.siteArchived ||
+        mySeat()?.kind !== "human" ||
+        !myUser() ||
+        myUser() === view.owner
+      )
+        return;
+      if (target?.disabled) return;
+      if (!confirm("确定退出该房间吗？退出后需重新凭邀请码加入。")) return;
+      if (target) target.disabled = true;
+      try {
+        await run("room.leave", {});
+        notify("已退出房间", "success");
+        ctx.leave?.();
+      } finally {
+        if (target && target.isConnected) target.disabled = false;
+      }
+    } else if (action === "switch-ui" || action === "switch-v2") {
       const targetVersion =
         action === "switch-v2"
           ? "v2"
@@ -2168,8 +2202,29 @@ export function mountRoom(root, ctx) {
     }
     else if (action === "invite")
       showModal(
-        `${modalHead("邀请同桌")}<p class="room-dialog-intro">将邀请码分享给想加入房间的团友。</p><textarea class="room-credential" readonly rows="2">${esc(view.invite || "当前身份无法查看邀请码")}</textarea><div class="room-form-actions"><button data-action="copy-key">复制邀请码</button></div>`,
+        `${modalHead("邀请同桌")}<p class="room-dialog-intro">将邀请码分享给想加入房间的团友。</p><textarea class="room-credential" readonly rows="2">${esc(view.invite || "当前身份无法查看邀请码")}</textarea><div class="room-form-actions"><button type="button" data-action="copy-key">复制邀请码</button>${
+          view.invite && !view.siteArchived && view.kind !== "lounge"
+            ? '<button type="button" class="room-danger-button" data-action="invite-rotate">重置邀请码</button>'
+            : ""
+        }</div>`,
       );
+    else if (action === "invite-rotate") {
+      if (!view.invite || view.siteArchived || view.kind === "lounge") return;
+      if (target?.disabled) return;
+      if (!confirm("重置后旧邀请码立即失效，继续吗？")) return;
+      if (target) target.disabled = true;
+      try {
+        const res = await run("invite.rotate", {});
+        if (res?.invite) {
+          view.invite = res.invite;
+          const field = q(".room-credential");
+          if (field) field.value = res.invite;
+        }
+        notify("邀请码已重置", "success");
+      } finally {
+        if (target && target.isConnected) target.disabled = false;
+      }
+    }
     else if (action === "replay") replayModal();
     else if (action === "replay-next") {
       replayIndex++;
@@ -2413,6 +2468,21 @@ export function mountRoom(root, ctx) {
             credentialModal(r?.credential, t.dataset.key);
         } finally {
           t.disabled = false;
+        }
+        return;
+      }
+      if (t.dataset.removeSeat) {
+        const seatId = t.dataset.removeSeat;
+        const targetSeat = seats().find((item) => item.id === seatId);
+        if (!targetSeat || t.disabled) return;
+        if (!confirm(`确定将「${targetSeat.name}」移出房间吗？`)) return;
+        t.disabled = true;
+        try {
+          await run("seat.remove", { seat: seatId });
+          notify(`已将「${targetSeat.name}」移出房间`, "success");
+          closeModal();
+        } finally {
+          if (t.isConnected) t.disabled = false;
         }
         return;
       }

@@ -52,7 +52,7 @@ function isPendingApproval(res, view) {
   if (res?.status === "pending" || res?.pending === true || (Array.isArray(res?.pending) && res.pending.length > 0)) {
     return true;
   }
-  if (res?.status === "applied") return false;
+  if (res?.status === "applied" || res?.deleted) return false;
   return Boolean(view?.settings?.cardApproval && !hasPerm(view, "cards"));
 }
 
@@ -75,6 +75,9 @@ function describeCardChange(change) {
     return `数值 ${key} = ${change.value ?? ""}`;
   }
   if (kind === "archive") {
+    if (change.remove === true) {
+      return `删除栏目「${change.key || ""}」`;
+    }
     const raw = String(change.value ?? "").replace(/\s+/g, " ").trim();
     const preview = raw.length > 42 ? `${raw.slice(0, 42)}…` : raw;
     return `栏目「${change.key || ""}」${preview ? `：${preview}` : "（清空）"}`;
@@ -82,6 +85,13 @@ function describeCardChange(change) {
   if (kind === "archive_sync") {
     const count = change.archive && typeof change.archive === "object" ? Object.keys(change.archive).length : 0;
     return `同步完整档案（${count} 个栏目）`;
+  }
+  if (kind === "card_rename") {
+    const nextName = change.name ?? change.to ?? "";
+    return nextName ? `重命名角色卡 → ${nextName}` : "重命名角色卡";
+  }
+  if (kind === "card_delete") {
+    return "删除角色卡";
   }
   if (kind === "status") {
     if (change.remove) return `移除状态「${change.name || ""}」`;
@@ -260,8 +270,8 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
               return;
             }
             try {
-              await act("game.card_rename", { card: card.id, name });
-              toast(`角色卡已重命名为「${name}」`, "ok");
+              const res = await act("game.card_rename", { card: card.id, name });
+              notifyChangeOutcome(res, `角色卡已重命名为「${name}」`);
               close();
             } catch (err) {
               toast(err.message || "重命名失败", "error");
@@ -454,14 +464,10 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
             class: "btn-danger",
             onClick: () => runGuarded(deleteBtn, async () => {
               if (!window.confirm(`确定删除档案栏目「${sectionKey}」吗？`)) return;
-              const fresh = getLatestCard(card.id) || card;
-              const nextArchive = { ...(fresh.archive || {}) };
-              delete nextArchive[sectionKey];
               try {
-                const res = await act("game.card_sync", {
+                const res = await act("game.change", {
                   card: card.id,
-                  base: fresh.archiveVersion ?? 0,
-                  archive: nextArchive,
+                  change: { kind: "archive", key: sectionKey, remove: true },
                 });
                 notifyChangeOutcome(res, `已删除栏目「${sectionKey}」`);
                 close();
@@ -807,10 +813,18 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
         type: "button",
         class: "btn-xs btn-danger",
         onClick: () => runGuarded(delCardBtn, async () => {
-          if (!window.confirm(`确定删除角色卡「${card.name || card.id}」吗？此操作不可撤销。`)) return;
+          const needsApproval = Boolean(currentView?.settings?.cardApproval && !hasPerm(currentView, "cards"));
+          const confirmText = needsApproval
+            ? `确定提交删除角色卡「${card.name || card.id}」的申请吗？需主持人审批后生效。`
+            : `确定删除角色卡「${card.name || card.id}」吗？此操作不可撤销。`;
+          if (!window.confirm(confirmText)) return;
           try {
-            await act("game.card_delete", { card: card.id });
-            toast(`角色卡「${card.name}」已删除`, "info");
+            const res = await act("game.card_delete", { card: card.id });
+            if (isPendingApproval(res, currentView)) {
+              toast("已提交主持审批", "info");
+            } else {
+              toast(`角色卡「${card.name}」已删除`, "info");
+            }
           } catch (err) {
             toast(err.message || "删除角色卡失败", "error");
           }

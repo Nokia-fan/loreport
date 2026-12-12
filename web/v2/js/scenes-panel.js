@@ -94,6 +94,7 @@ export function createScenesPanel({ roomId, act }) {
   let boardPan = { x: 0, y: 0, zoom: 1 };
   let isInteracting = false;
   let deferredView = null;
+  let resettingFog = false;
 
   // Digests to prevent unnecessary DOM teardown
   let lastHeaderDigest = "";
@@ -944,6 +945,29 @@ export function createScenesPanel({ roomId, act }) {
         el("button", { type: "button", class: "btn-xs btn-soft", onClick: () => openTokenModal(scene, null) }, "+ 棋子"),
         el("button", { type: "button", class: "btn-xs", onClick: () => openMapSettingsModal(scene) }, "设置")
       );
+      if (scene.fog !== false) {
+        const resetFogBtn = el("button", {
+          type: "button",
+          class: "btn-xs btn-danger",
+          disabled: resettingFog,
+          onClick: async () => {
+            if (resettingFog || resetFogBtn.disabled) return;
+            if (!window.confirm("确定重置当前地图的迷雾与探索记录吗？")) return;
+            resettingFog = true;
+            resetFogBtn.disabled = true;
+            try {
+              await act("scene.fog_reset", { scene: scene.id });
+              toast("地图迷雾已重置", "ok");
+            } catch (err) {
+              toast(err.message || "重置迷雾失败", "error");
+            } finally {
+              resettingFog = false;
+              if (resetFogBtn.isConnected) resetFogBtn.disabled = false;
+            }
+          },
+        }, "重置迷雾");
+        mapToolBarHost.append(resetFogBtn);
+      }
       if (scene.can_undo_draw) {
         const undoBtn = el("button", {
           type: "button",

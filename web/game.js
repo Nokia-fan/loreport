@@ -313,7 +313,7 @@ export function renderGame(container, ctx) {
   };
   const runCardEdit = async (op, data, appliedMsg = "") => {
     const res = await run(op, data);
-    if (res?.status === "pending" || needsCardApproval()) {
+    if (res?.status === "pending" || res?.pending === true || needsCardApproval()) {
       notify?.("已提交角色卡变更申请，等待主持人审核后生效。", "info");
     } else if (appliedMsg) {
       notify?.(appliedMsg, "success");
@@ -362,6 +362,9 @@ export function renderGame(container, ctx) {
       return `设置 ${key} = ${change.value}`;
     }
     if (kind === "archive") {
+      if (change.remove === true) {
+        return `删除栏目「${change.key || "未命名"}」`;
+      }
       const preview = clipText(change.value);
       return `更新档案「${change.key || "未命名"}」${preview ? `：${preview}` : "（清空）"}`;
     }
@@ -369,6 +372,13 @@ export function renderGame(container, ctx) {
       const keys = Object.keys(change.archive || {});
       const list = keys.slice(0, 4).join("、") + (keys.length > 4 ? "…" : "");
       return `同步完整档案（${keys.length} 个栏目${list ? `：${list}` : ""}）`;
+    }
+    if (kind === "card_rename") {
+      const nextName = change.name ?? change.to ?? "";
+      return nextName ? `重命名角色卡 → ${nextName}` : "重命名角色卡";
+    }
+    if (kind === "card_delete") {
+      return "删除角色卡";
     }
     if (kind === "item") {
       return `${change.action === "remove" ? "消耗 / 移除物品" : "获得物品"}「${change.item || ""}」`;

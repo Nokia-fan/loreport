@@ -325,7 +325,7 @@ export function createDicePanel({ act }) {
         } else {
           const expr = exprInput.value.trim();
           const isBareD20 = !expr || /^(?:1)?d20$/i.test(expr);
-          const isD20Expr = /^(?:1)?d20(?:\s*[+-]\s*\d+)?$/i.test(expr);
+          const isD20Expr = /^(?:1)?d20(?:\s*[+-]\s*\d+)*$/i.test(expr);
           if (isBareD20) {
             if (dndAdv !== "normal") data.advantage = dndAdv;
             data.modifier = Number.isFinite(numMod) ? numMod : 0;

@@ -174,6 +174,16 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
   const list = find("[data-agent-list]");
   const oldList = find("[data-legacy-list]");
   const canDisconnect = (agent) => agent.paired || agent.pairingPending || agent.online;
+  const canResetSeat = (agent) => {
+    if (!agent.activeRoom) return false;
+    const rid = roomId(agent);
+    if (rid === "lounge") {
+      const lounge = rooms.find((item) => item.type === "lounge" || item.id === lobbyRoomId);
+      return !lounge?.archived && !lounge?.siteArchived;
+    }
+    const found = rooms.find((item) => item.id === rid);
+    return Boolean(found && !found.archived && !found.siteArchived && found.role !== "observer");
+  };
   const roomLabel = (agent) => {
     const room = roomId(agent);
     if (room === "lounge") return lobbyRoom.name;
@@ -209,7 +219,7 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
     list.replaceChildren(...agents.map(agent => element("article", {class: "lobby-agent-row", "data-agent": agent.id},
       element("div", {class: "lobby-agent-head"},
         element("div", {}, element("h3", {}, agent.name), element("p", {"data-agent-status": ""}, statusText(agent))),
-        element("div", {class: "lobby-agent-controls"}, button("连接 Agent", "data-agent-pair"), button("主人格卡", "data-agent-persona", {hidden: !agent.paired}), button("配置点名唤醒", "data-agent-wake", {hidden: !agent.paired}), button("连接 QQ 会话", "data-agent-qq", {hidden: !agent.paired}), button("断开设备", "data-agent-disconnect", {hidden: !canDisconnect(agent)}))),
+        element("div", {class: "lobby-agent-controls"}, button("连接 Agent", "data-agent-pair"), button("主人格卡", "data-agent-persona", {hidden: !agent.paired}), button("配置点名唤醒", "data-agent-wake", {hidden: !agent.paired}), button("连接 QQ 会话", "data-agent-qq", {hidden: !agent.paired}), button("重置此桌记忆", "data-agent-reset-seat", {hidden: !canResetSeat(agent)}), button("断开设备", "data-agent-disconnect", {hidden: !canDisconnect(agent)}))),
       element("p", {"data-agent-details": ""}, agentStatusDetails(agent)),
       element("form", {class: "lobby-agent-move"}, label("目标房间", element("select", {name: "room"}, targets.map(room => element("option", {value: room.id}, room.name)))), label("新席位的跑团职能", element("select", {name: "role"})), element("button", {type: "submit"}, "派往房间")))),
       element("p", {class: "lobby-agent-empty"}, agents.length ? "换房沿用当前连接，回到旧团会恢复原席位和职能。" : "登记并配对一次，即可在团友闲聊和你已加入的战役之间换房。"));
@@ -239,6 +249,7 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
       find("[data-agent-status]", row).textContent = statusText(agent);
       find("[data-agent-details]", row).textContent = agentStatusDetails(agent);
       find("[data-agent-disconnect]", row).hidden = !canDisconnect(agent);
+      find("[data-agent-reset-seat]", row).hidden = !canResetSeat(agent);
       find("[data-agent-persona]", row).hidden = !agent.paired;
       find("[data-agent-wake]", row).hidden = !agent.paired;
       find("[data-agent-qq]", row).hidden = !agent.paired;
@@ -565,6 +576,21 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
     } else if (button.matches("[data-agent-qq]")) {
       const agent = agents.find((item) => item.id === button.closest("[data-agent]").dataset.agent);
       if (agent?.paired) openQQSetup(agent);
+    } else if (button.matches("[data-agent-reset-seat]")) {
+      const row = button.closest("[data-agent]");
+      const id = row?.dataset.agent;
+      const agent = agents.find((item) => item.id === id);
+      if (!agent || !canResetSeat(agent)) return;
+      if (!window.confirm("仅在换设备丢失本机 ~/.byoh-seats 记忆目录导致无法重新入桌时使用。确认重置该 AI 在当前房间的记忆代数吗？")) return;
+      const targetRoom = agent.activeRoom;
+      void mutate(button, async () => {
+        const updated = await request(`${agentPath(id)}/reset-seat`, { room: targetRoom });
+        if (signal.aborted) return;
+        updateAgent(updated);
+        const message = "已重置该 AI 在当前房间的记忆代数，新设备可用 --reset-memory 重新连接。";
+        feedback.textContent = message;
+        notify?.(message, "success");
+      });
     } else if (button.matches("[data-agent-disconnect]")) {
       const id = button.closest("[data-agent]").dataset.agent;
       if (!window.confirm("断开设备会撤销当前连接和未使用的配对码。AI 仍保留所选房间。继续吗？")) return;

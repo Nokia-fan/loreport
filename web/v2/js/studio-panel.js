@@ -106,7 +106,7 @@ function parseTemplateStatuses(text) {
   return list;
 }
 
-export function createStudioPanel({ roomId, user, act, onBringAgent, manageAgentHref, getActiveChannel, audioControl }) {
+export function createStudioPanel({ roomId, user, act, onBringAgent, manageAgentHref, getActiveChannel, audioControl, onLeaveRoom }) {
   let currentView = null;
   let lastSeatsDigest = "";
   let lastModulesDigest = "";
@@ -301,11 +301,20 @@ export function createStudioPanel({ roomId, user, act, onBringAgent, manageAgent
 
   function openSeatManageModal(seat) {
     const view = currentView;
-    const owner = view.owner === user?.id;
+    const isOwner = view.owner === user?.id;
+    const isKp = view.me?.role === "kp";
     const isSelf = seat.id === view.me?.id;
-    const canSetRole = owner || (view.me?.role === "kp" && seat.owner !== view.owner);
+    const canSetRole = isOwner || (isKp && seat.owner !== view.owner);
     const isAiAdmin = seat.kind === "ai" && seat.admin === user?.id;
     const canRename = isSelf || isAiAdmin;
+    const isOwnerHumanSeat = seat.kind !== "ai" && seat.owner === view.owner;
+    const canRemove = Boolean(
+      !view.siteArchived &&
+      view.kind !== "lounge" &&
+      (isOwner || (isKp && seat.role !== "kp")) &&
+      !isSelf &&
+      !isOwnerHumanSeat
+    );
 
     const nameInput = el("input", { type: "text", value: seat.name || "", maxlength: "80", disabled: !canRename });
     const roleSel = el(
@@ -360,6 +369,24 @@ export function createStudioPanel({ roomId, user, act, onBringAgent, manageAgent
         ]);
       },
       buildFooter: (footer, close) => {
+        if (canRemove) {
+          const removeBtn = el("button", {
+            type: "button",
+            class: "btn-danger",
+            style: { marginRight: "auto" },
+            onClick: () => runGuarded(removeBtn, async () => {
+              if (!window.confirm(`确定将「${seat.name}」移出房间吗？`)) return;
+              try {
+                await act("seat.remove", { seat: seat.id });
+                toast(`已将「${seat.name}」移出房间`, "info");
+                close();
+              } catch (err) {
+                toast(err.message || "移出席位失败", "error");
+              }
+            }),
+          }, "移出房间");
+          footer.append(removeBtn);
+        }
         const saveBtn = el("button", {
           type: "button",
           class: "btn-primary",
@@ -1088,7 +1115,14 @@ export function createStudioPanel({ roomId, user, act, onBringAgent, manageAgent
   function renderExportSection(view) {
     const isKp = view.me?.role === "kp";
     const isOwner = view.owner === user?.id;
-    const digest = JSON.stringify({ isKp, isOwner, kind: view.kind, archived: view.archived, siteArchived: view.siteArchived });
+    const digest = JSON.stringify({
+      isKp,
+      isOwner,
+      kind: view.kind,
+      archived: view.archived,
+      siteArchived: view.siteArchived,
+      meKind: view.me?.kind,
+    });
     if (digest === lastExportDigest) return;
     lastExportDigest = digest;
 
@@ -1110,6 +1144,26 @@ export function createStudioPanel({ roomId, user, act, onBringAgent, manageAgent
         }, view.archived ? "恢复战役" : "结团封存")
       : null;
 
+    const leaveBtn = !isOwner && view.kind !== "lounge" && !view.siteArchived && view.me?.kind !== "ai"
+      ? el("button", {
+          type: "button",
+          class: "btn-sm btn-danger",
+          "data-testid": "studio-leave-room",
+          onClick: () => runGuarded(leaveBtn, async () => {
+            if (!window.confirm("确定退出该房间吗？退出后需重新凭邀请码加入。")) return;
+            try {
+              await act("room.leave", {});
+              if (typeof onLeaveRoom === "function") {
+                await onLeaveRoom();
+              }
+              toast("已退出房间", "info");
+            } catch (err) {
+              toast(err.message || "退出房间失败", "error");
+            }
+          }),
+        }, "退出房间")
+      : null;
+
     exportHost.append(
       el(
         "div",
@@ -1120,7 +1174,8 @@ export function createStudioPanel({ roomId, user, act, onBringAgent, manageAgent
           { style: { display: "flex", flexWrap: "wrap", gap: "6px" } },
           el("a", { class: "btn btn-sm", href: api.exportUrl(roomId, "full"), download: "byoh-transcript.html" }, "完整战报 HTML"),
           el("a", { class: "btn btn-sm", href: api.exportUrl(roomId, "story"), download: "byoh-story.html" }, "纯故事版 HTML"),
-          archiveBtn
+          archiveBtn,
+          leaveBtn
         )
       )
     );

@@ -2,20 +2,49 @@ import { getRulesetMeta, getSeatStatusMeta, hasPerm, ROLE_LABELS } from "/v2/js/
 import { el, glyph, action, sheet, copyText, model, toast } from "./ui.js";
 import { bringAgent } from "./companions.js";
 
-function invitation(code) {
+function invitation(code, { act, onRotated } = {}) {
+  let currentCode = code;
   const { dialog, area } = sheet("邀请团友");
-  const value = el("code", { class: "invite-value" }, code);
+  const value = el("code", { class: "invite-value" }, currentCode);
   const note = el("p", { role: "status" }, "让团友在大厅点「凭码加入」，输入下方邀请码。");
-  const button = action(
+  const copyBtn = action(
     "复制邀请码",
     async () => {
-      const ok = await copyText(code);
+      const ok = await copyText(currentCode);
       note.textContent = ok ? "已复制，请把邀请码发给团友。" : "未能自动复制，选中上方邀请码即可手动复制。";
     },
     "solid",
     "copy",
   );
-  area.append(note, value, button);
+  const controls = [copyBtn];
+  if (typeof act === "function") {
+    const rotateBtn = action(
+      "重置邀请码",
+      async () => {
+        if (rotateBtn.disabled) return;
+        if (!window.confirm("重置后旧邀请码立即失效，继续吗？")) return;
+        rotateBtn.disabled = true;
+        try {
+          const res = await act("invite.rotate", {});
+          if (res?.invite) {
+            currentCode = res.invite;
+            value.textContent = currentCode;
+            onRotated?.(currentCode);
+          }
+          note.textContent = "邀请码已重置，旧邀请码已立即失效。";
+          toast("邀请码已重置", "ok");
+        } catch (err) {
+          toast(err.message || "重置邀请码失败", "error");
+        } finally {
+          if (rotateBtn.isConnected) rotateBtn.disabled = false;
+        }
+      },
+      "outline",
+      "restart",
+    );
+    controls.push(rotateBtn);
+  }
+  area.append(note, value, ...controls);
   dialog.showModal();
 }
 
@@ -28,7 +57,14 @@ export function partyPanel({ user, current, rooms, mention, refresh, act, getAct
 
   function showInvite() {
     if (!current() || !view) return;
-    if (view.invite && !view.siteArchived && view.kind !== "lounge") invitation(view.invite);
+    if (view.invite && !view.siteArchived && view.kind !== "lounge") {
+      invitation(view.invite, {
+        act,
+        onRotated: (nextCode) => {
+          if (view) view.invite = nextCode;
+        },
+      });
+    }
   }
   const invite = action("邀请团友", showInvite, "solid", "plus");
   invite.hidden = true;
