@@ -662,28 +662,37 @@ def dsh_stage(server, config, args, doctor, argv):
     signal.signal(signal.SIGTERM, stop_bridge)
     private_directory(stage.parent)
     private_directory(stage)
-    incoming, outcome = queue.Queue(1), queue.Queue(1)
-    accepted = threading.Lock()
+    incoming = queue.Queue()
+    state_lock = threading.Lock()
+    active = False
+    closed = False
     sent = threading.Event()
 
     def receive(name, data):
+        nonlocal active
         if (
             name != "activate"
             or not isinstance(data, dict)
             or not portable.CODE.fullmatch(data.get("code", ""))
         ):
             raise ValueError("需要大厅 AI 的一次性配对码。")
-        if not accepted.acquire(False):
-            raise ValueError("已有配对正在进行。")
-        incoming.put(data["code"])
+        reply_q = queue.Queue(1)
+        timed_out = threading.Event()
+        with state_lock:
+            if closed:
+                raise ValueError("预检进程已结束，请重新运行 doctor。")
+            if active:
+                raise ValueError("已有配对正在进行。")
+            active = True
+            incoming.put((data["code"], reply_q, timed_out))
         try:
-            result = outcome.get(timeout=STARTUP_TIMEOUT)
+            return reply_q.get(timeout=STARTUP_TIMEOUT)
         except queue.Empty:
-            accepted.release()
+            # Keep active=True until the main thread finishes this run_bridge
+            # call so a late result never races with or cross-talks into a
+            # subsequent activation.
+            timed_out.set()
             raise ValueError("配对结果未知，请先检查大厅。") from None
-        if not (isinstance(result, dict) and result.get("ok")):
-            accepted.release()
-        return result
 
     with contextlib.ExitStack() as stack:
         stack.enter_context(client.directory_lock(stage))
@@ -701,56 +710,113 @@ def dsh_stage(server, config, args, doctor, argv):
             )
         )
         deadline = time.monotonic() + 300
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return 0
-            try:
-                code = incoming.get(timeout=remaining)
-            except queue.Empty:
-                return 0
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    with state_lock:
+                        if not incoming.empty():
+                            code, reply_q, timed_out = incoming.get_nowait()
+                        else:
+                            closed = True
+                            return 0
+                else:
+                    try:
+                        code, reply_q, timed_out = incoming.get(timeout=remaining)
+                    except queue.Empty:
+                        with state_lock:
+                            if not incoming.empty():
+                                code, reply_q, timed_out = incoming.get_nowait()
+                            else:
+                                closed = True
+                                return 0
 
-            paired_ok = [False]
+                paired_ok = [False]
+                replied = [False]
 
-            def paired(result):
-                paired_ok[0] = True
-                stack.close()
-                outcome.put(result)
+                def reply_once(payload):
+                    if replied[0]:
+                        return
+                    replied[0] = True
+                    with contextlib.suppress(queue.Full):
+                        reply_q.put_nowait(payload)
 
-            try:
-                if not Path(
-                    config["workspace"]
-                ).is_dir() or fingerprint != client.archive_hash(dsh.settings(config)):
-                    outcome.put_nowait(
-                        {"ok": False, "error": "DSH 工作区或模型配置已变化，请重新预检。"}
+                def paired(result):
+                    nonlocal closed
+                    paired_ok[0] = True
+                    with state_lock:
+                        closed = True
+                    stack.close()
+                    reply_once(result)
+
+                try:
+                    if not Path(
+                        config["workspace"]
+                    ).is_dir() or fingerprint != client.archive_hash(dsh.settings(config)):
+                        with state_lock:
+                            closed = True
+                        sent.clear()
+                        reply_once(
+                            {
+                                "ok": False,
+                                "error": "DSH 工作区或模型配置已变化，请重新预检。",
+                            }
+                        )
+                        if not timed_out.is_set():
+                            sent.wait(2)
+                        return 1
+                    return run_bridge(
+                        server,
+                        code,
+                        args.memory,
+                        args.persona_dir,
+                        paired,
+                        config,
+                        recovery=args.token_store,
+                        host=args.host,
+                        master_card=args.master_card,
+                        reset_memory=reset_memory,
                     )
-                    sent.wait(2)
-                    return 1
-                return run_bridge(
-                    server,
-                    code,
-                    args.memory,
-                    args.persona_dir,
-                    paired,
-                    config,
-                    recovery=args.token_store,
-                    host=args.host,
-                    master_card=args.master_card,
-                    reset_memory=reset_memory,
-                )
-            except (client.BridgeError, WakeTransportError, OSError, ValueError) as exc:
-                error_text = (
-                    str(exc)
-                    if isinstance(exc, (client.BridgeError, WakeTransportError))
-                    else "DSH 接入失败，请重新检查大厅和授权。"
-                )
-                if paired_ok[0]:
-                    return 1
-                outcome.put_nowait({"ok": False, "error": error_text})
-                # Keep the staging process alive on a bad/expired pairing code so
-                # the user can retry with a fresh code without re-running doctor.
-                sent.wait(2)
-                sent.clear()
+                except (
+                    client.BridgeError,
+                    WakeTransportError,
+                    OSError,
+                    ValueError,
+                ) as exc:
+                    error_text = (
+                        str(exc)
+                        if isinstance(exc, (client.BridgeError, WakeTransportError))
+                        else "DSH 接入失败，请重新检查大厅和授权。"
+                    )
+                    if paired_ok[0]:
+                        return 1
+                    still_open = deadline - time.monotonic() > 0
+                    with state_lock:
+                        if still_open:
+                            active = False
+                        else:
+                            closed = True
+                    if not still_open:
+                        sent.clear()
+                    # Release active before waking receive() so an immediate
+                    # client retry on a bad code never races with the lock.
+                    reply_once({"ok": False, "error": error_text})
+                    # Keep the staging process alive on a bad/expired pairing code so
+                    # the user can retry with a fresh code without re-running doctor.
+                    if not still_open:
+                        if not timed_out.is_set():
+                            sent.wait(2)
+                        return 0
+                finally:
+                    if not replied[0]:
+                        with state_lock:
+                            closed = True
+                        reply_once(
+                            {"ok": False, "error": "DSH 预检进程已中断，请重新预检。"}
+                        )
+        finally:
+            with state_lock:
+                closed = True
 
 
 def stop_bridge(_signum, _frame):

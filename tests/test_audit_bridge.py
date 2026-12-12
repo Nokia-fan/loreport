@@ -1279,5 +1279,432 @@ class Pillar5ProxyCodexDSHResetAndDiagnosticsTests(unittest.TestCase):
         self.assertIn("NO_PROXY", doc)
 
 
+class BlindReviewBridgeP2Tests(unittest.TestCase):
+    def _dsh_turn(self, key_char="a", job_id="job-p2"):
+        return {
+            "key": key_char * 64,
+            "target": {"room": "room-1", "seat": "seat-1", "generation": 1},
+            "job": {
+                "id": job_id,
+                "seat": "seat-1",
+                "channel": "ic",
+                "step": 0,
+                "text": "行动吧",
+                "expires": time.time() + 120,
+                "wakeReason": "mention",
+                "wakeBy": "human",
+                "event": {"id": 1, "channel": "ic", "knowers": "public"},
+            },
+            "context": {
+                "snapshot": {
+                    "id": "room-1",
+                    "accessRevision": 2,
+                    "me": {"id": "seat-1", "role": "pl"},
+                    "events": [{"id": 1, "channel": "ic", "text": "行动吧"}],
+                }
+            },
+        }
+
+    def test_p2_2_codex_plain_text_and_nondict_fallback_strip_think_and_reject_blank(self):
+        stdout = b'{"type":"turn.completed"}\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            result_path = Path(tmp) / "out.json"
+
+            # Plain text fallback must use candidate (stripped of <think>...</think>), never raw message.
+            result_path.write_text(
+                json.dumps({"text": "<think>secret reasoning plan</think>\n我推开木门走了进去。"}),
+                encoding="utf-8",
+            )
+            parsed = wake_transports._read_reply(stdout, result_path)
+            self.assertEqual(parsed, {"text": "我推开木门走了进去。"})
+            self.assertNotIn("<think>", parsed["text"])
+            self.assertNotIn("secret reasoning plan", parsed["text"])
+
+            # Non-dict JSON fallback (number / list) must also use candidate without <think>.
+            for raw_text, expected in (
+                ("<think>internal thoughts</think>\n42", "42"),
+                ('<think>a</think><think>b</think>\n["step"]', '["step"]'),
+                ("<think>thought</think>\n```\n他低声回应。\n```", "他低声回应。"),
+            ):
+                with self.subTest(raw_text=raw_text):
+                    result_path.write_text(json.dumps({"text": raw_text}), encoding="utf-8")
+                    parsed = wake_transports._read_reply(stdout, result_path)
+                    self.assertEqual(parsed, {"text": expected})
+                    self.assertNotIn("<think>", parsed["text"])
+
+            # Blank candidate after stripping <think> or empty fence MUST still raise WakeTransportError.
+            for blank in (
+                "<think>only private reasoning</think>",
+                "<think>only reasoning</think>   \n\t ",
+                "<think>only reasoning</think>\n```\n   \n```",
+            ):
+                with self.subTest(blank=blank):
+                    result_path.write_text(json.dumps({"text": blank}), encoding="utf-8")
+                    with self.assertRaises(wake_transports.WakeTransportError):
+                        wake_transports._read_reply(stdout, result_path)
+
+    def test_p2_3_dsh_check_wires_verify_force_and_handles_legacy_workers_and_stubs(self):
+        turn = self._dsh_turn("d", "job-verify")
+
+        # 1. LocalExchange + Worker: periodic in-prompt check(False) skips verify_exchange(),
+        #    while check(True) before/after _answer forces verify_exchange().
+        with tempfile.TemporaryDirectory() as tmp, patch.object(dsh, "ACP") as cls:
+            root = Path(tmp)
+            adapter = client.FileAdapter(root / "ex")
+            client.atomic_json(adapter.root / "active.json", {"expires": time.time() + 120, "active": [turn["key"]]})
+            client.atomic_json(adapter.root / (turn["key"] + ".request.json"), turn)
+            worker = portable.Worker(Mock(), "ident", "at1_" + "a" * 43, root, root, None, None)
+            worker.ready = True
+            worker.access_revision = 2
+            worker.target = {"room": "room-1", "seat": "seat-1", "generation": 1, "accessRevision": 2}
+            worker.route = (Mock(), adapter)
+            worker.nudge = Mock()
+            worker.verify_exchange = Mock(return_value=True)
+            local_ex = portable.LocalExchange(worker)
+
+            wake_dir = root / "wake"
+            wake_dir.mkdir()
+            listener = wake.Listener(local_ex, {"agent": "dsh", "workspace": tmp, "session": None}, wake_dir)
+
+            verify_counts = {}
+
+            def make_acp(_cfg, _root, check=lambda: None):
+                peer = Mock()
+                peer.sid = "sess-verify"
+                peer._in_prompt = False
+                peer.awaiting_receipt = False
+                peer.document_material = []
+                peer.document_reads = 0
+                peer.__enter__ = Mock(return_value=peer)
+                peer.__exit__ = Mock(return_value=False)
+
+                def fake_prompt(_text):
+                    verify_counts["before_prompt"] = worker.verify_exchange.call_count
+                    peer._in_prompt = True
+                    # Simulate a periodic in-prompt liveness check (force=False) after interval.
+                    with patch.object(dsh.time, "monotonic", return_value=time.monotonic() + 10.0):
+                        check(False)
+                    verify_counts["after_in_prompt_check"] = worker.verify_exchange.call_count
+                    # Simulate a transient BridgeUnverified blip during in-prompt check(False):
+                    # tolerated without aborting because require_verified=True raises BridgeUnverified.
+                    worker.ready = False
+                    with patch.object(dsh.time, "monotonic", return_value=time.monotonic() + 20.0):
+                        check(False)
+                    worker.ready = True
+                    peer._in_prompt = False
+                    return '{"text":"已确认。"}'
+
+                peer.prompt.side_effect = fake_prompt
+                return peer
+
+            cls.side_effect = make_acp
+            local_ex.receipt = Mock(return_value={"result": "published", "eventId": 7})
+            result = dsh.play(listener, turn)
+            self.assertEqual(result, "published")
+            # check(True) before _answer verified once; in-prompt check(False) did NOT verify remotely;
+            # check(True) after _answer + wake_reply both verified!
+            self.assertEqual(verify_counts["before_prompt"], 1)
+            self.assertEqual(verify_counts["after_in_prompt_check"], 1)
+            self.assertEqual(worker.verify_exchange.call_count, 3)
+
+        # 2. Custom test stub whose poll() does not accept verify= falls back cleanly.
+        with tempfile.TemporaryDirectory() as tmp, patch.object(dsh, "ACP") as cls:
+            wake_dir = Path(tmp) / "wake"
+            wake_dir.mkdir()
+            ex = Mock()
+            ex.session = "stub-sess"
+            poll_calls = []
+
+            def legacy_stub_poll(*, key=None, skip=(), target=None, require_verified=False):
+                poll_calls.append((key, require_verified))
+                return turn
+
+            ex.poll.side_effect = legacy_stub_poll
+            ex.reply.return_value = {"queued": True}
+            ex.receipt.return_value = {"result": "published", "eventId": 9}
+            peer = cls.return_value.__enter__.return_value
+            peer.sid = "stub-acp"
+            peer._in_prompt = False
+            peer.prompt.return_value = '{"text":"兼容旧桩"}'
+            listener = wake.Listener(ex, {"agent": "dsh", "workspace": tmp, "session": None}, wake_dir)
+            self.assertEqual(dsh.play(listener, turn), "published")
+            self.assertGreaterEqual(len(poll_calls), 2)
+            self.assertTrue(all(rv is True for _, rv in poll_calls))
+
+        # 3. wake.Exchange.poll(verify=True) falls back cleanly against older workers
+        #    that reject "verify" with ValueError("invalid wake selection").
+        with tempfile.TemporaryDirectory() as tmp:
+            ex_dir = Path(tmp)
+            (ex_dir / portable.ROUTE).write_text("{}", encoding="utf-8")
+            seen_payloads = []
+
+            def older_worker_ipc(_dir, tool, payload, *, reply_timeout=7):
+                self.assertEqual(tool, "wake_poll")
+                seen_payloads.append(dict(payload))
+                if "verify" in payload:
+                    raise ValueError("invalid wake selection")
+                return {
+                    "session": "old-worker",
+                    "target": turn["target"],
+                    "uncertain": False,
+                    "turn": turn,
+                }
+
+            with patch.object(portable, "ipc_connection", side_effect=older_worker_ipc):
+                ex = wake.Exchange(ex_dir)
+                got1 = ex.poll(key=turn["key"], target=turn["target"], require_verified=True, verify=True)
+                got2 = ex.poll(key=turn["key"], target=turn["target"], require_verified=True, verify=True)
+            self.assertEqual(got1["key"], turn["key"])
+            self.assertEqual(got2["key"], turn["key"])
+            self.assertEqual(seen_payloads[0], {"key": turn["key"], "skip": [], "verify": True})
+            self.assertEqual(seen_payloads[1], {"key": turn["key"], "skip": []})
+            self.assertEqual(seen_payloads[2], {"key": turn["key"], "skip": []})
+
+    def test_p2_3_dsh_listen_reports_precommit_unexpected_errors_and_keeps_postcommit_unknown(self):
+        # 1. Pre-commit unexpected exceptions exhaust retries via listener.fail and report wake_fail / bridge.fail.
+        for label, exc in (
+            ("bridge_error", client.BridgeError("主卡读取失败")),
+            ("os_error", OSError(r"C:\Users\alice\secret.txt missing")),
+            ("value_error", ValueError("unexpected payload")),
+            ("key_error", KeyError("missing_field")),
+            ("type_error", TypeError("bad type")),
+            ("queue_empty", queue.Empty()),
+        ):
+            with self.subTest(precommit=label), tempfile.TemporaryDirectory() as tmp:
+                turn = self._dsh_turn("e", f"job-{label}")
+                ex = Mock()
+                ex.session = "sess-fail"
+
+                def poll(*, skip=(), require_verified=False, current=turn):
+                    if current["key"] in skip:
+                        raise wake.BridgeStopped("done")
+                    return current
+
+                ex.poll.side_effect = poll
+                listener = wake.Listener(ex, {"agent": "dsh", "workspace": tmp, "session": None}, Path(tmp))
+                with (
+                    patch.object(dsh, "play", side_effect=exc) as play_mock,
+                    patch.object(wake, "RETRY_DELAYS", (0, 0)),
+                    patch.object(wake, "POLL_INTERVAL", 0),
+                ):
+                    dsh.listen(listener)
+                self.assertEqual(play_mock.call_count, 3)
+                self.assertEqual(listener.records[turn["key"]]["status"], "failed")
+                self.assertEqual(listener.last_reply["result"], "failed")
+                ex.fail.assert_called_once()
+                fail_turn, fail_reason = ex.fail.call_args.args
+                self.assertEqual(fail_turn["key"], turn["key"])
+                self.assertNotIn("alice", fail_reason)
+                if isinstance(exc, client.BridgeError):
+                    self.assertIn("主卡读取失败", fail_reason)
+
+        # 2. Post-commit unexpected exceptions MUST stay "unknown" without retrying or calling exchange.fail.
+        for label, exc in (
+            ("os_error", OSError("late io")),
+            ("value_error", ValueError("late value")),
+            ("key_error", KeyError("late key")),
+        ):
+            with self.subTest(postcommit=label), tempfile.TemporaryDirectory() as tmp:
+                turn = self._dsh_turn("f", f"job-post-{label}")
+                ex = Mock()
+                ex.session = "sess-post"
+
+                def poll(*, skip=(), require_verified=False, current=turn):
+                    if current["key"] in skip:
+                        raise wake.BridgeStopped("done")
+                    return current
+
+                ex.poll.side_effect = poll
+                listener = wake.Listener(ex, {"agent": "dsh", "workspace": tmp, "session": None}, Path(tmp))
+
+                def fail_after_commit(_listener, _turn, *, attempts=1, state=None, err=exc):
+                    if state is not None:
+                        state["committed"] = True
+                    raise err
+
+                with (
+                    patch.object(dsh, "play", side_effect=fail_after_commit) as play_mock,
+                    patch.object(wake, "RETRY_DELAYS", (0, 0)),
+                    patch.object(wake, "POLL_INTERVAL", 0),
+                ):
+                    dsh.listen(listener)
+                play_mock.assert_called_once()
+                self.assertEqual(listener.records[turn["key"]]["status"], "unknown")
+                self.assertEqual(listener.last_reply["result"], "unknown")
+                ex.fail.assert_not_called()
+
+    def test_p2_4_dsh_stage_timeout_holds_lock_and_isolates_per_request_queue(self):
+        def _stage_setup(root, srv):
+            ws = root / "ws"
+            ws.mkdir(exist_ok=True)
+            cfg = {
+                "agent": "dsh",
+                "node": str(root / "node"),
+                "entry": str(root / "bin.js"),
+                "home": str(root / "dsh-home"),
+                "workspace": str(ws),
+                "profile": "acp",
+                "model": None,
+                "session": None,
+            }
+            fake_home = root / "home"
+            fake_home.mkdir(exist_ok=True)
+            args = argparse.Namespace(
+                memory=None,
+                persona_dir=None,
+                master_card=None,
+                token_store="memory",
+                host="other",
+                foreground=True,
+                reset_memory=False,
+            )
+            stage_key = client.archive_hash([
+                srv.origin,
+                agent_setup._norm_dsh_config(cfg),
+                None,
+                None,
+                "memory",
+                None,
+                False,
+            ])
+            return cfg, fake_home, args, fake_home / ".byoh-agents" / ("probe-" + stage_key)
+
+        srv = client.Server("http://127.0.0.1:8765")
+
+        # 1. Activation #1 times out while run_bridge is still running:
+        #    - Activation #2 during in-flight run_bridge is rejected ("已有配对正在进行。").
+        #    - Late failure of #1 does NOT raise queue.Full and does NOT cross-talk into #3.
+        #    - Activation #3 after #1 finishes succeeds cleanly with its own result.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg, fake_home, args, stage_dir = _stage_setup(root, srv)
+            ready_ev = threading.Event()
+            first_started = threading.Event()
+            release_first = threading.Event()
+            first_finished = threading.Event()
+            seen_codes = []
+            thread_errors = []
+
+            def fake_emit(obj):
+                if obj.get("status") == "awaiting_pair":
+                    ready_ev.set()
+
+            slow_bad = "a1_" + ("1" * 43)
+            concurrent_code = "a1_" + ("2" * 43)
+            fresh_good = "a1_" + ("3" * 43)
+
+            def fake_run_bridge(_srv, code, _mem, _pdir, paired_cb, _cfg, **_kw):
+                seen_codes.append(code)
+                if code == slow_bad:
+                    first_started.set()
+                    release_first.wait(timeout=5)
+                    try:
+                        raise client.BridgeError("旧配对码超时后失败")
+                    finally:
+                        first_finished.set()
+                paired_cb({"ok": True, "exchange": str(root / "ex-fresh")})
+                return 0
+
+            def run_stage():
+                try:
+                    agent_setup.dsh_stage(srv, cfg, args, "_doctor", [])
+                except BaseException as exc:  # pragma: no cover - asserted empty
+                    thread_errors.append(exc)
+
+            with (
+                patch.object(Path, "home", return_value=fake_home),
+                patch.object(agent_setup.signal, "signal"),
+                patch.object(agent_setup, "STARTUP_TIMEOUT", 0.15),
+                patch.object(dsh, "settings", return_value=([], [], None)),
+                patch.object(dsh, "preflight", return_value={"capability": "cold", "verification": "probed"}),
+                patch.object(agent_setup, "emit", side_effect=fake_emit),
+                patch.object(agent_setup, "run_bridge", side_effect=fake_run_bridge),
+            ):
+                worker_thread = threading.Thread(target=run_stage, daemon=True)
+                worker_thread.start()
+                try:
+                    self.assertTrue(ready_ev.wait(timeout=5))
+                    # Activation #1 hits STARTUP_TIMEOUT while run_bridge is still blocked.
+                    with self.assertRaisesRegex(ValueError, "配对结果未知"):
+                        portable.ipc_connection(stage_dir, "activate", {"code": slow_bad}, reply_timeout=5)
+                    self.assertTrue(first_started.is_set())
+
+                    # Activation #2 while run_bridge #1 is still running MUST be rejected.
+                    with self.assertRaisesRegex(ValueError, "已有配对正在进行"):
+                        portable.ipc_connection(stage_dir, "activate", {"code": concurrent_code}, reply_timeout=5)
+
+                    # Let run_bridge #1 fail late; staging must recover cleanly without queue.Full or cross-talk.
+                    release_first.set()
+                    self.assertTrue(first_finished.wait(timeout=5))
+                    # Retry briefly if main loop is just finishing its except block.
+                    res3 = None
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        try:
+                            res3 = portable.ipc_connection(stage_dir, "activate", {"code": fresh_good}, reply_timeout=5)
+                            break
+                        except ValueError as exc:
+                            if "已有配对正在进行" not in str(exc):
+                                raise
+                            time.sleep(0.02)
+                    self.assertEqual(res3, {"ok": True, "exchange": str(root / "ex-fresh")})
+                finally:
+                    release_first.set()
+                    worker_thread.join(timeout=5)
+            self.assertEqual(thread_errors, [])
+            self.assertEqual(seen_codes, [slow_bad, fresh_good])
+
+        # 2. Late success after STARTUP_TIMEOUT closes staging cleanly without blocking or crashing.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg, fake_home, args, stage_dir = _stage_setup(root, srv)
+            ready_ev = threading.Event()
+            release_late_ok = threading.Event()
+            thread_errors = []
+            slow_good = "a1_" + ("4" * 43)
+            second_code = "a1_" + ("5" * 43)
+
+            def fake_emit(obj):
+                if obj.get("status") == "awaiting_pair":
+                    ready_ev.set()
+
+            def fake_late_success(_srv, _code, _mem, _pdir, paired_cb, _cfg, **_kw):
+                release_late_ok.wait(timeout=5)
+                paired_cb({"ok": True, "exchange": str(root / "ex-late")})
+                return 0
+
+            def run_stage():
+                try:
+                    agent_setup.dsh_stage(srv, cfg, args, "_doctor", [])
+                except BaseException as exc:  # pragma: no cover - asserted empty
+                    thread_errors.append(exc)
+
+            with (
+                patch.object(Path, "home", return_value=fake_home),
+                patch.object(agent_setup.signal, "signal"),
+                patch.object(agent_setup, "STARTUP_TIMEOUT", 0.15),
+                patch.object(dsh, "settings", return_value=([], [], None)),
+                patch.object(dsh, "preflight", return_value={"capability": "cold", "verification": "probed"}),
+                patch.object(agent_setup, "emit", side_effect=fake_emit),
+                patch.object(agent_setup, "run_bridge", side_effect=fake_late_success),
+            ):
+                worker_thread = threading.Thread(target=run_stage, daemon=True)
+                worker_thread.start()
+                try:
+                    self.assertTrue(ready_ev.wait(timeout=5))
+                    with self.assertRaisesRegex(ValueError, "配对结果未知"):
+                        portable.ipc_connection(stage_dir, "activate", {"code": slow_good}, reply_timeout=5)
+                    with self.assertRaisesRegex(ValueError, "已有配对正在进行"):
+                        portable.ipc_connection(stage_dir, "activate", {"code": second_code}, reply_timeout=5)
+                    release_late_ok.set()
+                    worker_thread.join(timeout=5)
+                    self.assertFalse(worker_thread.is_alive())
+                    self.assertFalse((stage_dir / portable.ROUTE).exists())
+                finally:
+                    release_late_ok.set()
+                    worker_thread.join(timeout=5)
+            self.assertEqual(thread_errors, [])
+
+
 if __name__ == "__main__":
     unittest.main()

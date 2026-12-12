@@ -950,6 +950,24 @@ def _wait(listener, seq, max_wait, *, fallback=None):
         time.sleep(delay)
 
 
+def _poll_turn(exchange, *, key, target, require_verified, verify):
+    try:
+        return exchange.poll(
+            key=key,
+            target=target,
+            require_verified=require_verified,
+            verify=verify,
+        )
+    except TypeError as exc:
+        if "verify" not in str(exc):
+            raise
+        return exchange.poll(
+            key=key,
+            target=target,
+            require_verified=require_verified,
+        )
+
+
 def _exchange_dir(listener):
     directory = Path(listener.directory)
     if directory.name.endswith(".wake"):
@@ -1014,10 +1032,12 @@ def play(listener, turn, *, attempts=1, state=None, retry_hint=None):
         interval = 2.0 if in_prompt else 1.0
         if force or now >= last_check + interval:
             try:
-                latest = exchange.poll(
+                latest = _poll_turn(
+                    exchange,
                     key=turn["key"],
                     target=turn["target"],
-                    require_verified=force or not in_prompt,
+                    require_verified=True,
+                    verify=force,
                 )
             except (
                 wake.BridgeUnverified,
@@ -1413,7 +1433,26 @@ def listen(listener):
                     KeyError,
                     TypeError,
                     queue.Empty,
-                ):
+                ) as exc:
+                    if not state["committed"]:
+                        failed_attempts = state["attempts"]
+                        listener.last_reply = {
+                            "result": "retrying"
+                            if failed_attempts <= len(wake.RETRY_DELAYS)
+                            else "failed",
+                            "at": int(time.time() * 1000),
+                        }
+                        fail_reason = (
+                            str(exc).strip()
+                            if isinstance(exc, client.BridgeError) and str(exc).strip()
+                            else "DSH 回合处理异常，请重试。"
+                        )
+                        listener.fail(
+                            state["turn"],
+                            failed_attempts,
+                            fail_reason,
+                        )
+                        continue
                     result, reason = "unknown", "未取得可验证的 DSH 回帖回执。"
                 listener.mark(state["turn"], result, state["attempts"])
                 listener.last_reply = {"result": result, "at": int(time.time() * 1000)}

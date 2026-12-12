@@ -1365,9 +1365,9 @@ def _read_reply(stdout, result_path):
     try:
         response = json.loads(candidate)
     except ValueError:
-        response = {"text": message}
+        response = {"text": candidate}
     if not isinstance(response, dict):
-        response = {"text": message}
+        response = {"text": candidate}
     if not isinstance(response.get("text"), str) or not response["text"].strip():
         raise WakeTransportError("Codex CLI 产生了空白或无效的游戏回复。")
     return {

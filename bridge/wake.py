@@ -169,6 +169,7 @@ class Exchange:
         client.check_path(self.marker, file=True)
         self.portable = self.marker.is_file()
         self.native_wake = self.portable
+        self.supports_verify = True
         self.session = None
         self.legacy_claim = None
         self.last_target = None
@@ -179,7 +180,7 @@ class Exchange:
         try:
             if self.native_wake:
                 payload = {"key": key, "skip": list(skip)}
-                if verify is True:
+                if verify is True and self.supports_verify:
                     payload["verify"] = True
                 try:
                     result = portable.ipc_connection(
@@ -189,10 +190,29 @@ class Exchange:
                         reply_timeout=IPC_TIMEOUT,
                     )
                 except ValueError as exc:
-                    if str(exc) != "unknown tool":
+                    if "verify" in payload and str(exc) == "invalid wake selection":
+                        # Older portable workers reject the optional "verify" flag
+                        # because they already run verify_exchange() on every wake_poll.
+                        self.supports_verify = False
+                        payload.pop("verify", None)
+                        try:
+                            result = portable.ipc_connection(
+                                self.directory,
+                                "wake_poll",
+                                payload,
+                                reply_timeout=IPC_TIMEOUT,
+                            )
+                        except ValueError as retry_exc:
+                            if str(retry_exc) != "unknown tool":
+                                raise
+                            self.native_wake = False
+                            result = None
+                    elif str(exc) == "unknown tool":
+                        self.native_wake = False
+                        result = None
+                    else:
                         raise
-                    self.native_wake = False
-                else:
+                if result is not None:
                     session = result["session"]
                     if self.session is not None and self.session != session:
                         raise BridgeStopped("The paired bridge was replaced.")
