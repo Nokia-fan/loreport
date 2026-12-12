@@ -5,12 +5,11 @@
  */
 
 import { isSeatThinking } from "./contract.js";
-import { el, formatShortTime, toast, uid } from "./dom.js";
+import { createImeGuard, el, formatShortTime, toast, uid } from "./dom.js";
 
 export function createIdleChatDock({ act, onOpenFullOoc }) {
   let currentView = null;
   let collapsed = false;
-  let isComposing = false;
   let sending = false;
   let pendingActionId = null;
   let isNearBottom = true;
@@ -73,6 +72,7 @@ export function createIdleChatDock({ act, onOpenFullOoc }) {
   const input = el("textarea", {
     class: "idle-chat-input",
     rows: "1",
+    maxlength: "16000",
     placeholder: "说点场外闲聊…",
     "data-testid": "idle-chat-input",
   });
@@ -84,11 +84,10 @@ export function createIdleChatDock({ act, onOpenFullOoc }) {
     "data-testid": "idle-chat-send",
   }, "发送");
 
-  input.addEventListener("compositionstart", () => { isComposing = true; });
-  input.addEventListener("compositionend", () => { isComposing = false; });
+  const imeGuard = createImeGuard(input);
   input.addEventListener("input", () => { pendingActionId = null; });
   input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey && !isComposing && !e.isComposing) {
+    if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && !imeGuard.isComposing(e)) {
       e.preventDefault();
       submitIdle();
     }

@@ -71,7 +71,9 @@ function signIn(settings, current, next = "") {
           await api[mode](account, pass);
           accounts?.postMessage("change");
           if (current()) {
-            if (next) history.replaceState(null, "", location.pathname + (next === "agents" ? "#agents" : ""));
+            if (next === "agents") history.replaceState(null, "", location.pathname + "#agents");
+            else if (next) history.replaceState(null, "", location.pathname);
+            if (dialog.open) dialog.close();
             await show(next);
           }
         }
@@ -167,6 +169,12 @@ function leaveRoom() {
   return show();
 }
 
+function handleAuthExpired(err) {
+  // Preserve current hash (#room/<id> or #agents) so re-login returns directly!
+  const msg = err?.message || "登录状态已失效，请重新登录。";
+  return show().then(() => toast(msg, "error"));
+}
+
 async function show(intent = "") {
   const run = ++navigation;
   const current = () => run === navigation;
@@ -219,7 +227,7 @@ async function show(intent = "") {
       nav.append(account);
       if (roomId) {
         const { mountTable } = await import("./table.js");
-        if (current()) cleanup = mountTable({ page, bar, nav, roomId, user, current, leaveRoom, rooms });
+        if (current()) cleanup = mountTable({ page, bar, nav, roomId, user, current, leaveRoom, onAuthInvalid: handleAuthExpired, rooms });
       } else {
         const { mountClub } = await import("./club.js");
         if (current())
@@ -231,6 +239,7 @@ async function show(intent = "") {
             user,
             current,
             visitRoom,
+            onAuthInvalid: handleAuthExpired,
             agents: location.hash === "#agents",
             intent,
           });

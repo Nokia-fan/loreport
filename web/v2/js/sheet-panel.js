@@ -48,16 +48,83 @@ function findCoreMax(card, maxAliases) {
   return null;
 }
 
+function isPendingApproval(res, view) {
+  if (res?.status === "pending" || res?.pending === true || (Array.isArray(res?.pending) && res.pending.length > 0)) {
+    return true;
+  }
+  if (res?.status === "applied") return false;
+  return Boolean(view?.settings?.cardApproval && !hasPerm(view, "cards"));
+}
+
+function describeCardChange(change) {
+  if (!change || typeof change !== "object") return "角色卡变更";
+  const kind = change.kind;
+  if (kind === "core") {
+    const key = change.key || "数值";
+    if (change.action === "delta") {
+      const n = Number(change.value || 0);
+      return `数值 ${key} ${n >= 0 ? "+" : ""}${n}`;
+    }
+    if (change.action === "half") return `数值 ${key} 减半`;
+    return `数值 ${key} = ${change.value ?? ""}`;
+  }
+  if (kind === "archive") {
+    const raw = String(change.value ?? "").replace(/\s+/g, " ").trim();
+    const preview = raw.length > 42 ? `${raw.slice(0, 42)}…` : raw;
+    return `栏目「${change.key || ""}」${preview ? `：${preview}` : "（清空）"}`;
+  }
+  if (kind === "archive_sync") {
+    const count = change.archive && typeof change.archive === "object" ? Object.keys(change.archive).length : 0;
+    return `同步完整档案（${count} 个栏目）`;
+  }
+  if (kind === "status") {
+    if (change.remove) return `移除状态「${change.name || ""}」`;
+    const rounds = Number(change.rounds || 0);
+    return `添加状态「${change.name || ""}」${rounds > 0 ? `（${rounds} 轮）` : "（持续）"}${change.public ? " · 公开" : ""}`;
+  }
+  if (kind === "appearance") {
+    const raw = String(change.value ?? "").replace(/\s+/g, " ").trim();
+    return `更新外貌：${raw.length > 42 ? `${raw.slice(0, 42)}…` : (raw || "（清空）")}`;
+  }
+  if (kind === "item") {
+    return `${change.action === "remove" ? "移除" : "获得"}物品「${change.item || ""}」`;
+  }
+  if (kind === "import") {
+    const coreCnt = change.core && typeof change.core === "object" ? Object.keys(change.core).length : 0;
+    const archCnt = change.archive && typeof change.archive === "object" ? Object.keys(change.archive).length : 0;
+    return `导入角色卡（${coreCnt} 项数值、${archCnt} 个栏目）`;
+  }
+  if (kind === "resource_key") {
+    return `资源快捷映射 ${change.resource || ""} → ${change.key || "默认"}`;
+  }
+  return Object.entries(change).map(([k, v]) => `${k}=${typeof v === "object" ? "…" : v}`).join(" · ");
+}
+
 export function createSheetPanel({ act, onQuickRollAttribute }) {
   let currentView = null;
   let selectedCardId = "";
   let statSearch = "";
   let lastRenderDigest = "";
+  let lastRequestsDigest = "";
 
   const root = el("div", {
     style: { display: "flex", flexDirection: "column", gap: "12px" },
     "data-testid": "panel-sheet",
   });
+
+  async function runGuarded(btn, fn) {
+    if (btn && btn.disabled) return;
+    if (btn) btn.disabled = true;
+    try {
+      await fn();
+    } finally {
+      if (btn && btn.isConnected) btn.disabled = false;
+    }
+  }
+
+  function getLatestCard(cardId) {
+    return (currentView?.game?.cards || []).find((c) => c.id === cardId) || null;
+  }
 
   const topSelectorBar = el("div", { style: { display: "flex", gap: "6px", alignItems: "center" } });
   const cardPicker = el("select", { style: { flex: "1" }, "aria-label": "切换角色卡", "data-testid": "sheet-card-select" });
@@ -83,10 +150,49 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
 
   topSelectorBar.append(cardPicker, createMyCardBtn, createNpcBtn);
 
-  const detailHost = el("div", { style: { display: "flex", flexDirection: "column", gap: "12px" } });
+  // Persistent hosts so the stat search input is NEVER destroyed on live polls
+  const headAndVitalsHost = el("div", { style: { display: "flex", flexDirection: "column", gap: "12px" } });
+
+  const statsCardTitle = el("h3", { class: "tool-card-title" }, "核心数值");
+  const addStatBtn = el("button", {
+    type: "button",
+    class: "btn-xs btn-soft",
+    onClick: () => {
+      const card = getLatestCard(selectedCardId);
+      if (card) openEditStatModal(card, "", 0);
+    },
+  }, "+ 数值");
+  const searchBox = el("input", {
+    type: "search",
+    value: "",
+    placeholder: "筛选属性或技能…",
+    style: { padding: "5px 9px", fontSize: "12px" },
+    onInput: () => {
+      statSearch = searchBox.value.trim().toLowerCase();
+      renderStatGrid();
+    },
+  });
+  const statsGrid = el("div", { class: "stats-grid" });
+  const statsCard = el(
+    "div",
+    { class: "tool-card", hidden: true },
+    el("div", { class: "tool-card-head" }, statsCardTitle, addStatBtn),
+    searchBox,
+    statsGrid
+  );
+
+  const extraDetailHost = el("div", { style: { display: "flex", flexDirection: "column", gap: "12px" } });
   const requestsHost = el("div", { style: { display: "flex", flexDirection: "column", gap: "8px" } });
 
-  root.append(topSelectorBar, detailHost, requestsHost);
+  root.append(topSelectorBar, headAndVitalsHost, statsCard, extraDetailHost, requestsHost);
+
+  function notifyChangeOutcome(res, appliedMsg) {
+    if (isPendingApproval(res, currentView)) {
+      toast("已提交主持审批", "info");
+    } else {
+      toast(appliedMsg, "ok");
+    }
+  }
 
   function openCreateCardModal(isNpc) {
     const nameInput = el("input", {
@@ -105,28 +211,58 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
         setTimeout(() => nameInput.focus(), 20);
       },
       buildFooter: (footer, close) => {
-        footer.append(
-          el("button", { type: "button", class: "btn-ghost", onClick: close }, "取消"),
-          el("button", {
-            type: "button",
-            class: "btn-primary",
-            onClick: async () => {
-              const name = nameInput.value.trim();
-              if (!name) {
-                toast("请输入角色名称", "warn");
-                return;
-              }
-              const data = isNpc ? { name, npc: true, seat: null } : { name };
-              try {
-                await act("game.card_create", data);
-                toast(`角色卡「${name}」已创建`, "ok");
-                close();
-              } catch (err) {
-                toast(err.message || "建卡失败", "error");
-              }
-            },
-          }, "确认创建")
-        );
+        const submitBtn = el("button", {
+          type: "button",
+          class: "btn-primary",
+          onClick: () => runGuarded(submitBtn, async () => {
+            const name = nameInput.value.trim();
+            if (!name) {
+              toast("请输入角色名称", "warn");
+              return;
+            }
+            const data = isNpc ? { name, npc: true, seat: null } : { name };
+            try {
+              await act("game.card_create", data);
+              toast(`角色卡「${name}」已创建`, "ok");
+              close();
+            } catch (err) {
+              toast(err.message || "建卡失败", "error");
+            }
+          }),
+        }, "确认创建");
+        footer.append(el("button", { type: "button", class: "btn-ghost", onClick: close }, "取消"), submitBtn);
+      },
+    });
+  }
+
+  function openRenameCardModal(card) {
+    const nameInput = el("input", { type: "text", value: card.name || "", maxlength: "100", placeholder: "新的角色卡名称" });
+    openModal({
+      title: `重命名角色卡 · ${card.name}`,
+      buildBody: (body) => {
+        body.append(el("label", { class: "field" }, el("span", { class: "field-label" }, "角色名称"), nameInput));
+        setTimeout(() => nameInput.focus(), 20);
+      },
+      buildFooter: (footer, close) => {
+        const submitBtn = el("button", {
+          type: "button",
+          class: "btn-primary",
+          onClick: () => runGuarded(submitBtn, async () => {
+            const name = nameInput.value.trim();
+            if (!name) {
+              toast("请输入角色名称", "warn");
+              return;
+            }
+            try {
+              await act("game.card_rename", { card: card.id, name });
+              toast(`角色卡已重命名为「${name}」`, "ok");
+              close();
+            } catch (err) {
+              toast(err.message || "重命名失败", "error");
+            }
+          }),
+        }, "保存名称");
+        footer.append(el("button", { type: "button", class: "btn-ghost", onClick: close }, "取消"), submitBtn);
       },
     });
   }
@@ -149,23 +285,21 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
         setTimeout(() => input.focus(), 20);
       },
       buildFooter: (footer, close) => {
-        footer.append(
-          el("button", { type: "button", class: "btn-ghost", onClick: close }, "取消"),
-          el("button", {
-            type: "button",
-            class: "btn-primary",
-            onClick: async () => {
-              if (!input.value.trim()) return;
-              try {
-                await act("game.st", { card: card.id, text: input.value.trim() });
-                toast("属性录入已提交", "ok");
-                close();
-              } catch (err) {
-                toast(err.message || "录入失败", "error");
-              }
-            },
-          }, "提交录入")
-        );
+        const submitBtn = el("button", {
+          type: "button",
+          class: "btn-primary",
+          onClick: () => runGuarded(submitBtn, async () => {
+            if (!input.value.trim()) return;
+            try {
+              const res = await act("game.st", { card: card.id, text: input.value.trim() });
+              notifyChangeOutcome(res, "属性录入已生效");
+              close();
+            } catch (err) {
+              toast(err.message || "录入失败", "error");
+            }
+          }),
+        }, "提交录入");
+        footer.append(el("button", { type: "button", class: "btn-ghost", onClick: close }, "取消"), submitBtn);
       },
     });
   }
@@ -183,23 +317,21 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
         setTimeout(() => input.focus(), 20);
       },
       buildFooter: (footer, close) => {
-        footer.append(
-          el("button", { type: "button", class: "btn-ghost", onClick: close }, "取消"),
-          el("button", {
-            type: "button",
-            class: "btn-primary",
-            onClick: async () => {
-              if (!input.value.trim()) return;
-              try {
-                await act("game.import", { card: card.id, text: input.value });
-                toast("角色卡文本导入已提交", "ok");
-                close();
-              } catch (err) {
-                toast(err.message || "导入失败", "error");
-              }
-            },
-          }, "导入")
-        );
+        const submitBtn = el("button", {
+          type: "button",
+          class: "btn-primary",
+          onClick: () => runGuarded(submitBtn, async () => {
+            if (!input.value.trim()) return;
+            try {
+              const res = await act("game.import", { card: card.id, text: input.value });
+              notifyChangeOutcome(res, "角色卡文本导入已生效");
+              close();
+            } catch (err) {
+              toast(err.message || "导入失败", "error");
+            }
+          }),
+        }, "导入");
+        footer.append(el("button", { type: "button", class: "btn-ghost", onClick: close }, "取消"), submitBtn);
       },
     });
   }
@@ -214,6 +346,9 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
       el("option", { value: "delta" }, "增减变化量 (delta)"),
       el("option", { value: "half" }, "数值减半 (half)")
     );
+    actionSel.addEventListener("change", () => {
+      valInput.disabled = actionSel.value === "half";
+    });
 
     openModal({
       title: key ? `修改数值 · ${key}` : "新增数值项",
@@ -228,26 +363,24 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
         setTimeout(() => (key ? valInput : keyInput).focus(), 20);
       },
       buildFooter: (footer, close) => {
-        footer.append(
-          el("button", { type: "button", class: "btn-ghost", onClick: close }, "取消"),
-          el("button", {
-            type: "button",
-            class: "btn-primary",
-            onClick: async () => {
-              const k = keyInput.value.trim();
-              if (!k) return;
-              const change = { kind: "core", key: k, action: actionSel.value };
-              if (actionSel.value !== "half") change.value = Number(valInput.value || 0);
-              try {
-                await act("game.change", { card: card.id, change });
-                toast(`已提交 ${k} 变更`, "ok");
-                close();
-              } catch (err) {
-                toast(err.message || "修改失败", "error");
-              }
-            },
-          }, "保存")
-        );
+        const submitBtn = el("button", {
+          type: "button",
+          class: "btn-primary",
+          onClick: () => runGuarded(submitBtn, async () => {
+            const k = keyInput.value.trim();
+            if (!k) return;
+            const change = { kind: "core", key: k, action: actionSel.value };
+            if (actionSel.value !== "half") change.value = Number(valInput.value || 0);
+            try {
+              const res = await act("game.change", { card: card.id, change });
+              notifyChangeOutcome(res, `已更新数值 ${k}`);
+              close();
+            } catch (err) {
+              toast(err.message || "修改失败", "error");
+            }
+          }),
+        }, "保存");
+        footer.append(el("button", { type: "button", class: "btn-ghost", onClick: close }, "取消"), submitBtn);
       },
     });
   }
@@ -264,34 +397,33 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
           el("label", { class: "field" }, el("span", { class: "field-label" }, "持续轮数（0 表示持续）"), roundsInput),
           el("label", { class: "checkbox-row" }, pubCheck, "对其他席位公开此状态")
         );
+        setTimeout(() => nameInput.focus(), 20);
       },
       buildFooter: (footer, close) => {
-        footer.append(
-          el("button", { type: "button", class: "btn-ghost", onClick: close }, "取消"),
-          el("button", {
-            type: "button",
-            class: "btn-primary",
-            onClick: async () => {
-              const name = nameInput.value.trim();
-              if (!name) return;
-              try {
-                await act("game.change", {
-                  card: card.id,
-                  change: {
-                    kind: "status",
-                    name,
-                    rounds: Math.max(0, Number(roundsInput.value || 0)),
-                    public: pubCheck.checked,
-                  },
-                });
-                toast(`已添加状态「${name}」`, "ok");
-                close();
-              } catch (err) {
-                toast(err.message || "添加状态失败", "error");
-              }
-            },
-          }, "添加")
-        );
+        const submitBtn = el("button", {
+          type: "button",
+          class: "btn-primary",
+          onClick: () => runGuarded(submitBtn, async () => {
+            const name = nameInput.value.trim();
+            if (!name) return;
+            try {
+              const res = await act("game.change", {
+                card: card.id,
+                change: {
+                  kind: "status",
+                  name,
+                  rounds: Math.max(0, Number(roundsInput.value || 0)),
+                  public: pubCheck.checked,
+                },
+              });
+              notifyChangeOutcome(res, `已添加状态「${name}」`);
+              close();
+            } catch (err) {
+              toast(err.message || "添加状态失败", "error");
+            }
+          }),
+        }, "添加");
+        footer.append(el("button", { type: "button", class: "btn-ghost", onClick: close }, "取消"), submitBtn);
       },
     });
   }
@@ -307,31 +439,70 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
           el("label", { class: "field" }, el("span", { class: "field-label" }, "栏目名"), keyInput),
           el("label", { class: "field" }, el("span", { class: "field-label" }, "正文"), textInput)
         );
+        setTimeout(() => (sectionKey ? textInput : keyInput).focus(), 20);
       },
       buildFooter: (footer, close) => {
-        footer.append(
-          el("button", { type: "button", class: "btn-ghost", onClick: close }, "取消"),
-          el("button", {
+        if (sectionKey) {
+          const deleteBtn = el("button", {
             type: "button",
-            class: "btn-primary",
-            onClick: async () => {
-              const k = keyInput.value.trim();
-              if (!k) return;
-              const nextArchive = { ...(card.archive || {}), [k]: textInput.value };
+            class: "btn-danger",
+            onClick: () => runGuarded(deleteBtn, async () => {
+              if (!window.confirm(`确定删除档案栏目「${sectionKey}」吗？`)) return;
+              const fresh = getLatestCard(card.id) || card;
+              const nextArchive = { ...(fresh.archive || {}) };
+              delete nextArchive[sectionKey];
               try {
-                await act("game.card_sync", {
+                const res = await act("game.card_sync", {
                   card: card.id,
-                  base: card.archiveVersion ?? 0,
+                  base: fresh.archiveVersion ?? 0,
                   archive: nextArchive,
                 });
-                toast(`档案「${k}」已保存`, "ok");
+                notifyChangeOutcome(res, `已删除栏目「${sectionKey}」`);
                 close();
               } catch (err) {
-                toast(err.message || "保存档案失败", "error");
+                toast(err.message || "删除栏目失败", "error");
               }
-            },
-          }, "保存档案")
-        );
+            }),
+          }, "删除栏目");
+          footer.append(deleteBtn);
+        }
+        const submitBtn = el("button", {
+          type: "button",
+          class: "btn-primary",
+          onClick: () => runGuarded(submitBtn, async () => {
+            const k = keyInput.value.trim();
+            if (!k) {
+              toast("请输入栏目名", "warn");
+              return;
+            }
+            try {
+              let res;
+              if (sectionKey && k !== sectionKey) {
+                // Rename section using the latest archive snapshot
+                const fresh = getLatestCard(card.id) || card;
+                const nextArchive = { ...(fresh.archive || {}) };
+                delete nextArchive[sectionKey];
+                nextArchive[k] = textInput.value;
+                res = await act("game.card_sync", {
+                  card: card.id,
+                  base: fresh.archiveVersion ?? 0,
+                  archive: nextArchive,
+                });
+              } else {
+                // Single-section update avoids version conflicts and cardApproval deadlocks!
+                res = await act("game.change", {
+                  card: card.id,
+                  change: { kind: "archive", key: k, value: textInput.value },
+                });
+              }
+              notifyChangeOutcome(res, `档案「${k}」已保存`);
+              close();
+            } catch (err) {
+              toast(err.message || "保存档案失败", "error");
+            }
+          }),
+        }, "保存档案");
+        footer.append(el("button", { type: "button", class: "btn-ghost", onClick: close }, "取消"), submitBtn);
       },
     });
   }
@@ -355,23 +526,21 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
         }
       },
       buildFooter: (footer, close) => {
-        footer.append(
-          el("button", { type: "button", class: "btn-ghost", onClick: close }, "取消"),
-          el("button", {
-            type: "button",
-            class: "btn-primary",
-            onClick: async () => {
-              const chosen = [...checks.entries()].filter(([, cb]) => cb.checked).map(([id]) => id);
-              try {
-                await act("game.share", { card: card.id, key: sectionKey, seats: chosen });
-                toast("分享权限已更新", "ok");
-                close();
-              } catch (err) {
-                toast(err.message || "更新分享失败", "error");
-              }
-            },
-          }, "确认保存")
-        );
+        const submitBtn = el("button", {
+          type: "button",
+          class: "btn-primary",
+          onClick: () => runGuarded(submitBtn, async () => {
+            const chosen = [...checks.entries()].filter(([, cb]) => cb.checked).map(([id]) => id);
+            try {
+              await act("game.share", { card: card.id, key: sectionKey, seats: chosen });
+              toast("分享权限已更新", "ok");
+              close();
+            } catch (err) {
+              toast(err.message || "更新分享失败", "error");
+            }
+          }),
+        }, "确认保存");
+        footer.append(el("button", { type: "button", class: "btn-ghost", onClick: close }, "取消"), submitBtn);
       },
     });
   }
@@ -406,27 +575,25 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
         );
       },
       buildFooter: (footer, close) => {
-        footer.append(
-          el("button", { type: "button", class: "btn-ghost", onClick: close }, "取消"),
-          el("button", {
-            type: "button",
-            class: "btn-primary",
-            onClick: async () => {
-              try {
-                const res = await act("game.settle", {
-                  card: card.id,
-                  roll: rollSel.value,
-                  key: keyInput.value.trim() || "HP",
-                  direction: dirSel.value,
-                });
-                toast(res?.status === "pending" ? "结算已提交主持审核" : "数值结算已应用", "ok");
-                close();
-              } catch (err) {
-                toast(err.message || "结算失败", "error");
-              }
-            },
-          }, "确认结算")
-        );
+        const submitBtn = el("button", {
+          type: "button",
+          class: "btn-primary",
+          onClick: () => runGuarded(submitBtn, async () => {
+            try {
+              const res = await act("game.settle", {
+                card: card.id,
+                roll: rollSel.value,
+                key: keyInput.value.trim() || "HP",
+                direction: dirSel.value,
+              });
+              notifyChangeOutcome(res, "数值结算已应用");
+              close();
+            } catch (err) {
+              toast(err.message || "结算失败", "error");
+            }
+          }),
+        }, "确认结算");
+        footer.append(el("button", { type: "button", class: "btn-ghost", onClick: close }, "取消"), submitBtn);
       },
     });
   }
@@ -464,12 +631,13 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
           toast("JSON 格式或角色卡 ID 不匹配", "error");
           return;
         }
-        await act("game.card_sync", {
+        const fresh = getLatestCard(card.id) || card;
+        const res = await act("game.card_sync", {
           card: card.id,
-          base: parsed.archiveVersion ?? card.archiveVersion ?? 0,
+          base: parsed.archiveVersion ?? fresh.archiveVersion ?? 0,
           archive: parsed.archive,
         });
-        toast("已从本地 JSON 同步档案", "ok");
+        notifyChangeOutcome(res, "已从本地 JSON 同步档案");
       } catch (err) {
         toast(err.message || "读取或同步 JSON 失败", "error");
       }
@@ -477,15 +645,78 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
     fileInput.click();
   }
 
-  function renderCardDetail() {
-    clear(detailHost);
+  function renderStatGrid() {
+    clear(statsGrid);
     if (!currentView) return;
+    const rs = normalizeRuleset(currentView);
+    const cards = currentView.game?.cards || [];
+    const card = cards.find((c) => c.id === selectedCardId) || cards[0];
+    if (!card || card.core === undefined) return;
+    const writable = isRoomWritable(currentView) && currentView.me?.role !== "observer";
+    const canEdit = writable && (card.seat === currentView.me?.id || hasPerm(currentView, "cards"));
+    const coreEntries = Object.entries(card.core || {});
+    const filtered = coreEntries.filter(([k]) => !statSearch || k.toLowerCase().includes(statSearch));
+    if (!filtered.length) {
+      statsGrid.append(
+        el(
+          "div",
+          { class: "field-hint", style: { gridColumn: "1 / -1" } },
+          coreEntries.length ? "无匹配属性或技能。" : "暂无属性，可点击「.st 录入」快速导入。"
+        )
+      );
+      return;
+    }
+    for (const [k, v] of filtered) {
+      const num = Number(v);
+      let subTag = null;
+      if (rs === "coc" && Number.isFinite(num) && num > 0) {
+        subTag = el("span", { class: "stat-half" }, `${Math.floor(num / 2)}/${Math.floor(num / 5)}`);
+      } else if (rs === "dnd" && Number.isFinite(num) && DND_CORE_SIX.has(k.toLowerCase())) {
+        const mod = Math.floor((num - 10) / 2);
+        subTag = el("span", { class: "stat-mod" }, mod >= 0 ? `+${mod}` : String(mod));
+      }
+
+      statsGrid.append(
+        el(
+          "button",
+          {
+            type: "button",
+            class: "stat-cell",
+            title: canEdit ? "左键带入检定，右键编辑数值" : "点击带入检定",
+            onClick: () => {
+              if (onQuickRollAttribute) {
+                onQuickRollAttribute(card.id, k);
+              } else if (canEdit) {
+                openEditStatModal(card, k, v);
+              }
+            },
+            onContextmenu: (e) => {
+              if (!canEdit) return;
+              e.preventDefault();
+              openEditStatModal(card, k, v);
+            },
+          },
+          el("span", { class: "stat-cell-key" }, k),
+          el("span", { class: "stat-cell-val" }, el("span", null, String(v)), subTag)
+        )
+      );
+    }
+  }
+
+  function renderCardDetail() {
+    clear(headAndVitalsHost);
+    clear(extraDetailHost);
+    if (!currentView) {
+      statsCard.hidden = true;
+      return;
+    }
 
     const rs = normalizeRuleset(currentView);
     const cards = currentView.game?.cards || [];
     const card = cards.find((c) => c.id === selectedCardId) || cards[0];
     if (!card) {
-      detailHost.append(
+      statsCard.hidden = true;
+      headAndVitalsHost.append(
         el("div", { class: "empty-state" }, "房间内暂无可见角色卡。点击右上角「+ 建卡」创建你的角色。")
       );
       return;
@@ -498,7 +729,11 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
 
     // Header Summary Card
     const headerBadges = [];
-    if (card.npc) headerBadges.push(el("span", { class: "badge badge-accent" }, "NPC"));
+    if (card.npc) {
+      headerBadges.push(el("span", { class: "badge badge-accent" }, "NPC"));
+      if (card.public === true) headerBadges.push(el("span", { class: "badge badge-ok" }, "公开"));
+      else if (card.public === false) headerBadges.push(el("span", { class: "badge" }, "仅主持"));
+    }
     if (card.seat === currentView.me?.id) headerBadges.push(el("span", { class: "badge badge-ok" }, "我的角色"));
     if (!isFull && card.condition) headerBadges.push(el("span", { class: "badge badge-warn" }, card.condition));
 
@@ -507,7 +742,8 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
       headerActions.append(
         el("button", { type: "button", class: "btn-xs btn-soft", onClick: () => openStModal(card) }, ".st 录入"),
         el("button", { type: "button", class: "btn-xs", onClick: () => openImportTextModal(card) }, "文本导入"),
-        el("button", { type: "button", class: "btn-xs", onClick: () => openSettleModal(card) }, "骰点结算")
+        el("button", { type: "button", class: "btn-xs", onClick: () => openSettleModal(card) }, "骰点结算"),
+        el("button", { type: "button", class: "btn-xs btn-ghost", onClick: () => openRenameCardModal(card) }, "改名")
       );
       if (!card.npc && card.seat === currentView.me?.id) {
         headerActions.append(
@@ -517,20 +753,64 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
       }
     }
     if (card.npc && isCardAdmin && writable) {
-      headerActions.append(
-        el("button", {
+      if (card.public === true || card.public === false) {
+        const nextPub = !card.public;
+        const visBtn = el("button", {
           type: "button",
           class: "btn-xs",
-          onClick: async () => {
+          onClick: () => runGuarded(visBtn, async () => {
+            try {
+              await act("game.card_visibility", { card: card.id, public: nextPub });
+              toast(nextPub ? "已公开此 NPC 角色卡" : "已将此 NPC 角色卡设为仅主持可见", "ok");
+            } catch (err) {
+              toast(err.message || "切换可见性失败", "error");
+            }
+          }),
+        }, nextPub ? "公开 NPC" : "隐藏 NPC");
+        headerActions.append(visBtn);
+      } else {
+        const pubBtn = el("button", {
+          type: "button",
+          class: "btn-xs",
+          onClick: () => runGuarded(pubBtn, async () => {
             try {
               await act("game.card_visibility", { card: card.id, public: true });
               toast("已公开此 NPC 角色卡", "ok");
             } catch (err) {
               toast(err.message || "切换可见性失败", "error");
             }
-          },
-        }, "公开 NPC")
-      );
+          }),
+        }, "公开 NPC");
+        const hideBtn = el("button", {
+          type: "button",
+          class: "btn-xs btn-ghost",
+          onClick: () => runGuarded(hideBtn, async () => {
+            try {
+              await act("game.card_visibility", { card: card.id, public: false });
+              toast("已隐藏此 NPC 角色卡", "ok");
+            } catch (err) {
+              toast(err.message || "切换可见性失败", "error");
+            }
+          }),
+        }, "隐藏 NPC");
+        headerActions.append(pubBtn, hideBtn);
+      }
+    }
+    if (canEdit) {
+      const delCardBtn = el("button", {
+        type: "button",
+        class: "btn-xs btn-danger",
+        onClick: () => runGuarded(delCardBtn, async () => {
+          if (!window.confirm(`确定删除角色卡「${card.name || card.id}」吗？此操作不可撤销。`)) return;
+          try {
+            await act("game.card_delete", { card: card.id });
+            toast(`角色卡「${card.name}」已删除`, "info");
+          } catch (err) {
+            toast(err.message || "删除角色卡失败", "error");
+          }
+        }),
+      }, "删除卡");
+      headerActions.append(delCardBtn);
     }
 
     const headCard = el(
@@ -540,7 +820,7 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
         "div",
         { class: "tool-card-head" },
         el("h3", { class: "tool-card-title" }, card.name || card.id),
-        el("div", { style: { display: "flex", gap: "5px" } }, headerBadges)
+        el("div", { style: { display: "flex", gap: "5px", flexWrap: "wrap" } }, headerBadges)
       ),
       card.appearance
         ? el("div", { class: "field-hint", style: { lineHeight: "1.55" } }, card.appearance)
@@ -550,12 +830,12 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
         : null,
       headerActions.childNodes.length ? headerActions : null
     );
-    detailHost.append(headCard);
+    headAndVitalsHost.append(headCard);
 
     if (!isFull) {
-      // Teammate limited projection
+      statsCard.hidden = true;
       if ((card.statuses || []).length) {
-        detailHost.append(
+        extraDetailHost.append(
           el(
             "div",
             { class: "tool-card" },
@@ -566,7 +846,7 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
       }
       const sharedEntries = Object.entries(card.archive || {});
       if (sharedEntries.length) {
-        detailHost.append(
+        extraDetailHost.append(
           el(
             "div",
             { class: "tool-card" },
@@ -591,13 +871,18 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
         const maxVal = findCoreMax(card, vd.maxAliases);
         const pct = (val !== undefined && maxVal) ? Math.max(0, Math.min(100, (Number(val) / maxVal) * 100)) : (val !== undefined ? 100 : 0);
 
-        const quickDelta = async (delta) => {
+        const decBtn = el("button", { type: "button", class: "btn-xs" }, "-1");
+        const incBtn = el("button", { type: "button", class: "btn-xs" }, "+1");
+        const quickDelta = (btn, delta) => runGuarded(btn, async () => {
           try {
-            await act("game.change", { card: card.id, change: { kind: "core", key: coreKey, action: "delta", value: delta } });
+            const res = await act("game.change", { card: card.id, change: { kind: "core", key: coreKey, action: "delta", value: delta } });
+            if (isPendingApproval(res, currentView)) toast("已提交主持审批", "info");
           } catch (err) {
             toast(err.message || "更新失败", "error");
           }
-        };
+        });
+        decBtn.addEventListener("click", () => quickDelta(decBtn, -1));
+        incBtn.addEventListener("click", () => quickDelta(incBtn, 1));
 
         return el(
           "div",
@@ -614,117 +899,55 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
             ? el(
                 "div",
                 { class: "vital-controls" },
-                el("button", { type: "button", class: "btn-xs", onClick: () => quickDelta(-1) }, "-1"),
-                el("button", { type: "button", class: "btn-xs", onClick: () => quickDelta(1) }, "+1"),
+                decBtn,
+                incBtn,
                 el("button", { type: "button", class: "btn-xs btn-ghost", onClick: () => openEditStatModal(card, coreKey, val ?? 0) }, "改")
               )
             : null
         );
       })
     );
-    detailHost.append(vitalsGrid);
+    headAndVitalsHost.append(vitalsGrid);
 
-    // 2. Core Stats & Skills Grid
-    const coreEntries = Object.entries(card.core || {});
-    const searchBox = el("input", {
-      type: "search",
-      value: statSearch,
-      placeholder: rs === "coc" ? "筛选调查员技能或属性…" : "筛选属性或数值…",
-      style: { padding: "5px 9px", fontSize: "12px" },
-      onInput: () => {
-        statSearch = searchBox.value.trim().toLowerCase();
-        renderStatGrid();
-      },
-    });
-    const statsGrid = el("div", { class: "stats-grid" });
-
-    function renderStatGrid() {
-      clear(statsGrid);
-      const filtered = coreEntries.filter(([k]) => !statSearch || k.toLowerCase().includes(statSearch));
-      if (!filtered.length) {
-        statsGrid.append(el("div", { class: "field-hint", style: { gridColumn: "1 / -1" } }, "暂无匹配属性，可点击「.st 录入」快速导入。"));
-        return;
-      }
-      for (const [k, v] of filtered) {
-        const num = Number(v);
-        let subTag = null;
-        if (rs === "coc" && Number.isFinite(num) && num > 0) {
-          subTag = el("span", { class: "stat-half" }, `${Math.floor(num / 2)}/${Math.floor(num / 5)}`);
-        } else if (rs === "dnd" && Number.isFinite(num) && DND_CORE_SIX.has(k.toLowerCase())) {
-          const mod = Math.floor((num - 10) / 2);
-          subTag = el("span", { class: "stat-mod" }, mod >= 0 ? `+${mod}` : String(mod));
-        }
-
-        statsGrid.append(
-          el(
-            "button",
-            {
-              type: "button",
-              class: "stat-cell",
-              title: "点击直接带入检定，右键或使用「+ 数值」编辑",
-              onClick: () => {
-                if (onQuickRollAttribute) {
-                  onQuickRollAttribute(card.id, k);
-                } else if (canEdit) {
-                  openEditStatModal(card, k, v);
-                }
-              },
-            },
-            el("span", { class: "stat-cell-key" }, k),
-            el("span", { class: "stat-cell-val" }, el("span", null, String(v)), subTag)
-          )
-        );
-      }
-    }
+    // 2. Persistent Stats Card (searchBox stays mounted & keeps focus/IME!)
+    statsCard.hidden = false;
+    statsCardTitle.textContent = rs === "coc" ? "调查员属性与技能" : rs === "dnd" ? "六维属性与能力" : "核心数值";
+    searchBox.placeholder = rs === "coc" ? "筛选调查员技能或属性…" : "筛选属性或数值…";
+    addStatBtn.hidden = !canEdit;
     renderStatGrid();
-
-    detailHost.append(
-      el(
-        "div",
-        { class: "tool-card" },
-        el(
-          "div",
-          { class: "tool-card-head" },
-          el("h3", { class: "tool-card-title" }, rs === "coc" ? "调查员属性与技能" : rs === "dnd" ? "六维属性与能力" : "核心数值"),
-          canEdit
-            ? el("button", { type: "button", class: "btn-xs btn-soft", onClick: () => openEditStatModal(card, "", 0) }, "+ 数值")
-            : null
-        ),
-        searchBox,
-        statsGrid
-      )
-    );
 
     // 3. Statuses & Appearance
     const statusChips = el(
       "div",
       { class: "status-chips" },
       (card.statuses || []).length
-        ? card.statuses.map((st) =>
-            el(
+        ? card.statuses.map((st) => {
+            const rmBtn = canEdit
+              ? el("button", {
+                  type: "button",
+                  class: "btn-ghost btn-xs",
+                  style: { padding: "0 3px" },
+                  onClick: () => runGuarded(rmBtn, async () => {
+                    try {
+                      const res = await act("game.change", { card: card.id, change: { kind: "status", name: st.name, remove: true } });
+                      notifyChangeOutcome(res, `已移除状态「${st.name}」`);
+                    } catch (err) {
+                      toast(err.message || "移除状态失败", "error");
+                    }
+                  }),
+                }, "✕")
+              : null;
+            return el(
               "span",
               { class: `badge ${st.expired ? "badge-danger" : st.public ? "badge-ok" : ""}` },
               `${st.name}${st.rounds ? ` (${st.rounds}轮)` : ""}${st.expired ? " · 到期" : ""}`,
-              canEdit
-                ? el("button", {
-                    type: "button",
-                    class: "btn-ghost btn-xs",
-                    style: { padding: "0 3px" },
-                    onClick: async () => {
-                      try {
-                        await act("game.change", { card: card.id, change: { kind: "status", name: st.name, remove: true } });
-                      } catch (err) {
-                        toast(err.message || "移除状态失败", "error");
-                      }
-                    },
-                  }, "✕")
-                : null
-            )
-          )
+              rmBtn
+            );
+          })
         : el("span", { class: "field-hint" }, "当前无异常状态")
     );
 
-    detailHost.append(
+    extraDetailHost.append(
       el(
         "div",
         { class: "tool-card" },
@@ -746,22 +969,20 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
                       title: `编辑公开外貌 · ${card.name}`,
                       buildBody: (b) => b.append(inp),
                       buildFooter: (f, close) => {
-                        f.append(
-                          el("button", { type: "button", class: "btn-ghost", onClick: close }, "取消"),
-                          el("button", {
-                            type: "button",
-                            class: "btn-primary",
-                            onClick: async () => {
-                              try {
-                                await act("game.change", { card: card.id, change: { kind: "appearance", value: inp.value } });
-                                toast("外貌已更新", "ok");
-                                close();
-                              } catch (err) {
-                                toast(err.message || "更新失败", "error");
-                              }
-                            },
-                          }, "保存")
-                        );
+                        const saveBtn = el("button", {
+                          type: "button",
+                          class: "btn-primary",
+                          onClick: () => runGuarded(saveBtn, async () => {
+                            try {
+                              const res = await act("game.change", { card: card.id, change: { kind: "appearance", value: inp.value } });
+                              notifyChangeOutcome(res, "外貌已更新");
+                              close();
+                            } catch (err) {
+                              toast(err.message || "更新失败", "error");
+                            }
+                          }),
+                        }, "保存");
+                        f.append(el("button", { type: "button", class: "btn-ghost", onClick: close }, "取消"), saveBtn);
                       },
                     });
                   },
@@ -773,9 +994,80 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
       )
     );
 
-    // 4. Archive Sections (Background / Inventory / Spells / Secrets)
+    // 4. Quick Inventory Items Card (kind: "item")
+    const bagLines = String(card.archive?.["背包"] || "")
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    const itemInput = el("input", {
+      type: "text",
+      maxlength: "120",
+      placeholder: "物品名（如 手电筒 / 治疗药水 ×2）",
+      style: { padding: "5px 9px", fontSize: "12px" },
+    });
+    const addItemBtn = el("button", {
+      type: "button",
+      class: "btn-xs btn-soft",
+      style: { flexShrink: "0" },
+      onClick: () => runGuarded(addItemBtn, async () => {
+        const item = itemInput.value.trim();
+        if (!item) return;
+        try {
+          const res = await act("game.change", { card: card.id, change: { kind: "item", action: "add", item } });
+          itemInput.value = "";
+          notifyChangeOutcome(res, `已放入物品「${item}」`);
+        } catch (err) {
+          toast(err.message || "添加物品失败", "error");
+        }
+      }),
+    }, "+ 物品");
+    itemInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
+        e.preventDefault();
+        addItemBtn.click();
+      }
+    });
+
+    if (canEdit || bagLines.length) {
+      extraDetailHost.append(
+        el(
+          "div",
+          { class: "tool-card" },
+          el("div", { class: "tool-card-head" }, el("h3", { class: "tool-card-title" }, `🎒 快捷背包 (${bagLines.length})`)),
+          bagLines.length
+            ? el(
+                "div",
+                { class: "status-chips" },
+                bagLines.map((line) => {
+                  const baseName = line.replace(/^\s*[-*•]\s*/, "").replace(/\s*[:：×xX]\s*\d+\s*$/, "").trim() || line;
+                  const rmItemBtn = canEdit
+                    ? el("button", {
+                        type: "button",
+                        class: "btn-ghost btn-xs",
+                        style: { padding: "0 3px" },
+                        title: `消耗或移除 ${baseName}`,
+                        onClick: () => runGuarded(rmItemBtn, async () => {
+                          try {
+                            const res = await act("game.change", { card: card.id, change: { kind: "item", action: "remove", item: baseName } });
+                            notifyChangeOutcome(res, `已消耗/移除「${baseName}」`);
+                          } catch (err) {
+                            toast(err.message || "移除物品失败", "error");
+                          }
+                        }),
+                      }, "−")
+                    : null;
+                  return el("span", { class: "badge" }, line, rmItemBtn);
+                })
+              )
+            : el("span", { class: "field-hint" }, "背包为空"),
+          canEdit ? el("div", { style: { display: "flex", gap: "6px" } }, itemInput, addItemBtn) : null
+        )
+      );
+    }
+
+    // 5. Archive Sections (Background / Inventory / Spells / Secrets)
     const archiveEntries = Object.entries(card.archive || {});
-    detailHost.append(
+    extraDetailHost.append(
       el(
         "div",
         { class: "tool-card" },
@@ -815,55 +1107,89 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
   }
 
   function renderRequests(view) {
-    clear(requestsHost);
     const pending = (view?.game?.requests || []).filter((r) => r.status === "pending");
-    if (!pending.length) return;
     const isCardAdmin = hasPerm(view, "cards") && isRoomWritable(view);
     const cardMap = new Map((view?.game?.cards || []).map((c) => [c.id, c.name]));
+    const seatMap = new Map((view?.seats || []).map((s) => [s.id, s.name]));
+
+    const digest = JSON.stringify({
+      isCardAdmin,
+      pending,
+      cards: pending.map((r) => cardMap.get(r.card) || r.card),
+      seats: pending.map((r) => seatMap.get(r.seat) || r.seat),
+    });
+    if (digest === lastRequestsDigest) return;
+    lastRequestsDigest = digest;
+
+    clear(requestsHost);
+    if (!pending.length) return;
+
+    const bulkControls = isCardAdmin && pending.length > 1
+      ? (() => {
+          const approveAllBtn = el("button", { type: "button", class: "btn-xs btn-primary" }, "全部通过");
+          const rejectAllBtn = el("button", { type: "button", class: "btn-xs btn-danger" }, "全部驳回");
+          const runBulk = async (approve) => {
+            if (approveAllBtn.disabled || rejectAllBtn.disabled) return;
+            approveAllBtn.disabled = rejectAllBtn.disabled = true;
+            try {
+              await act("game.review", { all: true, approve });
+              toast(approve ? `已批量通过 ${pending.length} 条改卡申请` : `已批量驳回 ${pending.length} 条改卡申请`, approve ? "ok" : "info");
+            } catch (err) {
+              toast(err.message || "批量审批失败", "error");
+              if (approveAllBtn.isConnected) approveAllBtn.disabled = false;
+              if (rejectAllBtn.isConnected) rejectAllBtn.disabled = false;
+            }
+          };
+          approveAllBtn.addEventListener("click", () => runBulk(true));
+          rejectAllBtn.addEventListener("click", () => runBulk(false));
+          return el("div", { style: { display: "flex", gap: "5px" } }, approveAllBtn, rejectAllBtn);
+        })()
+      : null;
 
     requestsHost.append(
       el(
         "div",
         { class: "tool-card" },
-        el("h3", { class: "tool-card-title" }, `待审批改卡申请 (${pending.length})`),
-        pending.map((req) =>
-          el(
+        el(
+          "div",
+          { class: "tool-card-head" },
+          el("h3", { class: "tool-card-title" }, `待审批改卡申请 (${pending.length})`),
+          bulkControls
+        ),
+        pending.map((req) => {
+          const cardTitle = cardMap.get(req.card) || req.card;
+          const requester = seatMap.get(req.seat) || "";
+          const desc = describeCardChange(req.change);
+
+          let actionControls = el("span", { class: "badge badge-warn" }, "等待主持审核");
+          if (isCardAdmin) {
+            const okBtn = el("button", { type: "button", class: "btn-xs btn-primary" }, "通过");
+            const noBtn = el("button", { type: "button", class: "btn-xs btn-danger" }, "驳回");
+            const reviewOne = async (approve) => {
+              if (okBtn.disabled || noBtn.disabled) return;
+              okBtn.disabled = noBtn.disabled = true;
+              try {
+                await act("game.review", { id: req.id, approve });
+                toast(approve ? "已通过改卡申请" : "已驳回申请", approve ? "ok" : "info");
+              } catch (err) {
+                toast(err.message || (approve ? "审批失败" : "驳回失败"), "error");
+                if (okBtn.isConnected) okBtn.disabled = false;
+                if (noBtn.isConnected) noBtn.disabled = false;
+              }
+            };
+            okBtn.addEventListener("click", () => reviewOne(true));
+            noBtn.addEventListener("click", () => reviewOne(false));
+            actionControls = el("div", { style: { display: "flex", gap: "6px", marginTop: "4px" } }, okBtn, noBtn);
+          }
+
+          return el(
             "div",
             { class: "archive-item" },
-            el("div", { style: { fontSize: "12px", fontWeight: "600" } }, `${cardMap.get(req.card) || req.card} · ${req.change?.kind || ""}`),
-            el("div", { class: "field-hint font-mono" }, JSON.stringify(req.change)),
-            isCardAdmin
-              ? el(
-                  "div",
-                  { style: { display: "flex", gap: "6px", marginTop: "4px" } },
-                  el("button", {
-                    type: "button",
-                    class: "btn-xs btn-primary",
-                    onClick: async () => {
-                      try {
-                        await act("game.review", { id: req.id, approve: true });
-                        toast("已通过改卡申请", "ok");
-                      } catch (err) {
-                        toast(err.message || "审批失败", "error");
-                      }
-                    },
-                  }, "通过"),
-                  el("button", {
-                    type: "button",
-                    class: "btn-xs btn-danger",
-                    onClick: async () => {
-                      try {
-                        await act("game.review", { id: req.id, approve: false });
-                        toast("已驳回申请", "info");
-                      } catch (err) {
-                        toast(err.message || "驳回失败", "error");
-                      }
-                    },
-                  }, "驳回")
-                )
-              : el("span", { class: "badge badge-warn" }, "等待主持审核")
-          )
-        )
+            el("div", { style: { fontSize: "12px", fontWeight: "600" } }, `${cardTitle}${requester ? ` · ${requester}` : ""}`),
+            el("div", { class: "field-hint" }, desc),
+            actionControls
+          );
+        })
       )
     );
   }

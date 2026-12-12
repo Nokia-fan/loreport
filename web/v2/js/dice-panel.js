@@ -24,10 +24,12 @@ export function createDicePanel({ act }) {
   let dndAdv = "normal";
   let selectedCardId = "";
   let selectedAttr = "";
+  let pendingPrefill = null; // { cardId, attrKey } preserved across async view updates
   let rolling = false;
   let lastStructureKey = "";
   let lastRollsDigest = "";
   let lastMacrosDigest = "";
+  let submitBtnEl = null;
 
   const root = el("div", {
     style: { display: "flex", flexDirection: "column", gap: "14px" },
@@ -38,7 +40,15 @@ export function createDicePanel({ act }) {
   const cardSelect = el("select", { "aria-label": "选择角色卡" });
   const attrSelect = el("select", { "aria-label": "选择属性或技能" });
   const targetInput = el("input", { type: "number", placeholder: "目标值" });
+  const targetHintEl = el("div", { class: "field-hint", hidden: true });
   const exprInput = el("input", { type: "text", value: "1d20", placeholder: "如 2d6+3 或 1d100" });
+  const cocExprInput = el("input", {
+    type: "text",
+    value: "",
+    placeholder: "如 1d4 / 1d6+1d4 / 2d6+4 / 3d6",
+    "aria-label": "CoC 自由骰式",
+    "data-testid": "coc-free-expr",
+  });
   const modInput = el("input", { type: "number", value: "0", placeholder: "调整值" });
   const attrModeSelect = el(
     "select",
@@ -58,15 +68,56 @@ export function createDicePanel({ act }) {
   const initCheckbox = el("input", { type: "checkbox" });
   const initCheckboxWrap = el("label", { class: "checkbox-row", hidden: true }, initCheckbox, "录入我的先攻值");
 
+  function syncCocTargetHint() {
+    const sys = activeRollSystem();
+    if (sys !== "coc") {
+      targetHintEl.hidden = true;
+      return;
+    }
+    if (selectedCardId && selectedAttr) {
+      const card = getWritableCards(currentView).find((c) => c.id === selectedCardId);
+      const val = card?.core?.[selectedAttr];
+      targetInput.placeholder = val !== undefined ? `读卡 ${selectedAttr} (${val})，输入可改手动` : `读卡 ${selectedAttr}`;
+      targetHintEl.textContent = val !== undefined
+        ? `当前使用角色卡「${selectedAttr} = ${val}」；若要手动指定目标值，直接输入即可覆盖。`
+        : `当前已选属性「${selectedAttr}」；直接输入目标值将改用手动目标。`;
+      targetHintEl.hidden = false;
+    } else {
+      targetInput.placeholder = "技能值 1–99";
+      targetHintEl.hidden = true;
+    }
+  }
+
   cardSelect.addEventListener("change", () => {
+    pendingPrefill = null;
     selectedCardId = cardSelect.value;
     selectedAttr = "";
     syncAttributeDropdown();
+    syncCocTargetHint();
   });
   attrSelect.addEventListener("change", () => {
+    pendingPrefill = null;
     selectedAttr = attrSelect.value;
-    if (selectedAttr && !labelInput.value.trim()) {
-      labelInput.placeholder = `检定：${selectedAttr}`;
+    if (selectedAttr) {
+      if (activeRollSystem() === "coc") targetInput.value = "";
+      if (!labelInput.value.trim()) {
+        labelInput.placeholder = `检定：${selectedAttr}`;
+      }
+    }
+    syncCocTargetHint();
+  });
+  targetInput.addEventListener("input", () => {
+    if (activeRollSystem() === "coc" && targetInput.value !== "" && selectedAttr) {
+      pendingPrefill = null;
+      selectedAttr = "";
+      attrSelect.value = "";
+      syncCocTargetHint();
+    }
+  });
+  cocExprInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
+      e.preventDefault();
+      fireCocFreeExpr();
     }
   });
   visibilitySelect.addEventListener("change", () => {
@@ -123,6 +174,10 @@ export function createDicePanel({ act }) {
 
   function syncCardAndAudienceDropdowns(view) {
     const cards = getWritableCards(view);
+    if (pendingPrefill && cards.some((c) => c.id === pendingPrefill.cardId)) {
+      selectedCardId = pendingPrefill.cardId;
+      selectedAttr = pendingPrefill.attrKey;
+    }
     const sig = cards.map((c) => `${c.id}:${c.name}`).join("|");
     if (cardSelect.dataset.sig !== sig) {
       cardSelect.dataset.sig = sig;
@@ -134,10 +189,15 @@ export function createDicePanel({ act }) {
       if (!selectedCardId && view?.me?.id && cards.some((c) => c.id === view.me.id)) {
         selectedCardId = view.me.id;
       }
-      cardSelect.value = cards.some((c) => c.id === selectedCardId) ? selectedCardId : "";
-      selectedCardId = cardSelect.value;
+    }
+    if (cards.some((c) => c.id === selectedCardId)) {
+      cardSelect.value = selectedCardId;
+    } else if (!pendingPrefill) {
+      cardSelect.value = "";
+      selectedCardId = "";
     }
     syncAttributeDropdown();
+    syncCocTargetHint();
 
     // KP-only visibility option
     const isMainKp = view?.me?.role === "kp";
@@ -164,16 +224,30 @@ export function createDicePanel({ act }) {
     const cards = getWritableCards(currentView);
     const card = cards.find((c) => c.id === selectedCardId);
     const keys = card && card.core ? Object.keys(card.core) : [];
-    const sig = `${selectedCardId}|${keys.map((k) => `${k}:${card.core[k]}`).join(",")}`;
-    if (attrSelect.dataset.sig === sig) return;
-    attrSelect.dataset.sig = sig;
-    clear(attrSelect);
-    attrSelect.appendChild(el("option", { value: "" }, card ? "手动输入（不读卡）" : "先选角色卡"));
-    for (const k of keys) {
-      attrSelect.appendChild(el("option", { value: k }, `${k} (${card.core[k]})`));
+    const pendingKey = pendingPrefill && pendingPrefill.cardId === selectedCardId ? pendingPrefill.attrKey : "";
+    const sig = `${selectedCardId}|${pendingKey}|${keys.map((k) => `${k}:${card.core[k]}`).join(",")}`;
+    if (attrSelect.dataset.sig !== sig) {
+      attrSelect.dataset.sig = sig;
+      clear(attrSelect);
+      attrSelect.appendChild(el("option", { value: "" }, card ? "手动输入（不读卡）" : "先选角色卡"));
+      for (const k of keys) {
+        attrSelect.appendChild(el("option", { value: k }, `${k} (${card.core[k]})`));
+      }
+      if (pendingKey && !keys.includes(pendingKey)) {
+        attrSelect.appendChild(el("option", { value: pendingKey }, `${pendingKey} (同步中…)`));
+      }
     }
-    attrSelect.value = keys.includes(selectedAttr) ? selectedAttr : "";
-    selectedAttr = attrSelect.value;
+    if (pendingKey && keys.includes(pendingKey)) {
+      selectedAttr = pendingKey;
+      attrSelect.value = pendingKey;
+      pendingPrefill = null;
+    } else if (pendingKey) {
+      selectedAttr = pendingKey;
+      attrSelect.value = pendingKey;
+    } else {
+      attrSelect.value = keys.includes(selectedAttr) ? selectedAttr : "";
+      selectedAttr = attrSelect.value;
+    }
   }
 
   function activeRollSystem() {
@@ -194,6 +268,21 @@ export function createDicePanel({ act }) {
       }
     }
     return payload;
+  }
+
+  function fireCocFreeExpr() {
+    const expr = cocExprInput.value.trim();
+    if (!expr) {
+      toast("请输入骰式，如 1d6+1d4 或 2d6+4", "warn");
+      cocExprInput.focus();
+      return;
+    }
+    const lbl = labelInput.value.trim() || `自由骰式 ${expr}`;
+    const payload = { system: "coc", expression: expr, label: lbl };
+    if (currentView?.game?.collecting && initCheckbox.checked) {
+      payload.initiative = true;
+    }
+    return fireRoll(payload);
   }
 
   async function fireRoll(overrides = null) {
@@ -222,16 +311,30 @@ export function createDicePanel({ act }) {
         if (!data.attribute && targetInput.value !== "") {
           data.target = Number(targetInput.value);
         }
+        if (currentView.game?.collecting && initCheckbox.checked) {
+          data.initiative = true;
+        }
       } else if (sys === "dnd") {
-        if (dndAdv !== "normal") data.advantage = dndAdv;
+        const rawMod = modInput.value.trim();
+        const numMod = rawMod !== "" ? Number(rawMod) : 0;
+        const hasMod = rawMod !== "" && Number.isFinite(numMod) && numMod !== 0;
         if (data.attribute) {
+          if (dndAdv !== "normal") data.advantage = dndAdv;
           data.attributeMode = attrModeSelect.value;
+          if (hasMod) data.modifier = numMod;
         } else {
           const expr = exprInput.value.trim();
-          if (expr && !/^(?:1)?d20$/i.test(expr) && dndAdv === "normal") {
-            data.expression = expr;
+          const isBareD20 = !expr || /^(?:1)?d20$/i.test(expr);
+          const isD20Expr = /^(?:1)?d20(?:\s*[+-]\s*\d+)?$/i.test(expr);
+          if (isBareD20) {
+            if (dndAdv !== "normal") data.advantage = dndAdv;
+            data.modifier = Number.isFinite(numMod) ? numMod : 0;
           } else {
-            data.modifier = Number(modInput.value || 0);
+            data.expression = expr;
+            if (isD20Expr && dndAdv !== "normal") {
+              data.advantage = dndAdv;
+            }
+            if (hasMod) data.modifier = numMod;
           }
         }
         if (targetInput.value !== "") {
@@ -254,6 +357,7 @@ export function createDicePanel({ act }) {
     buildVisibilityPayload(data);
 
     rolling = true;
+    if (submitBtnEl) submitBtnEl.disabled = true;
     try {
       const res = await act("game.roll", data);
       if (res && res.total !== undefined) {
@@ -266,6 +370,7 @@ export function createDicePanel({ act }) {
       toast(err.message || "掷骰失败", "error");
     } finally {
       rolling = false;
+      if (submitBtnEl) submitBtnEl.disabled = false;
     }
   }
 
@@ -284,7 +389,7 @@ export function createDicePanel({ act }) {
 
   function quickCocCheck(resource, aliases, label) {
     const { card, key } = findCardResourceKey(resource, aliases);
-    const roll = { system: "coc", bonus: 0, label };
+    const roll = { system: "coc", bonus: cocBonus, label };
     if (key) return fireRoll({ ...roll, card: card.id, attribute: key });
     // An empty or pending card has no target. Don't roll against someone else's card.
     const input = el("input", { type: "number", required: true, step: "1", min: "0", inputmode: "numeric" });
@@ -392,11 +497,11 @@ export function createDicePanel({ act }) {
           "data-testid": "coc-quick-luck",
           onClick: () => quickCocCheck("luck", ["幸运", "LUCK", "运气"], "幸运检定"),
         }, "幸运检定"),
-        ["1d3", "1d6", "1d10"].map((expr) =>
+        ["1d3", "1d4", "1d6", "1d8", "1d10", "1d20"].map((expr) =>
           el("button", {
             type: "button",
             class: "quick-chip font-mono",
-            onClick: () => fireRoll({ system: "generic", expression: expr, label: `损失/伤害 ${expr}` }),
+            onClick: () => fireRoll({ system: "coc", expression: expr, label: `损失/伤害 ${expr}` }),
           }, expr)
         )
       );
@@ -448,8 +553,8 @@ export function createDicePanel({ act }) {
 
     // System-Specific Core Controls
     if (sys === "coc") {
-      targetInput.placeholder = "技能值 1–99";
-      targetInput.title = "选择角色卡属性后自动读取该值";
+      syncCocTargetHint();
+      initCheckboxWrap.hidden = !collecting;
       const bonusBtns = [-2, -1, 0, 1, 2].map((b) => {
         const text = b < 0 ? `${b} 惩` : b > 0 ? `+${b} 奖` : "常规";
         const btn = el("button", {
@@ -471,9 +576,29 @@ export function createDicePanel({ act }) {
         el("div", { class: "form-row" },
           el("label", { class: "field" }, el("span", { class: "field-label" }, "目标技能值"), targetInput),
           el("label", { class: "field" }, el("span", { class: "field-label" }, "检定标注"), labelInput)
-        )
+        ),
+        targetHintEl,
+        el(
+          "div",
+          { class: "field" },
+          el("span", { class: "field-label" }, "自由骰式（伤害 / SAN 损失 / 车卡）"),
+          el(
+            "div",
+            { style: { display: "flex", gap: "6px" } },
+            cocExprInput,
+            el("button", {
+              type: "button",
+              class: "btn-soft btn-sm",
+              style: { flexShrink: "0" },
+              "data-testid": "coc-free-expr-submit",
+              onClick: () => fireCocFreeExpr(),
+            }, "掷骰式")
+          )
+        ),
+        initCheckboxWrap
       );
     } else if (sys === "dnd") {
+      targetHintEl.hidden = true;
       targetInput.placeholder = `难度 DC（默认 ${dndDC}）`;
       const advBtns = [
         { id: "disadvantage", label: "劣势" },
@@ -500,8 +625,8 @@ export function createDicePanel({ act }) {
         el(
           "div",
           { class: "form-row" },
-          el("label", { class: "field" }, el("span", { class: "field-label" }, "骰式 (无属性常规)"), exprInput),
-          el("label", { class: "field" }, el("span", { class: "field-label" }, "手动调整值"), modInput)
+          el("label", { class: "field" }, el("span", { class: "field-label" }, "骰式 (如 1d20+5 / 2d6+3)"), exprInput),
+          el("label", { class: "field" }, el("span", { class: "field-label" }, "额外调整值（可与属性叠加）"), modInput)
         ),
         el(
           "div",
@@ -513,6 +638,7 @@ export function createDicePanel({ act }) {
         initCheckboxWrap
       );
     } else {
+      targetHintEl.hidden = true;
       targetInput.placeholder = "可选目标值";
       initCheckboxWrap.hidden = !collecting;
       rollerCard.append(
@@ -528,6 +654,14 @@ export function createDicePanel({ act }) {
     }
 
     // Visibility + Submit
+    submitBtnEl = el("button", {
+      type: "button",
+      class: "btn-room-accent",
+      style: { width: "100%", padding: "9px 14px" },
+      "data-testid": "dice-roll-submit",
+      disabled: rolling,
+      onClick: () => fireRoll(null),
+    }, sys === "coc" ? "◈ 执行 CoC 检定" : sys === "dnd" ? "❖ 执行 D&D 掷骰" : "🎲 掷骰");
     rollerCard.append(
       el(
         "div",
@@ -536,44 +670,94 @@ export function createDicePanel({ act }) {
         visibilitySelect,
         audienceSelect
       ),
-      el("button", {
-        type: "button",
-        class: "btn-room-accent",
-        style: { width: "100%", padding: "9px 14px" },
-        "data-testid": "dice-roll-submit",
-        onClick: () => fireRoll(null),
-      }, sys === "coc" ? "◈ 执行 CoC 检定" : sys === "dnd" ? "❖ 执行 D&D 掷骰" : "🎲 掷骰")
+      submitBtnEl
     );
+  }
+
+  function openQuickMacroModal() {
+    const nameInput = el("input", { type: "text", placeholder: "宏名称（如 霰弹枪 / 火球术 / 匕首）", maxlength: "80" });
+    const exprInputM = el("input", { type: "text", placeholder: "骰式（如 2d6+4 / 1d6+1d4 / 8d6）", maxlength: "120" });
+    const visSel = el(
+      "select",
+      null,
+      el("option", { value: "public" }, "公开宏 (public)"),
+      el("option", { value: "gm" }, "主持隐藏宏 (gm)")
+    );
+    openModal({
+      title: "新建 / 更新骰点宏",
+      buildBody: (body) => {
+        body.append(
+          el("label", { class: "field" }, el("span", { class: "field-label" }, "名称"), nameInput),
+          el("label", { class: "field" }, el("span", { class: "field-label" }, "骰式"), exprInputM),
+          el("label", { class: "field" }, el("span", { class: "field-label" }, "可见性"), visSel)
+        );
+        setTimeout(() => nameInput.focus(), 20);
+      },
+      buildFooter: (footer, close) => {
+        const saveBtn = el("button", {
+          type: "button",
+          class: "btn-primary",
+          onClick: async () => {
+            if (saveBtn.disabled) return;
+            if (!nameInput.value.trim() || !exprInputM.value.trim()) {
+              toast("请填写宏名称与骰式", "warn");
+              return;
+            }
+            saveBtn.disabled = true;
+            try {
+              await act("game.macro", {
+                name: nameInput.value.trim(),
+                expression: exprInputM.value.trim(),
+                visibility: visSel.value,
+              });
+              toast("宏已保存", "ok");
+              close();
+            } catch (err) {
+              toast(err.message || "保存宏失败", "error");
+              saveBtn.disabled = false;
+            }
+          },
+        }, "保存");
+        footer.append(el("button", { type: "button", class: "btn-ghost", onClick: close }, "取消"), saveBtn);
+      },
+    });
   }
 
   function renderMacros(view) {
     const rs = normalizeRuleset(view);
     const macros = view?.game?.macros || {};
-    const digest = `${rs}|${JSON.stringify(macros)}`;
+    const canManage = hasPerm(view, "combat") && isRoomWritable(view);
+    const digest = `${rs}|${canManage ? 1 : 0}|${JSON.stringify(macros)}`;
     if (digest === lastMacrosDigest) return;
     lastMacrosDigest = digest;
     const entries = Object.entries(macros);
-    // Keep CoC clean unless custom/dnd or macros exist
-    if (entries.length === 0 || (rs === "coc" && entries.length === 0)) {
+    if (entries.length === 0 && !canManage) {
       macrosCard.hidden = true;
       return;
     }
     macrosCard.hidden = false;
     clear(macrosCard);
     macrosCard.append(
-      el("div", { class: "tool-card-head" }, el("h3", { class: "tool-card-title" }, "⚡ 快捷骰点宏")),
       el(
         "div",
-        { class: "quick-chips" },
-        entries.map(([name, expression]) =>
-          el("button", {
-            type: "button",
-            class: "quick-chip",
-            title: expression,
-            onClick: () => fireRoll({ system: activeRollSystem() === "coc" ? "generic" : activeRollSystem(), expression: name, label: name }),
-          }, `${name} (${expression})`)
-        )
-      )
+        { class: "tool-card-head" },
+        el("h3", { class: "tool-card-title" }, "⚡ 快捷骰点宏"),
+        canManage ? el("button", { type: "button", class: "btn-xs btn-soft", onClick: openQuickMacroModal }, "+ 宏") : null
+      ),
+      entries.length
+        ? el(
+            "div",
+            { class: "quick-chips" },
+            entries.map(([name, expression]) =>
+              el("button", {
+                type: "button",
+                class: "quick-chip",
+                title: expression,
+                onClick: () => fireRoll({ system: activeRollSystem(), expression: name, label: name }),
+              }, `${name} (${expression})`)
+            )
+          )
+        : el("span", { class: "field-hint" }, "尚未配置骰点宏，可点击右上角「+ 宏」新建常用武器/法术骰式。")
     );
   }
 
@@ -664,11 +848,16 @@ export function createDicePanel({ act }) {
   return {
     el: root,
     prefillAttributeRoll(cardId, attrKey) {
+      pendingPrefill = { cardId, attrKey };
       selectedCardId = cardId;
       selectedAttr = attrKey;
-      cardSelect.value = cardId;
-      syncAttributeDropdown();
-      attrSelect.value = attrKey;
+      targetInput.value = "";
+      if (currentView) {
+        syncCardAndAudienceDropdowns(currentView);
+      } else {
+        cardSelect.value = cardId;
+        syncAttributeDropdown();
+      }
       labelInput.value = `${attrKey} 检定`;
       labelInput.focus();
     },

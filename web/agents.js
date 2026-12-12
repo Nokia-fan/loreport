@@ -60,10 +60,13 @@ export function agentStatusDetails(agent) {
   const replies = {published: "已发布", draft_pending: "草稿待审批", discarded: "已丢弃", rejected: "已拒绝"};
   const b = agent.bridge, w = agent.wake, r = agent.lastReply;
   const hostName = hosts.find(([id]) => id === w?.host)?.[1] || (w?.host === "webhook" ? "Webhook" : "未知");
+  const bridgeReason = b?.reason || b?.error || "";
+  const wakeReason = w?.reason || w?.error || "";
+  const replyReason = r?.reason || r?.error || "";
   return [
-    b ? `桥接：${bridgeStates[b.state] || "未知"} · 恢复：${b.recovery === "secure" ? "安全存储" : b.recovery === "memory" ? "仅内存" : "未知"}${Number.isFinite(b.lastSeenAt) ? ` · 最后见于 ${new Date(b.lastSeenAt).toLocaleString()}` : ""}` : "桥接状态：未知",
-    w ? `唤醒：${wakeStates[w.state] || "未知"} · 宿主：${hostName} · 能力：${capabilities[w.capability] || "未知"} · ${verification[w.verification] || "未验证"}` : "唤醒状态：未知",
-    r ? `最近回复：${replies[r.result] || "未知"}${Number.isFinite(r.at) ? ` · ${new Date(r.at).toLocaleString()}` : ""}` : "最近回复：未知",
+    b ? `桥接：${bridgeStates[b.state] || "未知"} · 恢复：${b.recovery === "secure" ? "安全存储" : b.recovery === "memory" ? "仅内存" : "未知"}${Number.isFinite(b.lastSeenAt) ? ` · 最后见于 ${new Date(b.lastSeenAt).toLocaleString()}` : ""}${bridgeReason ? ` · ${bridgeReason}` : ""}` : "桥接状态：未知",
+    w ? `唤醒：${wakeStates[w.state] || "未知"} · 宿主：${hostName} · 能力：${capabilities[w.capability] || "未知"} · ${verification[w.verification] || "未验证"}${wakeReason ? ` · 原因：${wakeReason}` : ""}` : "唤醒状态：未知",
+    r ? `最近回复：${replies[r.result] || "未知"}${Number.isFinite(r.at) ? ` · ${new Date(r.at).toLocaleString()}` : ""}${replyReason ? ` · ${replyReason}` : ""}` : "最近回复：未知",
     ...(w && (w.state === "queued" || w.verification === "probed") ? ["探测或排队不代表真人点名冷启动成功。"] : []),
   ].join("\n");
 }
@@ -106,7 +109,7 @@ export async function copyAgentInstructions(field, notify, current) {
   }
 }
 
-export function mountLobbyAgents(root, { api, actionId, rooms, notify }) {
+export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInvalid } = {}) {
   const element = (tag, attrs = {}, ...children) => {
     const node = document.createElement(tag);
     for (const [key, value] of Object.entries(attrs)) {
@@ -171,12 +174,15 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify }) {
   const list = find("[data-agent-list]");
   const oldList = find("[data-legacy-list]");
   const canDisconnect = (agent) => agent.paired || agent.pairingPending || agent.online;
+  const roomLabel = (agent) => {
+    const room = roomId(agent);
+    if (room === "lounge") return lobbyRoom.name;
+    const found = rooms.find((item) => item.id === room)?.name;
+    return found || (room ? "战役房间" : "尚未选房");
+  };
   const statusText = (agent) => {
     const room = roomId(agent);
-    const name = room === "lounge"
-      ? lobbyRoom.name
-      : rooms.find((item) => item.id === room)?.name;
-    const position = name || (room ? "战役房间" : "尚未选房");
+    const position = roomLabel(agent);
     const role = room && room !== "lounge" ? roles.find(([value]) => value === agent.role)?.[1] : "";
     return [agent.online ? "在线" : "离线", position, role].filter(Boolean).join(" · ");
   };
@@ -203,7 +209,7 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify }) {
     list.replaceChildren(...agents.map(agent => element("article", {class: "lobby-agent-row", "data-agent": agent.id},
       element("div", {class: "lobby-agent-head"},
         element("div", {}, element("h3", {}, agent.name), element("p", {"data-agent-status": ""}, statusText(agent))),
-        element("div", {class: "lobby-agent-controls"}, button("连接 Agent", "data-agent-pair"), button("配置点名唤醒", "data-agent-wake", {hidden: !agent.paired}), button("连接 QQ 会话", "data-agent-qq", {hidden: !agent.paired}), button("断开设备", "data-agent-disconnect", {hidden: !canDisconnect(agent)}))),
+        element("div", {class: "lobby-agent-controls"}, button("连接 Agent", "data-agent-pair"), button("主人格卡", "data-agent-persona", {hidden: !agent.paired}), button("配置点名唤醒", "data-agent-wake", {hidden: !agent.paired}), button("连接 QQ 会话", "data-agent-qq", {hidden: !agent.paired}), button("断开设备", "data-agent-disconnect", {hidden: !canDisconnect(agent)}))),
       element("p", {"data-agent-details": ""}, agentStatusDetails(agent)),
       element("form", {class: "lobby-agent-move"}, label("目标房间", element("select", {name: "room"}, targets.map(room => element("option", {value: room.id}, room.name)))), label("新席位的跑团职能", element("select", {name: "role"})), element("button", {type: "submit"}, "派往房间")))),
       element("p", {class: "lobby-agent-empty"}, agents.length ? "换房沿用当前连接，回到旧团会恢复原席位和职能。" : "登记并配对一次，即可在团友闲聊和你已加入的战役之间换房。"));
@@ -233,6 +239,7 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify }) {
       find("[data-agent-status]", row).textContent = statusText(agent);
       find("[data-agent-details]", row).textContent = agentStatusDetails(agent);
       find("[data-agent-disconnect]", row).hidden = !canDisconnect(agent);
+      find("[data-agent-persona]", row).hidden = !agent.paired;
       find("[data-agent-wake]", row).hidden = !agent.paired;
       find("[data-agent-qq]", row).hidden = !agent.paired;
     }
@@ -264,7 +271,14 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify }) {
     } catch (error) {
       if (signal.aborted || current !== revision) return;
       if (error.status === 401 || error.status === 403) {
-        destroy();
+        clearInterval(pollTimer);
+        find("button", registration).disabled = true;
+        feedback.textContent = "登录状态已失效，请重新登录后继续管理我的 AI。";
+        if (typeof onAuthInvalid === "function") {
+          onAuthInvalid(error);
+        } else {
+          notify?.("登录状态已失效，请重新登录。", "error");
+        }
       } else if (!quietly) {
         feedback.textContent = error.message || "暂时无法加载我的 AI，请刷新列表。";
       }
@@ -305,14 +319,18 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify }) {
       // A read already in flight may have observed the account before issuance.
       revision++;
       updateAgent({ id: state.id, pairingPending: true });
-      status.textContent = state.claimed
-        ? "旧席位已认领，旧接入授权已撤销。请在原设备上把下方文字交给 Agent，使用新版安装包连接一次。配对码 10 分钟内有效。"
+      const claimedRoomNote = state.claimed
+        ? (state.roomName
+            ? `旧席位已认领，当前位于「${state.roomName}」（旧接入授权已撤销）。请在原设备上把下方文字交给 Agent，使用新版安装包连接一次。配对码 10 分钟内有效。`
+            : "旧席位已认领，旧接入授权已撤销。请在原设备上把下方文字交给 Agent，使用新版安装包连接一次。配对码 10 分钟内有效。")
         : "将下方整段文字粘贴给 Agent。配对码 10 分钟内有效，仅可使用一次。";
+      status.textContent = claimedRoomNote;
       receipt.replaceChildren(element("textarea", {"aria-label": "发给 Agent 的接入文字", readOnly: true, rows: "5"}), button("复制给 Agent", "data-copy", {class: "primary"}));
       const field = find("textarea", receipt);
+      const targetIdentity = state.name ? `幕间的 AI「${state.name}」（ID ${state.id}）` : `幕间的 AI（ID ${state.id}）`;
       const updateInstructions = () => { field.value = agentInstructions(code, state.claimed
-        ? "请按指南升级桥接，并重新连接幕间的 AI。"
-        : "请按指南接入幕间的 AI。", find("[data-host]").value, find("[data-host-secure]").checked, find("[data-master-card]").value); };
+        ? `请按指南升级桥接，并重新连接${targetIdentity}。`
+        : `请按指南接入${targetIdentity}。`, find("[data-host]").value, find("[data-host-secure]").checked, find("[data-master-card]").value); };
       state.updateInstructions = updateInstructions;
       updateInstructions();
       const expire = () => {
@@ -337,9 +355,10 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify }) {
     }
   }
 
-  function openPairing(agent, claimed = false) {
+  function openPairing(agent, claimed = false, { focusPersona = false } = {}) {
     clearPairing();
-    pairing = { id: agent.id, claimed };
+    const currentRoomName = roomLabel(agent);
+    pairing = { id: agent.id, name: agent.name, claimed, roomName: currentRoomName };
     find("[data-persona-options]").hidden = false;
     find("[data-persona-actions]").hidden = !agent.paired;
     find("[data-persona-action]").value = "bind";
@@ -348,7 +367,7 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify }) {
     find("[data-host]").value = preferredHost(agent);
     find("[data-host-secure]").checked = false;
     find("[data-host-secure]").parentElement.hidden = false;
-    find("#lobby-pair-title").textContent = `连接 Agent · ${agent.name}`;
+    find("#lobby-pair-title").textContent = focusPersona ? `主人格卡 · ${agent.name}` : `连接 Agent · ${agent.name}`;
     const supported = agentAddress().supported;
     newCode.hidden = !supported;
     newCode.disabled = false;
@@ -359,18 +378,21 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify }) {
     if (supported && agent.paired && !claimed) {
       const state = pairing;
       find("[data-host-options]").hidden = true;
-      find("[data-pair-status]").textContent = "此 AI 已连接。可在原设备上管理人格卡；重新配对请点击生成新配对码。";
+      find("[data-pair-status]").textContent = focusPersona
+        ? "填写原设备上的主人格卡路径，或选择解除绑定 / 查看状态后复制给 Agent。如需重新配对请点击生成新配对码。"
+        : "此 AI 已连接。可在原设备上管理主人格卡；重新配对请点击生成新配对码。";
       receipt.replaceChildren(element("textarea", {"aria-label": "发给 Agent 的接入文字", readOnly: true, rows: "7"}), button("复制给 Agent", "data-copy", {class: "primary"}));
       const field = find("textarea", receipt);
       state.updateInstructions = () => {
         const operation = find("[data-persona-action]").value;
         const path = find("[data-master-card]").value;
         find("[data-master-card]").disabled = operation !== "bind";
-        field.value = [`请在此 AI 已连接的原设备上操作，保留现有连接。按 ${agentAddress().origin}/agent/setup.md 下载并校验新版安装包。`,
+        field.value = [`请在已配对的原设备上为幕间 AI「${agent.name}」（ID ${agent.id}）操作主人格卡，保留现有连接。按 ${agentAddress().origin}/agent/setup.md 下载并校验新版安装包。`,
           personaInstructions(path, operation)].join("\n");
       };
       state.updateInstructions();
       find("button", receipt).onclick = () => copyAgentInstructions(field, notify, () => dialog.open && pairing === state && field.isConnected);
+      if (focusPersona) find("[data-master-card]").focus();
     } else if (supported) void issuePairing(pairing);
   }
 
@@ -393,7 +415,7 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify }) {
       receipt.replaceChildren(element("textarea", {"aria-label": "点名唤醒配置文字", readOnly: true, rows: "6"}), button("复制给 Agent", "data-copy", {class: "primary"}));
       const field = find("textarea", receipt);
       const updateInstructions = () => { field.value = [
-        `请在已配对的设备上为幕间 AI（ID ${agent.id}）检查接单方式，使用这个 AI 原来的 exchange。`,
+        `请在已配对的设备上为幕间 AI「${agent.name}」（ID ${agent.id}）检查接单方式，使用这个 AI 原来的 exchange。`,
         `从 ${agentAddress().origin}/agent/setup.md 按指南下载并校验新版安装包，保留当前绑定。若已离线且有安全凭据，先执行 resume，再核对 status。`,
         existingHostInstructions(find("[data-host]").value),
       ].join("\n"); };
@@ -471,8 +493,10 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify }) {
       const agent = await resilientRequest("/api/agents", { ...data, requestId: actionId() });
       if (signal.aborted) return;
       agents = [agent, ...agents.filter((item) => item.id !== agent.id)];
-      if (claimed) legacy = legacy.filter((seat) => seat.room !== data.legacyRoom || seat.seat !== data.legacySeat);
-      else registration.reset();
+      if (claimed) {
+        legacy = legacy.filter((seat) => seat.room !== data.legacyRoom || seat.seat !== data.legacySeat);
+        feedback.textContent = `已认领「${agent.name}」，当前所在房间：${roomLabel(agent)}。`;
+      } else registration.reset();
       draw();
       const row = [...list.children].find((item) => item.dataset.agent === agent.id);
       find("[data-agent-pair]", row)?.focus();
@@ -532,6 +556,9 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify }) {
     if (button.matches("[data-agent-pair]")) {
       const agent = agents.find((item) => item.id === button.closest("[data-agent]").dataset.agent);
       if (agent) openPairing(agent);
+    } else if (button.matches("[data-agent-persona]")) {
+      const agent = agents.find((item) => item.id === button.closest("[data-agent]").dataset.agent);
+      if (agent?.paired) openPairing(agent, false, { focusPersona: true });
     } else if (button.matches("[data-agent-wake]")) {
       const agent = agents.find((item) => item.id === button.closest("[data-agent]").dataset.agent);
       if (agent?.paired) openWakeSetup(agent);
@@ -558,8 +585,7 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify }) {
   }, { signal });
   dialog.addEventListener("cancel", closePairing, { signal });
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) closePairing();
-    else void load({ quietly: true });
+    if (!document.hidden) void load({ quietly: true });
   }, { signal });
 
   function destroy() {

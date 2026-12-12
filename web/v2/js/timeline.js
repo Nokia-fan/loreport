@@ -4,10 +4,11 @@
  */
 
 import { hasPerm, isRoomWritable, isSeatThinking } from "./contract.js";
-import { appendChildren, clear, el, formatTime, openModal, toast, uid } from "./dom.js";
+import { appendChildren, clear, createImeGuard, el, formatTime, openModal, toast, uid } from "./dom.js";
 
 const NEAR_BOTTOM_THRESHOLD = 96;
 const JUMP_SHOW_THRESHOLD = 110;
+const COMPOSER_MAX_LENGTH = 16000;
 
 const PORTRAYAL_LABELS = {
   persona: "角色",
@@ -17,19 +18,54 @@ const PORTRAYAL_LABELS = {
   system: "系统",
 };
 
-export function createStageTimeline({ act, onOpenQuickDice, onChannelChange, emptyState, compactComposer = false }) {
+export function createStageTimeline({ roomId = "", act, onOpenQuickDice, onChannelChange, emptyState, compactComposer = false }) {
   let currentView = null;
   let activeChannel = "ic"; // "ic" | "ooc" | "dm/<id>" | "terminal/<seatId>"
   let searchFilter = "";
   let searchOpen = false;
-  let isComposing = false;
   let sending = false;
   const pendingByChannel = new Map();
   let selectedMentions = []; // seatIds
   const draftByChannel = new Map(); // channel -> unsent textarea text
   let isNearBottom = true;
+  let scrollingToBottom = false;
+  let scrollSettleTimer = null;
   let unreadWhileScrolledUp = 0;
   let lastSeenMaxId = 0;
+
+  function draftStorageKey(channel) {
+    const rid = roomId || currentView?.id || "";
+    return rid ? `loreport.draft.${rid}.${channel}` : "";
+  }
+
+  function loadStoredDraft(channel) {
+    if (draftByChannel.has(channel)) return draftByChannel.get(channel) || "";
+    const key = draftStorageKey(channel);
+    if (!key) return "";
+    try {
+      const val = sessionStorage.getItem(key) || "";
+      if (val) draftByChannel.set(channel, val);
+      return val;
+    } catch {
+      return "";
+    }
+  }
+
+  function saveStoredDraft(channel, value) {
+    if (value) {
+      draftByChannel.set(channel, value);
+    } else {
+      draftByChannel.delete(channel);
+    }
+    const key = draftStorageKey(channel);
+    if (!key) return;
+    try {
+      if (value) sessionStorage.setItem(key, value);
+      else sessionStorage.removeItem(key);
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
 
   // Incremental DOM caches
   const renderedEvents = new Map(); // key -> { node, digest }
@@ -104,7 +140,8 @@ export function createStageTimeline({ act, onOpenQuickDice, onChannelChange, emp
   });
 
   const emptyPlaceholder = emptyState || el("div", { class: "empty-state", style: { margin: "auto", maxWidth: "420px" } }, "幕布已拉开，发出第一句台词开始故事吧。");
-  timelineList.appendChild(emptyPlaceholder);
+  const noMatchPlaceholder = el("div", { class: "empty-state", hidden: true, style: { margin: "auto", maxWidth: "420px" } }, "无匹配消息");
+  timelineList.append(emptyPlaceholder, noMatchPlaceholder);
 
   const jumpUnreadBadge = el("span", { class: "jump-unread-badge", hidden: true, "data-testid": "jump-unread-badge" }, "0");
   const jumpBottomBtn = el(
@@ -129,6 +166,20 @@ export function createStageTimeline({ act, onOpenQuickDice, onChannelChange, emp
 
   function updateJumpButtonVisibility() {
     const dist = distanceFromBottom();
+    if (scrollingToBottom) {
+      if (dist <= NEAR_BOTTOM_THRESHOLD) {
+        scrollingToBottom = false;
+        if (scrollSettleTimer) {
+          clearTimeout(scrollSettleTimer);
+          scrollSettleTimer = null;
+        }
+      } else {
+        isNearBottom = true;
+        jumpBottomBtn.hidden = true;
+        jumpUnreadBadge.hidden = true;
+        return;
+      }
+    }
     isNearBottom = dist <= NEAR_BOTTOM_THRESHOLD;
     if (isNearBottom) {
       unreadWhileScrolledUp = 0;
@@ -146,20 +197,56 @@ export function createStageTimeline({ act, onOpenQuickDice, onChannelChange, emp
   function scrollToBottom(smooth = false) {
     unreadWhileScrolledUp = 0;
     isNearBottom = true;
-    if (typeof timelineList.scrollTo === "function") {
+    jumpBottomBtn.hidden = true;
+    jumpUnreadBadge.hidden = true;
+    if (scrollSettleTimer) {
+      clearTimeout(scrollSettleTimer);
+      scrollSettleTimer = null;
+    }
+    if (smooth && typeof timelineList.scrollTo === "function") {
+      scrollingToBottom = true;
       timelineList.scrollTo({
         top: timelineList.scrollHeight,
-        behavior: smooth ? "smooth" : "auto",
+        behavior: "smooth",
       });
+      scrollSettleTimer = setTimeout(() => {
+        scrollSettleTimer = null;
+        scrollingToBottom = false;
+        if (distanceFromBottom() > NEAR_BOTTOM_THRESHOLD) {
+          timelineList.scrollTop = timelineList.scrollHeight;
+        }
+        updateJumpButtonVisibility();
+      }, 450);
     } else {
+      scrollingToBottom = false;
       timelineList.scrollTop = timelineList.scrollHeight;
+      updateJumpButtonVisibility();
     }
-    updateJumpButtonVisibility();
   }
 
+  const cancelAutoScroll = () => {
+    if (scrollingToBottom) {
+      scrollingToBottom = false;
+      if (scrollSettleTimer) {
+        clearTimeout(scrollSettleTimer);
+        scrollSettleTimer = null;
+      }
+    }
+  };
+  timelineList.addEventListener("wheel", cancelAutoScroll, { passive: true });
+  timelineList.addEventListener("touchstart", cancelAutoScroll, { passive: true });
   timelineList.addEventListener("scroll", () => {
     updateJumpButtonVisibility();
   }, { passive: true });
+
+  const resizeObserver = typeof ResizeObserver !== "undefined"
+    ? new ResizeObserver(() => {
+        if (!currentView) return;
+        if (isNearBottom) scrollToBottom(false);
+        else updateJumpButtonVisibility();
+      })
+    : null;
+  resizeObserver?.observe(timelineList);
 
   // 3. AI Draft Approval Dock
   const draftDock = el("div", { class: "draft-dock", hidden: true, "data-testid": "draft-dock" });
@@ -183,6 +270,7 @@ export function createStageTimeline({ act, onOpenQuickDice, onChannelChange, emp
     { class: "composer-select-inline", hidden: true, "aria-label": "代演 NPC", "data-testid": "composer-npc-alias" },
     el("option", { value: "" }, "以本人身份")
   );
+  const proxySpeakerBadge = el("span", { class: "badge badge-accent", hidden: true });
 
   const mentionSelect = el(
     "select",
@@ -209,6 +297,7 @@ export function createStageTimeline({ act, onOpenQuickDice, onChannelChange, emp
   const composerTextarea = el("textarea", {
     class: "composer-textarea",
     rows: compactComposer ? "1" : "2",
+    maxlength: String(COMPOSER_MAX_LENGTH),
     placeholder: "输入场内描写或对话…（Enter 发送，Shift+Enter 换行）",
     "data-testid": "composer-input",
   });
@@ -220,18 +309,31 @@ export function createStageTimeline({ act, onOpenQuickDice, onChannelChange, emp
     onClick: () => submitMessage(),
   }, "发送");
 
-  const noticeBar = el("div", { class: "composer-notice" });
+  const noticeTextEl = el("span", null, "");
+  const charCountEl = el("span", { class: "font-mono", hidden: true });
+  const noticeBar = el("div", { class: "composer-notice" }, noticeTextEl, charCountEl);
 
-  composerTextarea.addEventListener("compositionstart", () => { isComposing = true; });
-  composerTextarea.addEventListener("compositionend", () => { isComposing = false; });
+  function updateCharCounter() {
+    const len = composerTextarea.value.length;
+    if (len === 0) {
+      charCountEl.hidden = true;
+      return;
+    }
+    charCountEl.hidden = false;
+    charCountEl.textContent = `${len}/${COMPOSER_MAX_LENGTH}`;
+    charCountEl.className = len >= 15000 ? "font-mono text-danger" : "font-mono";
+  }
+
+  const imeGuard = createImeGuard(composerTextarea);
   composerTextarea.addEventListener("input", () => {
     // New text invalidates any prior failed action retry id
     pendingByChannel.delete(activeChannel);
-    draftByChannel.set(activeChannel, composerTextarea.value);
+    saveStoredDraft(activeChannel, composerTextarea.value);
+    updateCharCounter();
     autoResizeTextarea();
   });
   composerTextarea.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !isComposing && !e.isComposing) {
+    if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && !imeGuard.isComposing(e)) {
       e.preventDefault();
       submitMessage();
     }
@@ -248,7 +350,7 @@ export function createStageTimeline({ act, onOpenQuickDice, onChannelChange, emp
     el(
       "div",
       { class: "composer-toolbar" },
-      el("div", { class: "composer-toolbar-left" }, channelSeg, npcAliasSelect, mentionSelect),
+      el("div", { class: "composer-toolbar-left" }, channelSeg, npcAliasSelect, proxySpeakerBadge, mentionSelect),
       el("div", { class: "composer-toolbar-right" }, quickDiceBtn)
     ),
     mentionChipsWrap,
@@ -291,14 +393,19 @@ export function createStageTimeline({ act, onOpenQuickDice, onChannelChange, emp
   }
 
   function applySearchFilter() {
+    let visibleCount = 0;
     for (const { node } of renderedEvents.values()) {
       if (!searchFilter) {
         node.hidden = false;
+        visibleCount += 1;
       } else {
         const hay = (node.dataset.searchText || "").toLowerCase();
-        node.hidden = !hay.includes(searchFilter);
+        const hit = hay.includes(searchFilter);
+        node.hidden = !hit;
+        if (hit) visibleCount += 1;
       }
     }
+    noMatchPlaceholder.hidden = !(searchFilter && renderedEvents.size > 0 && visibleCount === 0);
   }
 
   function openEditEventModal(ev) {
@@ -428,11 +535,17 @@ export function createStageTimeline({ act, onOpenQuickDice, onChannelChange, emp
     clear(metaWrap);
 
     if (isTerminal) {
-      const titleText = ev.operation ? `⌘ ${ev.operation}` : (ev.actor || ev.name || "终端");
+      const isChatMessage = ev.operation === "message" || (!ev.operation && ev.name);
+      const seat = ev.speaker ? (currentView?.seats || []).find((s) => s.id === ev.speaker) : null;
+      const senderName = ev.name || seat?.name || ev.actor || "终端";
+      const titleText = isChatMessage ? senderName : `⌘ ${ev.operation}`;
       appendChildren(speakerWrap, [
         el("span", { class: "msg-identity" }, titleText),
-        ev.status ? el("span", { class: "badge" }, ev.status) : null,
-        ev.path ? el("span", { class: "msg-seat-sub font-mono" }, ev.path) : null
+        isChatMessage && seat?.kind === "ai" ? el("span", { class: "badge badge-accent" }, "AI") : null,
+        isChatMessage && ev.speaker === currentView?.me?.id ? el("span", { class: "badge badge-ok" }, "我") : null,
+        !isChatMessage && ev.name ? el("span", { class: "msg-seat-sub" }, ev.name) : null,
+        !isChatMessage && ev.status ? el("span", { class: "badge" }, ev.status) : null,
+        ev.path ? el("span", { class: "msg-seat-sub font-mono" }, ev.path) : null,
       ]);
       metaWrap.append(el("span", { class: "msg-time" }, ev.at ? formatTime(ev.at) : ""));
       const parts = [];
@@ -442,7 +555,7 @@ export function createStageTimeline({ act, onOpenQuickDice, onChannelChange, emp
         parts.push(typeof ev.result === "string" ? ev.result : JSON.stringify(ev.result, null, 2));
       }
       bodyEl.textContent = parts.join("\n") || "（无正文）";
-      card.dataset.searchText = `${titleText} ${bodyEl.textContent}`;
+      card.dataset.searchText = `${titleText} ${ev.name || ""} ${bodyEl.textContent}`;
       return;
     }
 
@@ -539,6 +652,17 @@ export function createStageTimeline({ act, onOpenQuickDice, onChannelChange, emp
     return events.filter((ev) => ev.channel === activeChannel);
   }
 
+  function formatDraftChannel(channel, view) {
+    if (!channel || channel === "ic") return "场内 IC";
+    if (channel === "ooc") return "场外 OOC";
+    if (channel.startsWith("dm/")) {
+      const tid = channel.slice(3);
+      const thread = (view?.threads || []).find((t) => t.id === tid);
+      return `私聊 · ${thread?.name || "密谈"}`;
+    }
+    return channel;
+  }
+
   function renderDrafts(view) {
     const drafts = Array.isArray(view?.drafts) ? view.drafts : [];
     draftDock.hidden = drafts.length === 0;
@@ -552,53 +676,61 @@ export function createStageTimeline({ act, onOpenQuickDice, onChannelChange, emp
     }
 
     for (const draft of drafts) {
-      if (renderedDrafts.has(draft.id)) continue;
+      if (renderedDrafts.has(draft.id)) {
+        const entry = renderedDrafts.get(draft.id);
+        if (entry.channelBadge) entry.channelBadge.textContent = formatDraftChannel(draft.channel, view);
+        continue;
+      }
       const textarea = el("textarea", { rows: "2", value: draft.text || "", style: { fontSize: "13px" } });
-      const approveBtn = el("button", {
-        type: "button",
-        class: "btn-primary btn-sm",
-        onClick: async () => {
-          approveBtn.disabled = true;
-          try {
-            await act("ai.draft", { id: draft.id, approve: true, text: textarea.value });
-            toast("已批准 AI 草稿发言", "ok");
-          } catch (err) {
-            toast(err.message || "审批失败", "error");
-            approveBtn.disabled = false;
-          }
-        },
-      }, "批准发送");
-      const rejectBtn = el("button", {
-        type: "button",
-        class: "btn-danger btn-sm",
-        onClick: async () => {
-          rejectBtn.disabled = true;
-          try {
-            await act("ai.draft", { id: draft.id, approve: false });
-            toast("已驳回草稿", "info");
-          } catch (err) {
-            toast(err.message || "驳回失败", "error");
-            rejectBtn.disabled = false;
-          }
-        },
-      }, "驳回");
+      let inFlight = false;
+      const approveBtn = el("button", { type: "button", class: "btn-primary btn-sm" }, "批准发送");
+      const rejectBtn = el("button", { type: "button", class: "btn-danger btn-sm" }, "驳回");
+      const setBusy = (busy) => {
+        inFlight = busy;
+        approveBtn.disabled = busy;
+        rejectBtn.disabled = busy;
+        textarea.disabled = busy;
+      };
+      approveBtn.addEventListener("click", async () => {
+        if (inFlight) return;
+        setBusy(true);
+        try {
+          await act("ai.draft", { id: draft.id, approve: true, text: textarea.value });
+          toast("已批准 AI 草稿发言", "ok");
+        } catch (err) {
+          toast(err.message || "审批失败", "error");
+          setBusy(false);
+        }
+      });
+      rejectBtn.addEventListener("click", async () => {
+        if (inFlight) return;
+        setBusy(true);
+        try {
+          await act("ai.draft", { id: draft.id, approve: false });
+          toast("已驳回草稿", "info");
+        } catch (err) {
+          toast(err.message || "驳回失败", "error");
+          setBusy(false);
+        }
+      });
 
       const intentsText = Array.isArray(draft.intents) && draft.intents.length
         ? `意图：${draft.intents.join(", ")}`
         : "";
+      const channelBadge = el("span", { class: "badge" }, formatDraftChannel(draft.channel, view));
 
       const card = el(
         "div",
         { class: "draft-card" },
         el(
           "div",
-          { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" } },
+          { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", flexWrap: "wrap" } },
           el(
             "div",
-            { style: { display: "flex", alignItems: "center", gap: "7px" } },
+            { style: { display: "flex", alignItems: "center", gap: "7px", flexWrap: "wrap" } },
             el("span", { class: "badge badge-warn" }, "待审草稿"),
             el("strong", { style: { fontSize: "13px" } }, draft.name || draft.seat),
-            el("span", { class: "badge" }, draft.channel || "ic"),
+            channelBadge,
             intentsText ? el("span", { class: "field-hint font-mono" }, intentsText) : null
           ),
           el("div", { style: { display: "flex", gap: "6px" } }, rejectBtn, approveBtn)
@@ -606,7 +738,7 @@ export function createStageTimeline({ act, onOpenQuickDice, onChannelChange, emp
         textarea
       );
       draftDock.appendChild(card);
-      renderedDrafts.set(draft.id, { node: card, textarea });
+      renderedDrafts.set(draft.id, { node: card, textarea, channelBadge });
     }
   }
 
@@ -617,21 +749,39 @@ export function createStageTimeline({ act, onOpenQuickDice, onChannelChange, emp
     modeIcBtn.classList.toggle("active", activeChannel === "ic");
     modeOocBtn.classList.toggle("active", activeChannel === "ooc");
 
-    // NPC alias dropdown (preserve selection)
-    const aliases = Array.isArray(view.npcAliases) ? view.npcAliases : [];
-    const showAliases = activeChannel === "ic" && aliases.length > 0;
-    npcAliasSelect.hidden = !showAliases;
-    if (showAliases) {
-      const prevVal = npcAliasSelect.value;
-      const existing = [...npcAliasSelect.options].map((o) => o.value).join("\u0000");
-      const nextSig = ["", ...aliases].join("\u0000");
-      if (existing !== nextSig) {
-        clear(npcAliasSelect);
-        npcAliasSelect.appendChild(el("option", { value: "" }, "以本人身份"));
-        for (const a of aliases) {
-          npcAliasSelect.appendChild(el("option", { value: a }, `代演：${a}`));
+    // NPC alias dropdown: during combat, ONLY allow the active proxySpeaker (prevents 403!)
+    const inCombat = view.game?.mode === "combat";
+    const proxy = view.game?.proxy;
+    const proxiedUnit = (inCombat && proxy && proxy.seat === view.me?.id)
+      ? (view.game?.initiative || []).find((u) => u.id === proxy.unit && !u.hidden)
+      : null;
+
+    if (activeChannel === "ic" && inCombat) {
+      npcAliasSelect.hidden = true;
+      npcAliasSelect.value = "";
+      if (proxiedUnit) {
+        proxySpeakerBadge.hidden = false;
+        proxySpeakerBadge.textContent = `🎭 战斗代演：${proxiedUnit.name}`;
+      } else {
+        proxySpeakerBadge.hidden = true;
+      }
+    } else {
+      proxySpeakerBadge.hidden = true;
+      const aliases = Array.isArray(view.npcAliases) ? view.npcAliases : [];
+      const showAliases = activeChannel === "ic" && aliases.length > 0;
+      npcAliasSelect.hidden = !showAliases;
+      if (showAliases) {
+        const prevVal = npcAliasSelect.value;
+        const existing = [...npcAliasSelect.options].map((o) => o.value).join("\u0000");
+        const nextSig = ["", ...aliases].join("\u0000");
+        if (existing !== nextSig) {
+          clear(npcAliasSelect);
+          npcAliasSelect.appendChild(el("option", { value: "" }, "以本人身份"));
+          for (const a of aliases) {
+            npcAliasSelect.appendChild(el("option", { value: a }, `代演：${a}`));
+          }
+          npcAliasSelect.value = aliases.includes(prevVal) ? prevVal : "";
         }
-        npcAliasSelect.value = aliases.includes(prevVal) ? prevVal : "";
       }
     }
 
@@ -700,13 +850,14 @@ export function createStageTimeline({ act, onOpenQuickDice, onChannelChange, emp
       composerTextarea.placeholder = "向 AI 终端发送指令消息…";
     }
 
-    noticeBar.textContent = writable
+    noticeTextEl.textContent = writable
       ? (view.settings?.frozen
           ? "⏸ 当前房间 AI 响应已冻结（KP 可在团务设置解除）"
           : activeChannel === "ooc"
             ? "场外闲聊不会打断主舞台 AI 思考；@点名 思考中的 AI 将在其当前回复完成后排队响应"
             : compactComposer ? "" : "Enter 发送 · Shift+Enter 换行 · 支持中文输入法")
       : reason;
+    updateCharCounter();
   }
 
   function updateStageHeader(view) {
@@ -828,9 +979,10 @@ export function createStageTimeline({ act, onOpenQuickDice, onChannelChange, emp
       await act("chat.send", data, attempt.id);
       if (pendingByChannel.get(channel) === attempt) {
         pendingByChannel.delete(channel);
-        draftByChannel.delete(channel);
+        saveStoredDraft(channel, "");
         if (activeChannel === channel) {
           composerTextarea.value = "";
+          updateCharCounter();
           autoResizeTextarea();
           selectedMentions = [];
           mentionSelect.value = "";
@@ -852,12 +1004,18 @@ export function createStageTimeline({ act, onOpenQuickDice, onChannelChange, emp
 
   function setChannel(nextChannel) {
     if (activeChannel === nextChannel) return;
-    draftByChannel.set(activeChannel, composerTextarea.value);
+    saveStoredDraft(activeChannel, composerTextarea.value);
     activeChannel = nextChannel;
+    searchFilter = "";
+    searchInput.value = "";
+    searchOpen = false;
+    searchInput.hidden = true;
+    noMatchPlaceholder.hidden = true;
     selectedMentions = [];
     mentionSelect.value = "";
     renderMentionChips();
-    composerTextarea.value = draftByChannel.get(activeChannel) || "";
+    composerTextarea.value = loadStoredDraft(activeChannel);
+    updateCharCounter();
     autoResizeTextarea();
     unreadWhileScrolledUp = 0;
     lastSeenMaxId = 0;
@@ -879,8 +1037,15 @@ export function createStageTimeline({ act, onOpenQuickDice, onChannelChange, emp
     scrollToBottom,
     resize() {
       if (!currentView) return;
-      if (isNearBottom) scrollToBottom();
+      if (isNearBottom) scrollToBottom(false);
       else updateJumpButtonVisibility();
+    },
+    destroy() {
+      resizeObserver?.disconnect();
+      if (scrollSettleTimer) {
+        clearTimeout(scrollSettleTimer);
+        scrollSettleTimer = null;
+      }
     },
     update(view) {
       const isFirstLoad = currentView === null;
@@ -889,6 +1054,14 @@ export function createStageTimeline({ act, onOpenQuickDice, onChannelChange, emp
       // In lounge rooms, default main stage to OOC
       if (isFirstLoad && view.kind === "lounge" && activeChannel === "ic") {
         activeChannel = "ooc";
+      }
+      if (isFirstLoad) {
+        const restored = loadStoredDraft(activeChannel);
+        if (restored && !composerTextarea.value) {
+          composerTextarea.value = restored;
+          updateCharCounter();
+          autoResizeTextarea();
+        }
       }
       const allowed = new Set(["ic", "ooc", ...(view.threads || []).map(thread => "dm/" + thread.id)]);
       for (const seat of view.seats || []) {
@@ -899,7 +1072,7 @@ export function createStageTimeline({ act, onOpenQuickDice, onChannelChange, emp
       }
       for (const channel of new Set([...draftByChannel.keys(), ...pendingByChannel.keys()])) {
         if (allowed.has(channel)) continue;
-        draftByChannel.delete(channel);
+        saveStoredDraft(channel, "");
         pendingByChannel.delete(channel);
       }
 

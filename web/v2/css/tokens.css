@@ -65,6 +65,14 @@
   --status-danger: #e26767;
   --status-danger-soft: rgba(226, 103, 103, 0.16);
 
+  /* Map marks & whiteboard contrast tokens (dark) */
+  --board-dot: rgba(232, 214, 184, 0.14);
+  --board-edge-stroke: rgba(232, 214, 184, 0.54);
+  --board-edge-proposed: rgba(217, 166, 92, 0.78);
+  --map-mark-bg: rgba(20, 24, 34, 0.90);
+  --map-mark-ink: #f0cf92;
+  --map-mark-border: rgba(217, 166, 92, 0.55);
+
   /* Active room ruleset accent (overridden via data-ruleset) */
   --room-accent: var(--accent);
   --room-accent-soft: var(--accent-soft);
@@ -137,6 +145,14 @@
   --status-warn-soft: rgba(179, 119, 23, 0.13);
   --status-danger: #c03d3d;
   --status-danger-soft: rgba(192, 61, 61, 0.12);
+
+  /* Map marks & whiteboard contrast tokens (light) */
+  --board-dot: rgba(36, 30, 22, 0.16);
+  --board-edge-stroke: rgba(45, 58, 54, 0.62);
+  --board-edge-proposed: rgba(184, 92, 28, 0.78);
+  --map-mark-bg: rgba(255, 253, 247, 0.95);
+  --map-mark-ink: #241e16;
+  --map-mark-border: rgba(141, 87, 24, 0.55);
 
   --scroll-track: rgba(74, 58, 36, 0.05);
   --scroll-thumb: rgba(92, 74, 48, 0.28);

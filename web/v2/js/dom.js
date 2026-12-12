@@ -176,17 +176,24 @@ export function openModal({ title, wide = false, buildBody, buildFooter = null, 
     card.appendChild(footer);
   }
 
+  let backdropPress = false;
+  const onBackdropDown = (e) => {
+    backdropPress = e.target === layer;
+  };
   const onBackdropClick = (e) => {
-    if (e.target === layer) closeModal();
+    if (e.target === layer && backdropPress) closeModal();
+    backdropPress = false;
   };
   const onKeyDown = (e) => {
-    if (e.key === "Escape") closeModal();
+    if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229) closeModal();
   };
 
+  layer.addEventListener("pointerdown", onBackdropDown);
   layer.addEventListener("click", onBackdropClick);
   document.addEventListener("keydown", onKeyDown);
 
   activeModalCleanup = () => {
+    layer.removeEventListener("pointerdown", onBackdropDown);
     layer.removeEventListener("click", onBackdropClick);
     document.removeEventListener("keydown", onKeyDown);
     if (typeof onClose === "function") onClose();
@@ -195,6 +202,27 @@ export function openModal({ title, wide = false, buildBody, buildFooter = null, 
   layer.appendChild(card);
   layer.hidden = false;
   return { card, body, close: closeModal };
+}
+
+export function createImeGuard(inputEl) {
+  let composing = false;
+  let justComposed = false;
+  inputEl.addEventListener("compositionstart", () => {
+    composing = true;
+    justComposed = false;
+  });
+  inputEl.addEventListener("compositionend", () => {
+    composing = false;
+    justComposed = true;
+    queueMicrotask(() => {
+      justComposed = false;
+    });
+  });
+  return {
+    isComposing(e) {
+      return composing || justComposed || Boolean(e?.isComposing) || e?.keyCode === 229;
+    },
+  };
 }
 
 export function buildSetupInstructions(code, name = "AI") {

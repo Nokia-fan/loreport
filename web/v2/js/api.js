@@ -106,11 +106,19 @@ export const api = {
     return requestJson(`/api/rooms/${encodeURIComponent(rid)}${suffix}`, { signal });
   },
 
-  sendRoomAction: (rid, op, data = {}, actionId = uid("act")) =>
-    requestJson(`/api/rooms/${encodeURIComponent(rid)}/action`, {
-      method: "POST",
-      body: { id: actionId, op, data },
-    }),
+  sendRoomAction: async (rid, op, data = {}, actionId = uid("act")) => {
+    const url = `/api/rooms/${encodeURIComponent(rid)}/action`;
+    const body = { id: actionId, op, data };
+    try {
+      return await requestJson(url, { method: "POST", body });
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        return requestJson(url, { method: "POST", body });
+      }
+      throw err;
+    }
+  },
 
   mapImageUrl: (rid, sceneId, rev) =>
     `/api/rooms/${encodeURIComponent(rid)}/maps/${encodeURIComponent(sceneId)}?rev=${encodeURIComponent(String(rev ?? 0))}`,
@@ -148,35 +156,56 @@ export class RoomPoller {
     this.onConnectionChange = onConnectionChange;
     this.view = null;
     this.stopped = false;
+    this.running = false;
     this.abortController = null;
+    this.inFlightLongPoll = false;
+    this.poked = false;
     this.needFullSnapshot = true;
     this.timer = null;
+    this.sleepResolve = null;
   }
 
   start() {
     this.stopped = false;
     this.needFullSnapshot = true;
-    this._loop();
+    if (this.running) return;
+    this.running = true;
+    this._loop().finally(() => {
+      this.running = false;
+    });
   }
 
   /**
-   * Trigger an immediate refresh (e.g. after sending an action) without stacking polls.
+   * Trigger an immediate refresh (e.g. after sending an action) without stacking polls or leaking promises.
    */
   poke() {
     if (this.stopped) return;
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = null;
-      this._loop();
+    if (this.timer || this.sleepResolve) {
+      if (this.timer) {
+        clearTimeout(this.timer);
+        this.timer = null;
+      }
+      const resolve = this.sleepResolve;
+      this.sleepResolve = null;
+      if (resolve) resolve();
+      return;
+    }
+    if (this.inFlightLongPoll && this.abortController) {
+      this.poked = true;
+      this.abortController.abort();
     }
   }
 
   stop() {
     this.stopped = true;
+    this.poked = false;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
     }
+    const resolve = this.sleepResolve;
+    this.sleepResolve = null;
+    if (resolve) resolve();
     if (this.abortController) {
       this.abortController.abort();
       this.abortController = null;
@@ -187,11 +216,15 @@ export class RoomPoller {
     while (!this.stopped) {
       const controller = new AbortController();
       this.abortController = controller;
+      const useDelta = !this.needFullSnapshot && this.view && this.view.revision !== undefined;
+      const immediate = this.poked;
+      this.poked = false;
+      const waitSec = useDelta && !immediate ? 15 : 0;
+      this.inFlightLongPoll = waitSec > 0;
       try {
-        const useDelta = !this.needFullSnapshot && this.view && this.view.revision !== undefined;
         const payload = await api.getRoomSnapshot(this.roomId, {
           after: useDelta ? this.view.revision : null,
-          wait: useDelta ? 15 : 0,
+          wait: waitSec,
           signal: controller.signal,
         });
         if (this.stopped) return;
@@ -203,7 +236,10 @@ export class RoomPoller {
         }
       } catch (err) {
         if (this.stopped) return;
-        if (err && err.name === "AbortError") return;
+        if (err && err.name === "AbortError") {
+          if (this.poked) continue;
+          return;
+        }
         if (err instanceof ApiError && (err.status === 401 || err.status === 403 || err.status === 404)) {
           this.stop();
           if (this.onFatal) this.onFatal(err);
@@ -212,12 +248,15 @@ export class RoomPoller {
         this.needFullSnapshot = true;
         if (this.onConnectionChange) this.onConnectionChange(false);
         await new Promise((resolve) => {
+          this.sleepResolve = resolve;
           this.timer = setTimeout(() => {
             this.timer = null;
+            this.sleepResolve = null;
             resolve();
           }, 1800);
         });
       } finally {
+        this.inFlightLongPoll = false;
         if (this.abortController === controller) {
           this.abortController = null;
         }

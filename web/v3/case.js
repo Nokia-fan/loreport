@@ -148,6 +148,7 @@ function diceTray(clue, sound, onResult) {
 export function playCase(root, login) {
   const sound = effects();
   let answered = false;
+  let callHeard = false;
   let ending;
   const notes = new Map();
   const story = el("section", { class: "case-script", "aria-label": "单人试玩" });
@@ -160,6 +161,7 @@ export function playCase(root, login) {
     "重来",
     () => {
       answered = false;
+      callHeard = false;
       ending = null;
       notes.clear();
       refresh(true);
@@ -190,6 +192,9 @@ export function playCase(root, login) {
     if (ending) return;
     if (!answered) {
       answered = true;
+      if (notes.size < clues.length) {
+        callHeard = true;
+      }
       sound.play("call");
       refresh(true);
     } else {
@@ -241,7 +246,8 @@ export function playCase(root, login) {
   }
   function refresh(focus) {
     const count = notes.size;
-    const arrived = answered && count === clues.length;
+    const arrived = answered && count === clues.length && callHeard;
+    const waitingForCallAck = answered && count === clues.length && !callHeard;
     const intro = !answered && count === 0;
     const solved = [...notes.values()].filter((note) => note.passed).length;
     progress.textContent = count + " / " + clues.length;
@@ -267,6 +273,23 @@ export function playCase(root, login) {
       options.append(
         action("再玩一次", () => reset.click(), "solid", "restart"),
         action("登录开团", login, "outline", "enter"),
+      );
+    } else if (waitingForCallAck) {
+      title = "熟悉的声音";
+      lead.append(glyph("clock"), "00:03  /  接通电话");
+      first = call + "听筒里传来的，竟是你自己的声音。";
+      second = "话音刚落，窗外的雨声忽然停了。你调查过屋内每一处角落——三分钟，已经到了。";
+      options.append(
+        action(
+          "听听门外的动静",
+          () => {
+            callHeard = true;
+            sound.play("key");
+            refresh(true);
+          },
+          "solid",
+          "arrow",
+        ),
       );
     } else if (arrived) {
       title = "门外有人";

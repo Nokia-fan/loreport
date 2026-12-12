@@ -8,11 +8,11 @@ import {
   applyTheme,
   createUiSwitcher,
   getRulesetMeta,
+  getSeatStatusMeta,
   getStoredTheme,
   getTabsForRuleset,
   hasPerm,
-  isSeatOnline,
-  isSeatThinking,
+  isRoomWritable,
   normalizeRuleset,
 } from "./contract.js";
 import { createCombatPanel } from "./combat-panel.js";
@@ -24,7 +24,20 @@ import { createSheetPanel } from "./sheet-panel.js";
 import { createStudioPanel } from "./studio-panel.js";
 import { createStageTimeline } from "./timeline.js";
 
-export function mountRoomView(root, { roomId, user, onLeave, onAuthInvalid }) {
+function loadLocalAudioPref() {
+  let muted = false;
+  let volume = 1;
+  try {
+    muted = window.localStorage.getItem("loreport.bgm.muted") === "1";
+    const raw = Number(window.localStorage.getItem("loreport.bgm.volume"));
+    if (Number.isFinite(raw) && raw >= 0 && raw <= 1) volume = raw;
+  } catch {
+    // ignore storage errors
+  }
+  return { muted, volume };
+}
+
+export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthInvalid }) {
   clear(root);
 
   let currentView = null;
@@ -36,19 +49,74 @@ export function mountRoomView(root, { roomId, user, onLeave, onAuthInvalid }) {
   let lastAudioTrack = "";
   let lastEffectId = null;
 
-  // Audio elements for room BGM & SFX
+  // Unread tracking per channel
+  let unreadSeeded = false;
+  const lastReadEventByChannel = new Map();
+  const lastReadCtrlByChannel = new Map();
+
+  // Audio elements for room BGM & SFX with local player volume/mute
   const bgmAudio = new Audio();
   bgmAudio.loop = true;
   const sfxAudio = new Audio();
+  const localAudio = loadLocalAudioPref();
+  const audioListeners = new Set();
+
+  function persistLocalAudio() {
+    try {
+      window.localStorage.setItem("loreport.bgm.muted", localAudio.muted ? "1" : "0");
+      window.localStorage.setItem("loreport.bgm.volume", String(localAudio.volume));
+    } catch {
+      // ignore
+    }
+  }
+
+  function applyAudioVolumes() {
+    const broadcastVol = Math.max(0, Math.min(1, Number(currentView?.audio?.volume ?? 0.5)));
+    bgmAudio.muted = localAudio.muted;
+    sfxAudio.muted = localAudio.muted;
+    bgmAudio.volume = localAudio.muted ? 0 : Math.max(0, Math.min(1, broadcastVol * localAudio.volume));
+    sfxAudio.volume = localAudio.muted ? 0 : Math.max(0, Math.min(1, localAudio.volume));
+    muteBtn.textContent = localAudio.muted ? "🔇" : "🔊";
+    muteBtn.title = localAudio.muted ? "取消静音房间音频" : "静音房间音频";
+  }
+
+  const audioControl = {
+    getState: () => ({ muted: localAudio.muted, volume: localAudio.volume }),
+    setMuted(next) {
+      localAudio.muted = Boolean(next);
+      persistLocalAudio();
+      applyAudioVolumes();
+      for (const fn of audioListeners) fn();
+    },
+    setVolume(next) {
+      const v = Math.max(0, Math.min(1, Number(next)));
+      if (Number.isFinite(v)) localAudio.volume = v;
+      persistLocalAudio();
+      applyAudioVolumes();
+      for (const fn of audioListeners) fn();
+    },
+    onChange(fn) {
+      audioListeners.add(fn);
+      return () => audioListeners.delete(fn);
+    },
+  };
 
   const shell = el("div", { class: "room-shell", "data-testid": "room-shell" });
 
-  // Action helper: sends action + pokes poller for snappy reflection
+  // Action helper: sends action + pokes poller + handles 401 session expiry cleanly
   let poller = null;
   async function act(op, data = {}, actionId = uid("act")) {
-    const res = await api.sendRoomAction(roomId, op, data, actionId);
-    if (poller) poller.poke();
-    return res;
+    try {
+      const res = await api.sendRoomAction(roomId, op, data, actionId);
+      if (poller) poller.poke();
+      return res;
+    } catch (err) {
+      if (err && err.status === 401 && typeof onAuthInvalid === "function") {
+        toast(err.message || "登录已过期，请重新登录", "error");
+        onAuthInvalid();
+      }
+      throw err;
+    }
   }
 
   // ---- Top Room Bar ----
@@ -69,6 +137,14 @@ export function mountRoomView(root, { roomId, user, onLeave, onAuthInvalid }) {
     },
   }, "");
 
+  const muteBtn = el("button", {
+    type: "button",
+    class: "btn-ghost btn-sm",
+    hidden: true,
+    title: localAudio.muted ? "取消静音房间音频" : "静音房间音频",
+    onClick: () => audioControl.setMuted(!localAudio.muted),
+  }, localAudio.muted ? "🔇" : "🔊");
+
   const themeBtn = el("button", {
     type: "button",
     class: "btn-ghost btn-sm",
@@ -80,6 +156,9 @@ export function mountRoomView(root, { roomId, user, onLeave, onAuthInvalid }) {
   }, theme === "dark" ? "☀" : "☾");
 
   const uiSwitcher = createUiSwitcher("v2", { roomId });
+
+  const mobileLeftBadge = el("span", { class: "tab-badge", "aria-hidden": "true", hidden: true }, "0");
+  const mobileRightBadge = el("span", { class: "tab-badge", "aria-hidden": "true", hidden: true }, "0");
 
   function setMobileDrawer(next) {
     mobileDrawer = mobileDrawer === next ? null : next;
@@ -105,16 +184,17 @@ export function mountRoomView(root, { roomId, user, onLeave, onAuthInvalid }) {
       "div",
       { class: "topbar-right" },
       inviteBtn,
+      muteBtn,
       el("button", {
         type: "button",
         class: "btn-sm mobile-drawer-btn",
         onClick: () => setMobileDrawer("left"),
-      }, "频道/闲聊"),
+      }, "频道/闲聊", mobileLeftBadge),
       el("button", {
         type: "button",
         class: "btn-sm mobile-drawer-btn",
         onClick: () => setMobileDrawer("right"),
-      }, "工具栏"),
+      }, "工具栏", mobileRightBadge),
       themeBtn,
       uiSwitcher
     )
@@ -122,15 +202,115 @@ export function mountRoomView(root, { roomId, user, onLeave, onAuthInvalid }) {
 
   // ---- Center Stage Timeline ----
   const stage = createStageTimeline({
+    roomId,
     act,
     onOpenQuickDice: () => {
       selectRightTab("dice");
       if (window.innerWidth <= 980) setMobileDrawer("right");
     },
-    onChannelChange: () => {
-      if (currentView) renderLeftRail(currentView, true);
+    onChannelChange: (ch) => {
+      if (currentView) {
+        markChannelRead(currentView, ch);
+        renderLeftRail(currentView, true);
+      }
     },
   });
+
+  // ---- Bring Lobby AI into Room Modal (V2) ----
+  function openBringAgentModal() {
+    if (!currentView || !isRoomWritable(currentView) || currentView.me?.role === "observer") return;
+    const view = currentView;
+    const isOwner = view.owner === user?.id;
+    const canHostRole = isOwner || view.me?.role === "kp";
+    const roomNameById = new Map((rooms || []).map((r) => [r.id, r.name]));
+    const resolveRoomName = (rid) => {
+      if (!rid) return "暂未入桌";
+      if (rid === "0".repeat(24)) return "团友闲聊";
+      return roomNameById.get(rid) || "其他战役";
+    };
+
+    const listHost = el("div", { style: { display: "flex", flexDirection: "column", gap: "8px" } });
+
+    async function loadAgents(close) {
+      clear(listHost);
+      listHost.append(el("div", { class: "field-hint" }, "正在读取大厅已登记的 AI…"));
+      try {
+        const result = await api.listAgents();
+        clear(listHost);
+        const list = result?.agents || [];
+        if (!list.length) {
+          listHost.append(
+            el("div", { class: "empty-state" }, "还没有登记大厅 AI。请点击下方「管理我的 AI」登记并配对。")
+          );
+          return;
+        }
+        for (const agent of list) {
+          const here = agent.activeRoom === view.id;
+          const roleOpts = canHostRole ? ["pl", "kp", "assistant", "observer"] : ["pl", "observer"];
+          const roleSel = el(
+            "select",
+            { style: { width: "auto", minWidth: "100px", padding: "4px 8px", fontSize: "12px" } },
+            roleOpts.map((r) => el("option", { value: r }, ROLE_LABELS[r]))
+          );
+          const bringBtn = el("button", {
+            type: "button",
+            class: "btn-xs btn-primary",
+            onClick: async () => {
+              if (bringBtn.disabled) return;
+              bringBtn.disabled = true;
+              try {
+                const moved = await api.moveAgentRoom(agent.id, view.id, roleSel.value);
+                toast(`${moved.name || agent.name} 已派入本桌`, "ok");
+                if (poller) poller.poke();
+                close();
+              } catch (err) {
+                toast(err.message || "派入失败", "error");
+                bringBtn.disabled = false;
+              }
+            },
+          }, "派入本桌");
+
+          listHost.append(
+            el(
+              "div",
+              { class: "archive-item" },
+              el(
+                "div",
+                { class: "tool-card-head" },
+                el(
+                  "div",
+                  null,
+                  el("strong", { style: { fontSize: "13px" } }, agent.name),
+                  el("div", { class: "field-hint" }, `${agent.online ? "在线" : agent.paired ? "离线" : "未连接"} · ${here ? "已在本桌" : resolveRoomName(agent.activeRoom)}`)
+                ),
+                here
+                  ? el("span", { class: "badge badge-ok" }, "已在本桌")
+                  : el("div", { style: { display: "flex", gap: "6px", alignItems: "center" } }, roleSel, bringBtn)
+              )
+            )
+          );
+        }
+      } catch (err) {
+        clear(listHost);
+        listHost.append(el("div", { class: "banner-alert error" }, err.message || "读取我的 AI 失败"));
+      }
+    }
+
+    openModal({
+      title: `带 AI 入桌 · ${view.name}`,
+      buildBody: (body, close) => {
+        body.append(listHost);
+        void loadAgents(close);
+      },
+      buildFooter: (footer, close) => {
+        footer.append(
+          el("a", { href: "/v2/#agents", target: "_blank", rel: "noopener", class: "btn btn-sm btn-ghost" }, "管理我的 AI ↗"),
+          el("button", { type: "button", class: "btn-sm", onClick: () => void loadAgents(close) }, "刷新列表"),
+          el("button", { type: "button", class: "btn-ghost btn-sm", onClick: close }, "关闭")
+        );
+      },
+    });
+  }
 
   // ---- Left Rail (Channels + Seats + Multi-Agent-Safe Idle Chat) ----
   const leftTopPane = el("div", { class: "left-top-pane" });
@@ -139,7 +319,7 @@ export function mountRoomView(root, { roomId, user, onLeave, onAuthInvalid }) {
     onOpenFullOoc: () => {
       stage.setChannel("ooc");
       if (mobileDrawer === "left") setMobileDrawer(null);
-      renderLeftRail(currentView, true);
+      if (currentView) renderLeftRail(currentView, true);
     },
   });
   const colLeft = el("aside", { class: "room-col-left", "aria-label": "频道、席位与左侧闲聊" }, leftTopPane, idleChat.el);
@@ -158,7 +338,15 @@ export function mountRoomView(root, { roomId, user, onLeave, onAuthInvalid }) {
   });
   const combatPanel = createCombatPanel({ act });
   const scenesPanel = createScenesPanel({ roomId, act });
-  const studioPanel = createStudioPanel({ roomId, user, act });
+  const studioPanel = createStudioPanel({
+    roomId,
+    user,
+    act,
+    onBringAgent: openBringAgentModal,
+    manageAgentHref: "/v2/#agents",
+    getActiveChannel: () => stage.getChannel(),
+    audioControl,
+  });
 
   const rightPanelsById = {
     dice: dicePanel,
@@ -187,6 +375,64 @@ export function mountRoomView(root, { roomId, user, onLeave, onAuthInvalid }) {
   const workspace = el("div", { class: "room-workspace" }, colLeft, colCenter, colRight, drawerBackdrop);
   shell.append(topbar, workspace);
   root.appendChild(shell);
+
+  // ---- Unread helpers ----
+  function getEventsForChannel(view, ch) {
+    const events = view?.events || [];
+    if (ch === "ic") return events.filter((ev) => ev.channel === "ic" || ev.channel === "system" || !ev.channel);
+    return events.filter((ev) => ev.channel === ch);
+  }
+
+  function getControlsForTerminal(view, ch) {
+    const sid = ch.slice("terminal/".length);
+    return (view?.controls || []).filter((c) => c.seat === sid || c.channel === ch);
+  }
+
+  function markChannelRead(view, ch) {
+    if (!view || !ch) return;
+    if (ch.startsWith("terminal/")) {
+      const items = getControlsForTerminal(view, ch);
+      const seenSet = lastReadCtrlByChannel.get(ch) || new Set();
+      for (const c of items) {
+        if (c.id) seenSet.add(String(c.id));
+      }
+      lastReadCtrlByChannel.set(ch, seenSet);
+    } else {
+      const items = getEventsForChannel(view, ch);
+      let maxId = lastReadEventByChannel.get(ch) || 0;
+      for (const ev of items) {
+        if (typeof ev.id === "number" && ev.id > maxId) maxId = ev.id;
+      }
+      lastReadEventByChannel.set(ch, maxId);
+    }
+  }
+
+  function syncUnreadTracking(view) {
+    const activeCh = stage.getChannel();
+    const allChannels = ["ic", "ooc", ...(view.threads || []).map((t) => `dm/${t.id}`)];
+    const myAdminAis = (view.seats || []).filter((s) => s.kind === "ai" && s.admin === user?.id);
+    for (const ai of myAdminAis) allChannels.push(`terminal/${ai.id}`);
+
+    if (!unreadSeeded) {
+      unreadSeeded = true;
+      for (const ch of allChannels) markChannelRead(view, ch);
+      return;
+    }
+    markChannelRead(view, activeCh);
+  }
+
+  function getUnreadCount(view, ch) {
+    if (!unreadSeeded || ch === stage.getChannel()) return 0;
+    const meId = view?.me?.id;
+    if (ch.startsWith("terminal/")) {
+      const seenSet = lastReadCtrlByChannel.get(ch);
+      const items = getControlsForTerminal(view, ch);
+      if (!seenSet) return items.filter((c) => c.speaker !== meId).length;
+      return items.filter((c) => c.id && !seenSet.has(String(c.id)) && c.speaker !== meId).length;
+    }
+    const lastId = lastReadEventByChannel.get(ch) ?? 0;
+    return getEventsForChannel(view, ch).filter((ev) => typeof ev.id === "number" && ev.id > lastId && ev.seat !== meId).length;
+  }
 
   function openNewDmModal() {
     if (!currentView) return;
@@ -218,34 +464,35 @@ export function mountRoomView(root, { roomId, user, onLeave, onAuthInvalid }) {
         );
       },
       buildFooter: (footer, close) => {
-        footer.append(
-          el("button", { type: "button", class: "btn-ghost", onClick: close }, "取消"),
-          el("button", {
-            type: "button",
-            class: "btn-primary",
-            onClick: async () => {
-              const members = [...checks.entries()].filter(([, cb]) => cb.checked).map(([id]) => id);
-              if (!members.length) {
-                toast("请至少选择一个私聊成员", "warn");
-                return;
+        const submitBtn = el("button", {
+          type: "button",
+          class: "btn-primary",
+          onClick: async () => {
+            if (submitBtn.disabled) return;
+            const members = [...checks.entries()].filter(([, cb]) => cb.checked).map(([id]) => id);
+            if (!members.length) {
+              toast("请至少选择一个私聊成员", "warn");
+              return;
+            }
+            submitBtn.disabled = true;
+            const data = { members };
+            if (nameInput.value.trim()) data.name = nameInput.value.trim();
+            if (firstMsgInput.value.trim()) data.text = firstMsgInput.value.trim();
+            try {
+              const res = await act("thread.create", data);
+              if (res?.channel) {
+                stage.setChannel(res.channel);
+                renderLeftRail(currentView, true);
               }
-              const data = { members };
-              if (nameInput.value.trim()) data.name = nameInput.value.trim();
-              if (firstMsgInput.value.trim()) data.text = firstMsgInput.value.trim();
-              try {
-                const res = await act("thread.create", data);
-                if (res?.channel) {
-                  stage.setChannel(res.channel);
-                  renderLeftRail(currentView, true);
-                }
-                toast("私聊频道已创建", "ok");
-                close();
-              } catch (err) {
-                toast(err.message || "创建私聊失败", "error");
-              }
-            },
-          }, "创建私聊")
-        );
+              toast("私聊频道已创建", "ok");
+              close();
+            } catch (err) {
+              toast(err.message || "创建私聊失败", "error");
+              submitBtn.disabled = false;
+            }
+          },
+        }, "创建私聊");
+        footer.append(el("button", { type: "button", class: "btn-ghost", onClick: close }, "取消"), submitBtn);
       },
     });
   }
@@ -253,19 +500,45 @@ export function mountRoomView(root, { roomId, user, onLeave, onAuthInvalid }) {
   function renderLeftRail(view, force = false) {
     if (!view) return;
     const activeCh = stage.getChannel();
+    const threads = view.threads || [];
+    const myAdminAis = (view.seats || []).filter((s) => s.kind === "ai" && s.admin === user?.id);
+
+    const unreadMap = new Map();
+    let totalUnread = 0;
+    const chKeys = [
+      ...(view.kind !== "lounge" ? ["ic"] : []),
+      "ooc",
+      ...threads.map((t) => `dm/${t.id}`),
+      ...myAdminAis.map((ai) => `terminal/${ai.id}`),
+    ];
+    for (const ch of chKeys) {
+      const cnt = getUnreadCount(view, ch);
+      unreadMap.set(ch, cnt);
+      totalUnread += cnt;
+    }
+
+    mobileLeftBadge.hidden = totalUnread === 0;
+    mobileLeftBadge.textContent = totalUnread > 99 ? "99+" : String(totalUnread);
+
     const digest = JSON.stringify({
       activeCh,
       kind: view.kind,
       seats: (view.seats || []).map((s) => ({
-        id: s.id, name: s.name, role: s.role, kind: s.kind, status: s.status, admin: s.admin,
+        id: s.id, name: s.name, role: s.role, kind: s.kind, status: s.status, admin: s.admin, health: s.health,
       })),
-      threads: view.threads || [],
+      threads,
       meId: view.me?.id,
+      unreads: [...unreadMap.entries()],
     });
     if (!force && digest === lastLeftDigest) return;
     lastLeftDigest = digest;
 
     clear(leftTopPane);
+
+    const pill = (ch) => {
+      const n = unreadMap.get(ch) || 0;
+      return n > 0 ? el("span", { class: "unread-pill", "aria-hidden": "true" }, n > 99 ? "99+" : String(n)) : null;
+    };
 
     // 1. Channels Section
     const channelSection = el(
@@ -288,7 +561,8 @@ export function mountRoomView(root, { roomId, user, onLeave, onAuthInvalid }) {
               renderLeftRail(currentView, true);
             },
           },
-          el("span", { class: "channel-item-label" }, el("span", { class: "channel-dot ic" }), "剧场主频 · IC")
+          el("span", { class: "channel-item-label" }, el("span", { class: "channel-dot ic" }), "剧场主频 · IC"),
+          pill("ic")
         )
       );
     }
@@ -306,13 +580,13 @@ export function mountRoomView(root, { roomId, user, onLeave, onAuthInvalid }) {
             renderLeftRail(currentView, true);
           },
         },
-        el("span", { class: "channel-item-label" }, el("span", { class: "channel-dot ooc" }), "场外讨论 · OOC")
+        el("span", { class: "channel-item-label" }, el("span", { class: "channel-dot ooc" }), "场外讨论 · OOC"),
+        pill("ooc")
       )
     );
     leftTopPane.append(channelSection);
 
     // 2. Private Threads (DM)
-    const threads = view.threads || [];
     const dmSection = el(
       "div",
       { class: "rail-section" },
@@ -348,7 +622,8 @@ export function mountRoomView(root, { roomId, user, onLeave, onAuthInvalid }) {
                 renderLeftRail(currentView, true);
               },
             },
-            el("span", { class: "channel-item-label" }, el("span", { class: "channel-dot dm" }), th.name || "私聊")
+            el("span", { class: "channel-item-label" }, el("span", { class: "channel-dot dm" }), th.name || "私聊"),
+            pill(chKey)
           )
         );
       }
@@ -356,7 +631,6 @@ export function mountRoomView(root, { roomId, user, onLeave, onAuthInvalid }) {
     leftTopPane.append(dmSection);
 
     // 3. AI Terminals (only for AI seats managed by current user)
-    const myAdminAis = (view.seats || []).filter((s) => s.kind === "ai" && s.admin === user?.id);
     if (myAdminAis.length) {
       const termSection = el(
         "div",
@@ -377,14 +651,15 @@ export function mountRoomView(root, { roomId, user, onLeave, onAuthInvalid }) {
                 renderLeftRail(currentView, true);
               },
             },
-            el("span", { class: "channel-item-label" }, el("span", { class: "channel-dot terminal" }), ai.name)
+            el("span", { class: "channel-item-label" }, el("span", { class: "channel-dot terminal" }), ai.name),
+            pill(chKey)
           )
         );
       }
       leftTopPane.append(termSection);
     }
 
-    // 4. Seat Roster with Live Thinking Indicators
+    // 4. Seat Roster with Accurate Status & Health Indicators
     const seats = view.seats || [];
     const rosterSection = el(
       "div",
@@ -393,28 +668,58 @@ export function mountRoomView(root, { roomId, user, onLeave, onAuthInvalid }) {
     );
     const seatList = el("div", { class: "seat-list", "data-testid": "seat-roster" });
     for (const s of seats) {
-      const thinking = isSeatThinking(s);
-      const online = s.kind === "human" ? true : isSeatOnline(s);
-      const canWake = s.kind === "ai" && (hasPerm(view, "chat") || s.admin === user?.id) && !view.siteArchived;
+      const meta = getSeatStatusMeta(s);
+      const isThinking = meta.key === "thinking";
+      const showStatusTag = s.kind === "ai" && meta.key !== "online" && meta.key !== "offline" && !isThinking;
+      const canWake = s.kind === "ai" && s.status !== "standby" && (hasPerm(view, "chat") || s.admin === user?.id) && !view.siteArchived;
+
+      const wakeBtn = canWake
+        ? el("button", {
+            type: "button",
+            class: "btn-ghost btn-xs",
+            title: `手动唤醒 ${s.name}`,
+            onClick: async () => {
+              if (wakeBtn.disabled) return;
+              wakeBtn.disabled = true;
+              const payload = { seat: s.id };
+              const ch = stage.getChannel();
+              if (ch === "ic" || ch === "ooc" || ch.startsWith("dm/")) payload.channel = ch;
+              try {
+                const res = await act("ai.wake", payload);
+                if (res?.woken === false) {
+                  toast(res.reason || `${s.name} 当前无法唤醒`, "warn");
+                } else {
+                  toast(`已唤醒 ${s.name}`, "ok");
+                }
+              } catch (e) {
+                toast(e.message || "唤醒失败", "error");
+              } finally {
+                if (wakeBtn.isConnected) wakeBtn.disabled = false;
+              }
+            },
+          }, "⚡")
+        : null;
 
       seatList.append(
         el(
           "div",
-          { class: "seat-row", "data-testid": `seat-row-${s.id}` },
+          { class: "seat-row", "data-testid": `seat-row-${s.id}`, title: meta.title || undefined },
           el(
             "div",
             { class: "seat-row-main" },
-            el("span", { class: `agent-status-dot${thinking ? " thinking" : online ? " online" : ""}` }),
+            el("span", { class: `agent-status-dot${meta.dotClass ? ` ${meta.dotClass}` : ""}`, title: meta.title }),
             el("span", { class: "seat-name" }, s.name),
             el("span", { class: "badge", style: { fontSize: "10px", padding: "0 5px" } }, s.kind === "ai" ? `AI·${ROLE_LABELS[s.role] || s.role}` : (ROLE_LABELS[s.role] || s.role)),
-            thinking
+            isThinking
               ? el(
                   "span",
                   { class: "seat-thinking-tag", "data-testid": `seat-thinking-${s.id}` },
                   el("span", { class: "thinking-dots" }, el("span"), el("span"), el("span")),
                   "思考中"
                 )
-              : null
+              : showStatusTag
+                ? el("span", { class: `badge ${meta.badgeClass}`, style: { fontSize: "10px", padding: "0 5px" }, title: meta.title }, meta.label)
+                : null
           ),
           s.id !== view.me?.id
             ? el(
@@ -424,16 +729,12 @@ export function mountRoomView(root, { roomId, user, onLeave, onAuthInvalid }) {
                   type: "button",
                   class: "btn-ghost btn-xs",
                   title: `在主舞台 @${s.name}`,
-                  onClick: () => stage.addMention(s.id),
+                  onClick: () => {
+                    if (mobileDrawer === "left") setMobileDrawer(null);
+                    stage.addMention(s.id);
+                  },
                 }, "@"),
-                canWake
-                  ? el("button", {
-                      type: "button",
-                      class: "btn-ghost btn-xs",
-                      title: `手动唤醒 ${s.name}`,
-                      onClick: () => act("ai.wake", { seat: s.id }).then(() => toast(`已唤醒 ${s.name}`, "ok")).catch((e) => toast(e.message, "error")),
-                    }, "⚡")
-                  : null
+                wakeBtn
               )
             : null
         )
@@ -475,6 +776,25 @@ export function mountRoomView(root, { roomId, user, onLeave, onAuthInvalid }) {
     if (currentView) panel.update(currentView);
   }
 
+  function updateTabBadges(view) {
+    const pendingApprovals = (view?.game?.requests || []).filter((r) => r.status === "pending").length;
+    const pendingMoves = (view?.scenes?.items || []).reduce((acc, sc) => acc + (sc.proposals?.length || 0), 0);
+    const countsByTab = {
+      sheet: pendingApprovals,
+      scenes: pendingMoves,
+    };
+    for (const btn of rightTabsBar.children) {
+      const badgeEl = btn.querySelector(".tab-badge");
+      if (!badgeEl) continue;
+      const n = countsByTab[btn.dataset.tabId] || 0;
+      badgeEl.hidden = n === 0;
+      badgeEl.textContent = n > 99 ? "99+" : String(n);
+    }
+    const totalPending = pendingApprovals + pendingMoves;
+    mobileRightBadge.hidden = totalPending === 0;
+    mobileRightBadge.textContent = totalPending > 99 ? "99+" : String(totalPending);
+  }
+
   function syncRightTabs(view) {
     const rs = normalizeRuleset(view);
     const meta = getRulesetMeta(rs);
@@ -504,7 +824,7 @@ export function mountRoomView(root, { roomId, user, onLeave, onAuthInvalid }) {
             "data-testid": `right-tab-${t.id}`,
             "aria-selected": activeRightTab === t.id ? "true" : "false",
             onClick: () => selectRightTab(t.id),
-          }, t.label)
+          }, t.label, el("span", { class: "tab-badge", "aria-hidden": "true", hidden: true }, "0"))
         );
       }
       mountActiveRightPanel();
@@ -512,6 +832,7 @@ export function mountRoomView(root, { roomId, user, onLeave, onAuthInvalid }) {
       const panel = rightPanelsById[activeRightTab];
       if (panel) panel.update(view);
     }
+    updateTabBadges(view);
   }
 
   function isSafeAudioUrl(url) {
@@ -522,6 +843,7 @@ export function mountRoomView(root, { roomId, user, onLeave, onAuthInvalid }) {
   function syncAudio(view) {
     const audio = view?.audio || {};
     const safeTrack = isSafeAudioUrl(audio.track) ? audio.track : "";
+    muteBtn.hidden = !safeTrack;
     if (safeTrack !== lastAudioTrack) {
       lastAudioTrack = safeTrack;
       if (lastAudioTrack) {
@@ -531,13 +853,11 @@ export function mountRoomView(root, { roomId, user, onLeave, onAuthInvalid }) {
         bgmAudio.removeAttribute("src");
       }
     }
+    applyAudioVolumes();
     if (lastAudioTrack) {
-      bgmAudio.volume = Math.max(0, Math.min(1, Number(audio.volume ?? 0.5)));
       if (audio.playing) {
         if (bgmAudio.paused) {
-          bgmAudio.play().catch(() => {
-            // Browser autoplay policy requires user gesture; ignore silently
-          });
+          bgmAudio.play().catch(() => {});
         }
       } else if (!bgmAudio.paused) {
         bgmAudio.pause();
@@ -545,8 +865,10 @@ export function mountRoomView(root, { roomId, user, onLeave, onAuthInvalid }) {
     }
     if (audio.effect && audio.effect.id && audio.effect.id !== lastEffectId && isSafeAudioUrl(audio.effect.track)) {
       lastEffectId = audio.effect.id;
-      sfxAudio.src = audio.effect.track;
-      sfxAudio.play().catch(() => {});
+      if (!localAudio.muted) {
+        sfxAudio.src = audio.effect.track;
+        sfxAudio.play().catch(() => {});
+      }
     }
   }
 
@@ -566,6 +888,7 @@ export function mountRoomView(root, { roomId, user, onLeave, onAuthInvalid }) {
       rulesetBadge.textContent = `${meta.icon} ${meta.shortLabel}`;
     }
 
+    const pendingDrafts = Array.isArray(view.drafts) ? view.drafts.length : 0;
     if (view.siteArchived) {
       statusBadge.hidden = false;
       statusBadge.className = "badge badge-danger";
@@ -574,9 +897,13 @@ export function mountRoomView(root, { roomId, user, onLeave, onAuthInvalid }) {
       statusBadge.hidden = false;
       statusBadge.className = "badge badge-warn";
       statusBadge.textContent = "已结团";
+    } else if (pendingDrafts > 0) {
+      statusBadge.hidden = false;
+      statusBadge.className = "badge badge-warn";
+      statusBadge.textContent = `待审草稿 ${pendingDrafts}`;
     } else if (view.game?.mode === "combat") {
       statusBadge.hidden = false;
-      statusBadge.className = "badge badge-dnd font-mono";
+      statusBadge.className = `badge ${rs === "coc" ? "badge-coc" : "badge-dnd"} font-mono`;
       statusBadge.textContent = `⚔ 战斗 R${view.game.round || 1}`;
     } else {
       statusBadge.hidden = true;
@@ -589,10 +916,14 @@ export function mountRoomView(root, { roomId, user, onLeave, onAuthInvalid }) {
       inviteBtn.hidden = true;
     }
 
-    // Update all sub-modules cleanly without resetting inputs
-    renderLeftRail(view);
-    idleChat.update(view);
+    // Avoid duplicating OOC side-by-side in Lounge rooms!
+    idleChat.el.hidden = view.kind === "lounge";
+
+    // Update timeline first so activeChannel resolves (e.g. lounge defaults to OOC), then seed/compute unread
     stage.update(view);
+    syncUnreadTracking(view);
+    renderLeftRail(view);
+    if (!idleChat.el.hidden) idleChat.update(view);
     syncRightTabs(view);
     syncAudio(view);
   }
@@ -616,8 +947,10 @@ export function mountRoomView(root, { roomId, user, onLeave, onAuthInvalid }) {
   return {
     destroy() {
       if (poller) poller.stop();
+      stage.destroy();
       bgmAudio.pause();
       sfxAudio.pause();
+      audioListeners.clear();
     },
   };
 }
