@@ -77,8 +77,8 @@ class HarnessMemoryTests(unittest.TestCase):
             {
                 "memory": {
                     "persona": [
-                        {"event": 1, "text": "OLD public reflection"},
-                        {"event": 2, "text": "OLD private inference"},
+                        {"event": 1, "text": "OLD private inference"},
+                        {"event": 2, "text": "OLD dm inference"},
                     ]
                 }
             },
@@ -200,7 +200,7 @@ class HarnessMemoryTests(unittest.TestCase):
             self.assertEqual([v["text"] for v in context[book][field]], ["PUBLIC note"])
         self.assertEqual(
             [v["text"] for v in context["shared_persona"]["public_memories"]],
-            ["OLD public reflection", "PUBLIC note"],
+            ["OLD_ROOM public clue", "PUBLIC source"],
         )
         data = json.dumps(obj, ensure_ascii=False)
         for secret in (

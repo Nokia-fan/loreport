@@ -117,8 +117,9 @@ export function partyPanel({ user, current, rooms, mention, refresh, act, getAct
         const role = el("small");
         const wake = el("button", { type: "button", class: "quiet wake-seat-btn", hidden: true }, "唤醒");
         const ping = action("@", () => mention(s.id), "quiet");
+        const info = el("div", { class: "party-seat-info" }, name, role);
         const actionsWrap = el("div", { class: "party-seat-actions" }, wake, ping);
-        const item = el("li", null, avatar, el("div", null, name, role), actionsWrap);
+        const item = el("li", null, avatar, info, actionsWrap);
         row = { item, avatar, name, role, wake, ping, seatRef: s };
         wake.addEventListener("click", () => wakeSeat(row.seatRef, wake));
         rows.set(s.id, row);

@@ -467,7 +467,7 @@ def _public_game(game, seat=None, *, me=None, audience=None, budget=16000, publi
     summary = _fields(game, ("mode", "round", "collecting"))
     if game.get("reaction") is not None:
         summary["reaction"] = game["reaction"]
-    if game.get("proxy") is not None:
+    if not public_only and game.get("proxy") is not None:
         summary["proxy"] = game["proxy"]
     raw_units = [u for u in game.get("initiative", []) if isinstance(u, dict)]
     if combat_gm:
@@ -485,7 +485,7 @@ def _public_game(game, seat=None, *, me=None, audience=None, budget=16000, publi
         units = [
             _fields(unit, ("id", "seat", "controller", "name", "score", "active"))
             for unit in raw_units
-            if not unit.get("hidden")
+            if (unit.get("hidden") is False if public_only else not unit.get("hidden"))
         ]
         current_hidden = any(
             unit.get("hidden") and unit.get("id") == game.get("current")
@@ -505,9 +505,34 @@ def _public_game(game, seat=None, *, me=None, audience=None, budget=16000, publi
     summary["cards"] = []
     remaining = max(0, budget)
     raw_cards = [c for c in game.get("cards", []) if isinstance(c, dict)]
-    raw_cards.sort(key=lambda c: not (isinstance(seat, str) and bool(seat) and c.get("seat") == seat))
+    if not public_only:
+        raw_cards.sort(
+            key=lambda c: not (isinstance(seat, str) and bool(seat) and c.get("seat") == seat)
+        )
     for card in raw_cards:
-        if card.get("hidden") and (public_only or not cards_gm):
+        if public_only:
+            if card.get("npc") is not False or card.get("hidden"):
+                continue
+            row = _fields(card, ("id", "seat", "name", "appearance", "condition"))
+            if "statuses" in card and isinstance(card["statuses"], list):
+                statuses = [
+                    {"name": s["name"]}
+                    for s in card["statuses"]
+                    if isinstance(s, dict)
+                    and s.get("public") is True
+                    and not s.get("hidden")
+                    and not s.get("expired")
+                    and isinstance(s.get("name"), str)
+                    and s["name"]
+                ]
+                if statuses:
+                    size = len(_encode(statuses))
+                    if size <= remaining:
+                        row["statuses"] = statuses
+                        remaining -= size
+            summary["cards"].append(row)
+            continue
+        if card.get("hidden") and not cards_gm:
             continue
         is_own = isinstance(seat, str) and bool(seat) and card.get("seat") == seat
         row = _fields(
@@ -557,8 +582,8 @@ def _public_game(game, seat=None, *, me=None, audience=None, budget=16000, publi
         summary["rolls"] = visible_rolls
 
     raw_requests = game.get("requests")
-    if isinstance(raw_requests, list):
-        is_req_gm = not public_only and _has_perm(me, "cards")
+    if not public_only and isinstance(raw_requests, list):
+        is_req_gm = _has_perm(me, "cards")
         relevant = [
             _fields(
                 req,
@@ -608,17 +633,13 @@ def _project_scene(scenes, me, *, budget=6000, public_only=False):
     if can_see_private and active.get("visibility") not in (None, "all"):
         out["visibility"] = active["visibility"]
     remaining = max(0, budget - len(_encode(out)))
-    if isinstance(active.get("tokens"), list):
+    if not public_only and isinstance(active.get("tokens"), list):
         token_fields = ("id", "name", "seat", "x", "y", "hp", "max_hp")
         if can_see_private:
             token_fields = token_fields + ("hidden",)
         tokens = []
         for token in active["tokens"]:
             if not isinstance(token, dict):
-                continue
-            if public_only and (
-                token.get("hidden") or token.get("visibility") not in (None, "all")
-            ):
                 continue
             row = _fields(token, token_fields)
             size = len(_encode(row))
@@ -627,15 +648,10 @@ def _project_scene(scenes, me, *, budget=6000, public_only=False):
                 remaining -= size
         if tokens:
             out["tokens"] = tokens
-    if isinstance(active.get("marks"), list):
+    if not public_only and isinstance(active.get("marks"), list):
         marks = []
         for mark in active["marks"]:
             if not isinstance(mark, dict):
-                continue
-            if public_only and (
-                mark.get("kind") == "secret"
-                or mark.get("visibility") not in (None, "all")
-            ):
                 continue
             row = _fields(mark, ("id", "x", "y", "text", "label", "kind"))
             size = len(_encode(row))
@@ -644,13 +660,15 @@ def _project_scene(scenes, me, *, budget=6000, public_only=False):
                 remaining -= size
         if marks:
             out["marks"] = marks
-    if isinstance(active.get("nodes"), list):
+    if (not public_only or active.get("kind") != "map") and isinstance(
+        active.get("nodes"), list
+    ):
         nodes = []
         included_ids = set()
         for node in active["nodes"]:
             if not isinstance(node, dict):
                 continue
-            if public_only and node.get("visibility") not in (None, "all"):
+            if public_only and node.get("visibility") != "all":
                 continue
             row = _fields(node, ("id", "kind", "title", "text", "x", "y"))
             if isinstance(row.get("text"), str) and len(row["text"]) > 400:
@@ -668,7 +686,7 @@ def _project_scene(scenes, me, *, budget=6000, public_only=False):
             for edge in active["edges"]:
                 if not isinstance(edge, dict):
                     continue
-                if public_only and edge.get("visibility") not in (None, "all"):
+                if public_only and edge.get("visibility") != "all":
                     continue
                 if edge.get("from") not in included_ids or edge.get("to") not in included_ids:
                     continue
@@ -738,7 +756,10 @@ def _public_receipts(
     for receipt in receipts:
         if not isinstance(receipt, dict) or not _game_intent(receipt.get("op")):
             continue
-        safe = _fields(receipt, ("index", "op", "ok", "error"))
+        safe = _fields(
+            receipt,
+            ("index", "op", "ok") if public_only else ("index", "op", "ok", "error"),
+        )
         answer = receipt.get("result")
         if isinstance(answer, dict):
             if receipt["op"] == "game.roll":
@@ -748,7 +769,7 @@ def _public_receipts(
                     )
             elif answer.get("staged") is True:
                 safe["result"] = {"staged": True}
-            elif safe.get("ok") is True and len(_encode(answer)) <= 2000:
+            elif not public_only and safe.get("ok") is True and len(_encode(answer)) <= 2000:
                 safe["result"] = answer
         result.append(safe)
     return result
@@ -955,16 +976,34 @@ def _child_env(extra_keys=()):
 
 
 def _find_node_exe(hint_dir):
-    local = Path(hint_dir) / ("node.exe" if os.name == "nt" else "node")
+    name = "node.exe" if os.name == "nt" else "node"
+    cwd_norm = os.path.normcase(os.path.abspath(str(Path.cwd())))
+    local = Path(hint_dir) / name
     if local.is_file():
         return str(local)
-    name = "node.exe" if os.name == "nt" else "node"
     for entry in os.get_exec_path():
+        if not entry:
+            continue
         folder = Path(entry)
-        if folder.is_absolute() and folder != Path.cwd():
-            candidate = folder / name
-            if candidate.is_file():
-                return str(candidate)
+        if not folder.is_absolute():
+            continue
+        if os.path.normcase(os.path.abspath(str(folder))) == cwd_norm:
+            continue
+        candidate = folder / name
+        if candidate.is_file():
+            return str(candidate)
+    if os.name == "nt":
+        found = shutil.which("node.exe")
+        if found:
+            found_path = Path(found)
+            if (
+                found_path.is_absolute()
+                and found_path.name.lower() == "node.exe"
+                and found_path.is_file()
+                and os.path.normcase(os.path.abspath(str(found_path.parent))) != cwd_norm
+            ):
+                return str(found_path)
+        return None
     return shutil.which("node")
 
 

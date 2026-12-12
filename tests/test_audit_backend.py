@@ -283,7 +283,7 @@ class HTTPAndProxyAuditTests(unittest.TestCase):
         with conn.getresponse() as resp:
             self.assertEqual(resp.status, 200)
             etag = resp.headers["ETag"]
-            self.assertEqual(resp.headers["Cache-Control"], "private, max-age=60")
+            self.assertEqual(resp.headers["Cache-Control"], "private, no-cache")
             body = resp.read()
             self.assertTrue(body.startswith(b"\x89PNG"))
 
@@ -297,7 +297,7 @@ class HTTPAndProxyAuditTests(unittest.TestCase):
             with conn.getresponse() as resp:
                 self.assertEqual(resp.status, 304)
                 self.assertEqual(resp.headers["ETag"], etag)
-                self.assertEqual(resp.headers["Cache-Control"], "private, max-age=60")
+                self.assertEqual(resp.headers["Cache-Control"], "private, no-cache")
                 self.assertEqual(resp.read(), b"")
 
     def test_tcp_fin_does_not_refresh_bridge_presence(self):
@@ -459,6 +459,98 @@ class SchedulerRoomAndAgentAuditTests(unittest.TestCase):
             s for s in self.kp.api(f"/api/rooms/{self.rid}")["seats"] if s["id"] == sid
         )
         self.assertEqual(seat_view2["health"]["state"], "ok")
+
+    def test_stale_bridge_fail_preserves_live_job_and_ok_health_and_rejects_foreign_local_job(
+        self,
+    ):
+        sid1, lease1 = self._connect_legacy_ai(self.kp, "BotOne")
+        sid2, lease2 = self._connect_legacy_ai(self.kp, "BotTwo")
+
+        # 1. Start a live job on BotOne and mark it thinking.
+        live = self.kp.action(self.rid, "ai.wake", {"seat": sid1})
+        self.assertTrue(live["woken"])
+        self.kp.api(
+            "/api/bridge/action",
+            {"id": uid(), "op": "bridge.status", "data": {"status": "thinking"}},
+            token=lease1,
+        )
+        # Stale bridge.fail for an old/unknown job MUST NOT clobber status or health!
+        stale_res = self.kp.api(
+            "/api/bridge/action",
+            {
+                "id": uid(),
+                "op": "bridge.fail",
+                "data": {"job": "stale-expired-job", "reason": "late timeout", "stage": "generate"},
+            },
+            token=lease1,
+        )
+        self.assertEqual(stale_res, {"released": False, "job": "stale-expired-job"})
+        seat1 = next(
+            s for s in self.kp.api(f"/api/rooms/{self.rid}")["seats"] if s["id"] == sid1
+        )
+        self.assertEqual(seat1["status"], "thinking")
+        self.assertEqual(seat1["health"]["state"], "ok")
+
+        # 2. Complete the live job (health stays ok); another stale bridge.fail MUST NOT overwrite ok!
+        self.kp.api(
+            "/api/bridge/action",
+            {"id": uid(), "op": "bridge.reply", "data": {"job": live["job"], "text": "Done"}},
+            token=lease1,
+        )
+        stale_after_ok = self.kp.api(
+            "/api/bridge/action",
+            {
+                "id": uid(),
+                "op": "bridge.fail",
+                "data": {"job": "stale-expired-job-2", "reason": "stale err", "stage": "generate"},
+            },
+            token=lease1,
+        )
+        self.assertEqual(stale_after_ok, {"released": False, "job": "stale-expired-job-2"})
+        seat1_after = next(
+            s for s in self.kp.api(f"/api/rooms/{self.rid}")["seats"] if s["id"] == sid1
+        )
+        self.assertEqual(seat1_after["health"]["state"], "ok")
+
+        # 3. Foreign local- job ID belonging to BotOne MUST be rejected with 403 when called by BotTwo!
+        term = self.kp.action(
+            self.rid,
+            "chat.send",
+            {"channel": f"terminal/{sid1}", "text": "check status"},
+        )
+        local_id = term["id"]
+        self.assertTrue(local_id.startswith("local-"))
+        with self.assertRaises(HTTPError) as err:
+            self.kp.api(
+                "/api/bridge/action",
+                {
+                    "id": uid(),
+                    "op": "bridge.fail",
+                    "data": {"job": local_id, "reason": "foreign attack", "stage": "generate"},
+                },
+                token=lease2,
+            )
+        self.assertEqual(err.exception.code, 403)
+        # BotOne's awaiting local job is untouched and can be released cleanly by BotOne itself.
+        self.assertEqual(
+            [j["id"] for j in self.kp.api("/api/bridge/state", token=lease1)["jobs"]],
+            [local_id],
+        )
+        own_local_fail = self.kp.api(
+            "/api/bridge/action",
+            {
+                "id": uid(),
+                "op": "bridge.fail",
+                "data": {"job": local_id, "reason": "local error", "stage": "generate"},
+            },
+            token=lease1,
+        )
+        self.assertEqual(own_local_fail, {"released": True, "job": local_id})
+        self.assertEqual(self.kp.api("/api/bridge/state", token=lease1)["jobs"], [])
+        seat1_failed = next(
+            s for s in self.kp.api(f"/api/rooms/{self.rid}")["seats"] if s["id"] == sid1
+        )
+        self.assertEqual(seat1_failed["health"]["state"], "failed")
 
     def test_lobby_agent_report_wake_failure_projects_onto_in_room_seat_and_survives_settings(
         self,
@@ -822,6 +914,74 @@ class SchedulerRoomAndAgentAuditTests(unittest.TestCase):
         t3 = self.kp.api("/api/bridge/agent-target", token=token)["target"]
         self.assertTrue(t3["fresh"])
         self.assertGreater(t3["generation"], t2["generation"])
+
+    def test_reset_seat_enforces_membership_role_and_archive_authorization(self):
+        # PL creates a lobby agent, binds it into self.rid, and enters the seat.
+        pl_agent = self.pl.api("/api/agents", {"name": "AliceBot", "requestId": uid()})
+        pl_pair = self.pl.api(f"/api/agents/{pl_agent['id']}/pair", {"requestId": uid()})
+        pl_token = self.pl.api("/api/bridge/agent-pair", {"code": pl_pair["code"]})["token"]
+        self.pl.api(f"/api/agents/{pl_agent['id']}/room", {"room": self.rid})
+        t0 = self.pl.api("/api/bridge/agent-target", token=pl_token)["target"]
+        self.pl.api(
+            "/api/bridge/agent-enter",
+            {"room": t0["room"], "seat": t0["seat"], "generation": t0["generation"], "manifest": t0},
+            token=pl_token,
+        )
+        pl_seat_id = self.pl.api(f"/api/rooms/{self.rid}")["me"]["id"]
+        ai_seat_id = t0["seat"]
+
+        def room_rev_and_gen():
+            with self.svc.app.db.transaction() as con:
+                st = load_room(con, self.rid)
+                return st["revision"], st["seats"][ai_seat_id]["generation"]
+
+        # 1. Observer demotion MUST block reset-seat with 403 and leave room state unchanged.
+        self.kp.action(self.rid, "seat.update", {"seat": pl_seat_id, "role": "observer"})
+        before = room_rev_and_gen()
+        with self.assertRaises(HTTPError) as err:
+            self.pl.api(f"/api/agents/{pl_agent['id']}/reset-seat", {"room": self.rid})
+        self.assertEqual(err.exception.code, 403)
+        self.assertEqual(room_rev_and_gen(), before)
+
+        # Restore PL role, then remove PL from the room (kicked user) -> MUST block with 403.
+        self.kp.action(self.rid, "seat.update", {"seat": pl_seat_id, "role": "pl"})
+        self.kp.action(self.rid, "seat.remove", {"seat": pl_seat_id})
+        before = room_rev_and_gen()
+        with self.assertRaises(HTTPError) as err:
+            self.pl.api(f"/api/agents/{pl_agent['id']}/reset-seat", {"room": self.rid})
+        self.assertEqual(err.exception.code, 403)
+        self.assertEqual(room_rev_and_gen(), before)
+
+        # 2. KP's own agent in an archived room -> MUST block reset-seat with 403.
+        kp_agent = self.kp.api("/api/agents", {"name": "KeeperBot", "requestId": uid()})
+        kp_pair = self.kp.api(f"/api/agents/{kp_agent['id']}/pair", {"requestId": uid()})
+        kp_token = self.kp.api("/api/bridge/agent-pair", {"code": kp_pair["code"]})["token"]
+        self.kp.api(f"/api/agents/{kp_agent['id']}/room", {"room": self.rid})
+        kt = self.kp.api("/api/bridge/agent-target", token=kp_token)["target"]
+        self.kp.api(
+            "/api/bridge/agent-enter",
+            {"room": kt["room"], "seat": kt["seat"], "generation": kt["generation"], "manifest": kt},
+            token=kp_token,
+        )
+        self.kp.action(self.rid, "room.archive", {"archived": True})
+        with self.svc.app.db.transaction() as con:
+            archived_rev = load_room(con, self.rid)["revision"]
+        with self.assertRaises(HTTPError) as err:
+            self.kp.api(f"/api/agents/{kp_agent['id']}/reset-seat", {"room": self.rid})
+        self.assertEqual(err.exception.code, 403)
+        with self.svc.app.db.transaction() as con:
+            self.assertEqual(load_room(con, self.rid)["revision"], archived_rev)
+
+        # 3. Unarchive room, then site-archive it in site_archives -> MUST block with 403.
+        self.kp.action(self.rid, "room.archive", {"archived": False})
+        with self.svc.app.db.transaction(True) as con:
+            con.execute("INSERT INTO site_archives VALUES(?)", (self.rid,))
+            site_rev = load_room(con, self.rid)["revision"]
+        with self.assertRaises(HTTPError) as err:
+            self.kp.api(f"/api/agents/{kp_agent['id']}/reset-seat", {"room": self.rid})
+        self.assertEqual(err.exception.code, 403)
+        with self.svc.app.db.transaction() as con:
+            self.assertEqual(load_room(con, self.rid)["revision"], site_rev)
 
 
 class GameAndScenesAuditTests(unittest.TestCase):

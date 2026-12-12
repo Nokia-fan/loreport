@@ -426,10 +426,23 @@ def reset_seat(con, account, data):
         rid = rooms.LOUNGE if raw_room == "lounge" else _room_id(raw_room)
     if not rid:
         raise ValueError("当前没有可重置的房间席位")
+    if _site_archived(con, rid):
+        raise UnavailableRoom("站点已封存该房间")
     state = load_room(con, rid)
+    if state.get("archived"):
+        raise UnavailableRoom("房间已结团，无法重置席位")
+    if not _can_enter(con, state, account["owner"]):
+        raise UnavailableRoom("当前无权操作该房间的 AI 席位")
     seat = _bound_seat(con, state, account)
     if not seat:
         raise ValueError("该房间未绑定此 AI 席位")
+    if (
+        seat.get("agentId") != account["id"]
+        or seat.get("kind") != "ai"
+        or seat["owner"] != account["owner"]
+        or seat["admin"] != account["owner"]
+    ):
+        raise PermissionError("无权重置该 AI 席位")
     _pause_seat(con, state, seat)
     seat["generation"] = 0
     save(con, state)

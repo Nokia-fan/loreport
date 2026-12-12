@@ -394,8 +394,8 @@ class SharedPersona:
                             or event.get("channel") not in ("ic", "ooc")
                             or event_knowers(event) != "public"
                             or not isinstance(event.get("text"), str)
+                            or entry.get("text") != event["text"][:500]
                             or ("fingerprint" in source and not matches_fingerprint(entry, event))
-                            or ("fingerprint" not in source and entry.get("text") != event["text"][:500])
                         ):
                             continue
                 keep.append(entry)
@@ -3444,10 +3444,12 @@ def append_model_memory(memory, job, result, *, check_audience=False):
                 room_name = snapshot.get("name")
                 if isinstance(room_name, str) and room_name.strip():
                     source["roomName"] = room_name.strip()[:100]
+                # A citation is not proof that the model's prose omits secrets.
+                # Only the verified event's already-public text crosses campaign boundaries.
                 public_entries.append(
                     {
-                        "id": archive_hash([source, item["text"]]),
-                        "text": item["text"][:500],
+                        "id": archive_hash(source),
+                        "text": event["text"][:500],
                         "source": source,
                         "knowers": "public",
                     }

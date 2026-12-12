@@ -118,10 +118,7 @@ def _matches_source(entry, field, event):
         return (
             event.get("channel") in ("ic", "ooc")
             and isinstance(event.get("text"), str)
-            and (
-                (entry.get("knowers") == "public" and bool(source.get("fingerprint")))
-                or entry["text"] == event["text"][:500]
-            )
+            and entry["text"] == event["text"][:500]
         )
     return True
 

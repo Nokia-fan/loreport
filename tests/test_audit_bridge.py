@@ -288,7 +288,8 @@ class Pillar1BlindPlayTests(unittest.TestCase):
         self.assertEqual(assist_prompt["context"]["snapshot"]["modules"][0]["id"], "mod-1")
         self.assertEqual(assist_prompt["context"]["snapshot"]["npcAliases"], ["老管家", "码头看守"])
 
-        # QQ public_only=True MUST strip KP private scene, modules, hidden units, and secret rolls.
+        # QQ public_only=True MUST strip KP private scene, modules, hidden units, secret rolls,
+        # NPC cards, private card stats/archives/statuses, and pending requests.
         qq_prompt = json.loads(wake_transports._prompt(kp_turn, public_only=True))
         qq_snap = qq_prompt["context"]["snapshot"]
         self.assertNotIn("scene", qq_snap)
@@ -296,6 +297,96 @@ class Pillar1BlindPlayTests(unittest.TestCase):
         self.assertNotIn("npcAliases", qq_snap)
         self.assertNotIn("roll-secret", [r["id"] for r in qq_snap["game"].get("rolls", [])])
         self.assertNotIn("u-hidden", [u["id"] for u in qq_snap["game"]["initiative"]])
+        self.assertNotIn("requests", qq_snap["game"])
+        self.assertNotIn("proxy", qq_snap["game"])
+        self.assertNotIn("card-npc-hidden", [c["id"] for c in qq_snap["game"]["cards"]])
+        for card in qq_snap["game"]["cards"]:
+            self.assertTrue({"core", "archive", "resources", "resourceKeys", "hp", "hpMax"}.isdisjoint(card))
+
+    def test_public_only_strips_kp_npc_cards_fogged_map_tokens_marks_and_board_gm_nodes(self):
+        kp_turn = _rich_turn(role="kp", seat="kp-1")
+        # KP-owned hidden NPC with NO "hidden" key (exact shape from game.project for KP).
+        kp_turn["context"]["snapshot"]["game"]["cards"].append(
+            {
+                "id": "npc-kp-owned",
+                "seat": "kp-1",
+                "name": "KP隐藏反派",
+                "npc": True,
+                "appearance": "KP_NPC_APPEARANCE",
+                "core": {"HP": 30, "BOSS_SECRET": 100},
+                "archive": {"计划": "KP_NPC_ARCHIVE"},
+                "statuses": [{"name": "隐身"}],
+            }
+        )
+        # Public map with fogged/hidden-unit tokens & marks (no "hidden" key in KP projection).
+        kp_turn["context"]["snapshot"]["scenes"] = {
+            "active": "map-pub",
+            "items": [
+                {
+                    "id": "map-pub",
+                    "name": "公开战场",
+                    "kind": "map",
+                    "visibility": "all",
+                    "grid": "square",
+                    "grid_size": 50,
+                    "scale": 1,
+                    "unit": "m",
+                    "tokens": [
+                        {"id": "t-fog", "name": "FOG_TOKEN_NAME", "x": 80, "y": 80, "visibility": "all"},
+                    ],
+                    "marks": [
+                        {"id": "m-fog", "x": 82, "y": 82, "text": "FOG_MARK_TEXT", "kind": "note", "visibility": "all"},
+                    ],
+                }
+            ],
+        }
+        qq_map = json.loads(wake_transports._prompt(kp_turn, public_only=True))
+        dumped_map = json.dumps(qq_map, ensure_ascii=False)
+        for forbidden in (
+            "KP隐藏反派",
+            "KP_NPC_APPEARANCE",
+            "BOSS_SECRET",
+            "KP_NPC_ARCHIVE",
+            "FOG_TOKEN_NAME",
+            "FOG_MARK_TEXT",
+            "req-mine",
+            "req-other",
+            "秘密疯狂",
+        ):
+            self.assertNotIn(forbidden, dumped_map)
+        self.assertEqual(qq_map["context"]["snapshot"]["scene"]["id"], "map-pub")
+        self.assertNotIn("tokens", qq_map["context"]["snapshot"]["scene"])
+        self.assertNotIn("marks", qq_map["context"]["snapshot"]["scene"])
+
+        # Non-map board in public_only=True exposes ONLY visibility=="all" nodes and edges.
+        kp_turn["context"]["snapshot"]["scenes"] = {
+            "active": "board-pub",
+            "items": [
+                {
+                    "id": "board-pub",
+                    "name": "线索白板",
+                    "kind": "board",
+                    "visibility": "all",
+                    "nodes": [
+                        {"id": "n-all", "title": "公开线索", "text": "船票", "visibility": "all"},
+                        {"id": "n-gm", "title": "守秘人秘密", "text": "GM_NODE_SECRET", "visibility": ["kp-1"]},
+                        {"id": "n-unmarked", "title": "未标记节点", "text": "UNMARKED_NODE_SECRET"},
+                    ],
+                    "edges": [
+                        {"id": "e-all", "from": "n-all", "to": "n-all", "text": "公开关联", "visibility": "all"},
+                        {"id": "e-gm", "from": "n-all", "to": "n-gm", "text": "GM_EDGE_SECRET", "visibility": ["kp-1"]},
+                    ],
+                }
+            ],
+        }
+        qq_board = json.loads(wake_transports._prompt(kp_turn, public_only=True))
+        board = qq_board["context"]["snapshot"]["scene"]
+        self.assertEqual([n["id"] for n in board["nodes"]], ["n-all"])
+        self.assertEqual([e["id"] for e in board["edges"]], ["e-all"])
+        dumped_board = json.dumps(qq_board, ensure_ascii=False)
+        self.assertNotIn("GM_NODE_SECRET", dumped_board)
+        self.assertNotIn("UNMARKED_NODE_SECRET", dumped_board)
+        self.assertNotIn("GM_EDGE_SECRET", dumped_board)
 
     def test_richer_prompt_budget_and_codex_followup_preserves_chat_events(self):
         turn = _rich_turn(role="pl", seat="seat-1")
@@ -787,11 +878,65 @@ class Pillar4SanitizationAndMemoryQualityTests(unittest.TestCase):
             client.append_model_memory(
                 mem,
                 {"id": "j1", "channel": "ic"},
-                {"memory": {"persona": [{"event": 1, "text": "我对港口浓雾保持警惕"}]}},
+                {
+                    "memory": {
+                        "persona": [
+                            {
+                                "event": 1,
+                                "text": "我对港口浓雾保持警惕（KP模组秘密：黑羊在地下室）",
+                            }
+                        ]
+                    }
+                },
+            )
+            # Per-room persona.growth retains the AI reflection, while cross-campaign
+            # shared_persona.public_memories ONLY stores verified public event text + roomName.
+            local_growth = mem.context()["persona"]["growth"]
+            self.assertEqual(
+                local_growth[0]["text"],
+                "我对港口浓雾保持警惕（KP模组秘密：黑羊在地下室）",
             )
             pub = mem.context()["shared_persona"]["public_memories"]
-            self.assertEqual(pub[0]["text"], "我对港口浓雾保持警惕")
+            self.assertEqual(pub[0]["text"], "其他玩家说：雾气变浓了。")
             self.assertEqual(pub[0]["source"]["roomName"], "雾港调查团")
+            self.assertNotIn("KP模组秘密", json.dumps(pub, ensure_ascii=False))
+
+            # Cross-campaign room sees only verified public event text + roomName, never model prose.
+            mem2 = client.Memory(root / "seat2")
+            mem2.root.mkdir()
+            mem2.initialize({"room": "r2", "seat": "s2", "owner": "o", "persona": "p1"})
+            mem2.shared = shared
+            mem2.sync(
+                {
+                    "id": "r2",
+                    "name": "另一团",
+                    "eventsComplete": True,
+                    "events": [{"id": 9, "channel": "ic", "text": "新冒险开始"}],
+                },
+                1,
+            )
+            turn2 = {
+                "key": "c" * 64,
+                "job": {"id": "j2", "seat": "s2", "channel": "ic", "text": "新冒险开始", "event": {"id": 9, "channel": "ic", "text": "新冒险开始"}},
+                "context": mem2.context(),
+            }
+            proj2 = turn_context.project(turn2, {"detail": True})["context"]
+            self.assertEqual(
+                proj2["shared_persona"]["public_memories"][0]["text"],
+                "其他玩家说：雾气变浓了。",
+            )
+            self.assertEqual(
+                proj2["shared_persona"]["public_memories"][0]["source"]["roomName"],
+                "雾港调查团",
+            )
+            self.assertNotIn("KP模组秘密", json.dumps(proj2, ensure_ascii=False))
+
+            # Revalidate strips any tampered public_memories entry whose text diverges from event text.
+            doc = client.load_json(shared.root / "persona.json")
+            doc["public_memories"][0]["text"] = "篡改后的私密文本"
+            client.atomic_json(shared.root / "persona.json", doc)
+            shared.revalidate("r1", {"1": snap["events"][0]}, complete=True)
+            self.assertEqual(client.load_json(shared.root / "persona.json")["public_memories"], [])
 
             # Identical subsequent sync skips redundant snapshot.json rewrite!
             writes = []
@@ -865,6 +1010,37 @@ class Pillar5ProxyCodexDSHResetAndDiagnosticsTests(unittest.TestCase):
             self.assertEqual(len(argv), 2)
             self.assertIn("node", Path(argv[0]).name.lower())
             self.assertEqual(argv[1], str(script.resolve()))
+
+            # _find_node_exe on Windows rejects cwd node.exe and any .cmd wrapper in fallback.
+            empty_hint = root / "empty-hint"
+            empty_hint.mkdir()
+            fake_cwd = root / "fake-cwd"
+            fake_cwd.mkdir()
+            cwd_node = fake_cwd / "node.exe"
+            cwd_node.write_text("", encoding="utf-8")
+            cmd_node = root / "node.cmd"
+            cmd_node.write_text("@echo off\r\n", encoding="utf-8")
+            with (
+                patch.object(wake_transports.os, "name", "nt"),
+                patch.object(wake_transports.os, "get_exec_path", return_value=[str(fake_cwd)]),
+                patch.object(wake_transports.Path, "cwd", return_value=fake_cwd),
+                patch.object(wake_transports.shutil, "which", return_value=str(cwd_node)),
+            ):
+                self.assertIsNone(wake_transports._find_node_exe(empty_hint))
+            with (
+                patch.object(wake_transports.os, "name", "nt"),
+                patch.object(wake_transports.os, "get_exec_path", return_value=[]),
+                patch.object(wake_transports.Path, "cwd", return_value=fake_cwd),
+                patch.object(wake_transports.shutil, "which", return_value=str(cmd_node)),
+            ):
+                self.assertIsNone(wake_transports._find_node_exe(empty_hint))
+            with (
+                patch.object(wake_transports.os, "name", "nt"),
+                patch.object(wake_transports.os, "get_exec_path", return_value=[]),
+                patch.object(wake_transports.Path, "cwd", return_value=fake_cwd),
+                patch.object(wake_transports.shutil, "which", return_value=str(node_bin)),
+            ):
+                self.assertEqual(wake_transports._find_node_exe(empty_hint), str(node_bin))
 
             # Custom provider loaded cleanly from $CODEX_HOME/config.toml.
             codex_home = root / "codex-home"

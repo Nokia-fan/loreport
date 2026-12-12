@@ -528,34 +528,48 @@ class App:
                 released = False
                 if job_id.startswith("local-"):
                     item = rooms.private_record(con, state["id"], job_id)
-                    if (
-                        item
-                        and item.get("awaiting")
-                        and item["seat"] == seat["id"]
-                        and item["admin"] == seat["admin"]
-                        and rooms.current_agent_work(seat, item)
-                    ):
-                        rooms.update_private(
-                            con,
-                            state["id"],
-                            item["id"],
-                            _roomRevision=state["revision"] + 1,
-                            awaiting=False,
-                        )
-                        released = True
+                    if item is not None:
+                        if (
+                            item.get("seat") != seat["id"]
+                            or item.get("admin") != seat["admin"]
+                            or not rooms.current_agent_work(seat, item)
+                        ):
+                            raise PermissionError("无权取消其他席位的任务")
+                        if item.get("awaiting"):
+                            rooms.update_private(
+                                con,
+                                state["id"],
+                                item["id"],
+                                _roomRevision=state["revision"] + 1,
+                                awaiting=False,
+                            )
+                            released = True
                 else:
                     released = scheduler.fail_job(state, seat["id"], job_id)
-                if seat.get("status") == "thinking":
+                has_local_work = any(
+                    r.get("awaiting")
+                    and r.get("seat") == seat["id"]
+                    and r.get("admin") == seat["admin"]
+                    and rooms.current_agent_work(seat, r)
+                    for r in rooms.private_records(con, state["id"]).values()
+                )
+                seat_busy = scheduler.busy(state, seat["id"]) or has_local_work
+                if seat.get("status") == "thinking" and not seat_busy:
                     seat["status"] = "online"
                 runtime = getattr(con, "runtime", None)
                 if runtime:
-                    runtime.save_seat_health(
-                        state["id"],
-                        seat["id"],
-                        "failed",
-                        reason=reason or "AI 响应失败",
-                        stage=stage,
-                    )
+                    existing = runtime.seat_health(state["id"], seat["id"])
+                    if released or (
+                        not seat_busy
+                        and not (existing and existing.get("state") == "ok")
+                    ):
+                        runtime.save_seat_health(
+                            state["id"],
+                            seat["id"],
+                            "failed",
+                            reason=reason or "AI 响应失败",
+                            stage=stage,
+                        )
                 result = {"released": bool(released), "job": job_id}
             elif (
                 op == "game.card_sync"
@@ -1188,7 +1202,7 @@ class Handler:
                 headers["ETag"] = etag
                 headers["Vary"] = "Cookie, Authorization"
                 if "v" in params or "rev" in params:
-                    headers["Cache-Control"] = "private, max-age=60"
+                    headers["Cache-Control"] = "private, no-cache"
                 if _etag_matches(self.headers.get("If-None-Match"), etag):
                     status_code = 304
                     result = b""
@@ -1309,7 +1323,7 @@ class Handler:
                         headers["ETag"] = etag
                         headers["Vary"] = "Cookie, Authorization"
                         if "v" in params or "rev" in params:
-                            headers["Cache-Control"] = "private, max-age=60"
+                            headers["Cache-Control"] = "private, no-cache"
                         if _etag_matches(self.headers.get("If-None-Match"), etag):
                             status_code = 304
                             result = b""

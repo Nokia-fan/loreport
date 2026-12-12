@@ -232,7 +232,6 @@ def fail_job(room, seat_id, job_id):
         _reset_thinking(room, seat_id)
         _clean(room)
         return True
-    _reset_thinking(room, seat_id)
     return False
 
 

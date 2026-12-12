@@ -16,7 +16,7 @@
 .play-table {
   display:grid; grid-template-rows:minmax(0,1fr);
   --panel:clamp(355px,29.5vw,515px);
-  --roster:clamp(212px,17vw,315px);
+  --roster:clamp(228px,17.5vw,315px);
   grid-template-columns:var(--roster) minmax(0,1fr) var(--panel) 78px;
   grid-template-areas:"party journal work tools";
   height:calc(100dvh - var(--bar-h)); min-height:445px;
@@ -41,23 +41,23 @@
 .party-actions button { min-height:43px; font-size:14px; padding:10px; border-radius:10px; }
 .party-heading { font-size:14px; padding:10px 21px; }
 .party-heading span { font:14px/1 var(--font-mono); color:#587168; }
-.party-list { list-style:none; margin:0; padding:0 13px 20px; }
-.party-list li { padding:12px 5px 12px 8px; border-top:1px solid var(--border-subtle); }
+.party-list { list-style:none; margin:0; padding:0 10px 20px; }
+.party-list li { padding:11px 4px 11px 6px; gap:8px; border-top:1px solid var(--border-subtle); }
 .party-list .monogram {
-  display:grid; place-items:center; width:35px; height:35px; flex:none; background:#d8e3d8; font-weight:700;
+  display:grid; place-items:center; width:34px; height:34px; flex:none; background:#d8e3d8; font-weight:700;
   color:var(--pine); border-radius:50%; border:1px solid var(--hairline);
 }
 .party-list li:nth-child(3n+2) .monogram { background:#e7d9c1; }
 .party-list li:nth-child(3n+3) .monogram { background:#d8e7e8; }
 .party-list li.companion .monogram { background:var(--pine); color:var(--white); }
-.party-list li > div { min-width:0; flex:1; overflow-wrap:anywhere; }
-.party-list strong { display:block; font-size:14px; }
-.party-list small { display:block; font-size:12px; color:var(--ink-muted); }
+.party-list .party-seat-info { min-width:0; flex:1; overflow-wrap:anywhere; }
+.party-list strong { display:block; font-size:14px; line-height:1.3; }
+.party-list small { display:block; font-size:11.5px; line-height:1.35; color:var(--ink-muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .party-list li.is-failed small { color:#b73519; font-weight:600; }
 .party-list li.is-warn small { color:#9c6111; font-weight:600; }
-.party-seat-actions { display:flex; align-items:center; gap:2px; flex:none; }
-.party-list .quiet { font:600 16px var(--font-mono); min-height:32px; width:32px; color:#557067; }
-.party-list .quiet.wake-seat-btn { width:auto; padding:0 7px; font:600 12px/1 var(--font-sans); border-radius:7px; color:var(--pine); background:var(--white); border:1px solid var(--border-default); }
+.party-list .party-seat-actions { display:flex; align-items:center; gap:2px; flex:none; }
+.party-list .quiet { font:600 15px var(--font-mono); min-height:28px; width:28px; color:#557067; }
+.party-list .quiet.wake-seat-btn { width:auto; min-height:26px; padding:0 6px; font:600 11px/1 var(--font-sans); white-space:nowrap; border-radius:7px; color:var(--pine); background:var(--white); border:1px solid var(--border-default); }
 .party-list .quiet.wake-seat-btn:hover:not(:disabled) { background:var(--lichen); color:var(--dark); }
 .party-list .quiet:hover { background:var(--white); }
 .invite-value { padding:16px; border:1px dashed var(--border-strong); border-radius:12px; justify-content:center; font:600 19px var(--font-mono); overflow-wrap:anywhere; background:#f3f6ec; }
