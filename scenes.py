@@ -457,8 +457,17 @@ def _map_apply(room, seat, scene, action, data, emit):
                 scene["reveals"] = []
                 scene["covers"] = []
         scene["revision"] = scene.get("revision", 0) + 1
-        if scene.get("visibility") == "all":
-            emit("场景迷雾已重置", audience=None)
+        audience = (
+            None
+            if scene.get("visibility") == "all"
+            else list(
+                dict.fromkeys(
+                    [s["id"] for s in room.get("seats", {}).values() if _manager(s)]
+                    or [_seat_id(seat)]
+                )
+            )
+        )
+        emit("场景迷雾已重置", audience=audience)
     elif action == "token":
         _require_manager(seat)
         token = _item(scene["tokens"], data["id"]) if data.get("id") else None
@@ -851,9 +860,13 @@ def image_etag(room, seat, scene_id):
     scene = _scene(room, scene_id)
     if scene["kind"] != "map" or not _visible(scene, seat):
         raise PermissionError("地图不可见")
-    image_ref = scene.get("image")
+    image_ref = scene.get("image") or None
     if isinstance(image_ref, str) and not image_ref.startswith("map:"):
-        image_ref = "inline:" + hashlib.sha256(image_ref.encode("ascii")).hexdigest()[:16]
+        try:
+            pixels = base64.b64decode(image_ref, validate=True)
+            image_ref = "map:" + hashlib.sha256(pixels).hexdigest()
+        except (ValueError, binascii.Error):
+            image_ref = "inline:" + hashlib.sha256(image_ref.encode("utf-8")).hexdigest()[:16]
     is_manager = _manager(seat)
     payload = {
         "scene": scene["id"],

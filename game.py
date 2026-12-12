@@ -1024,11 +1024,12 @@ def apply(room, seat, op, data, emit):
         ):
             has_nonzero_bonus = _num(raw_bonus, "奖惩骰") != 0
         expr_compact = re.sub(r"\s+", "", expr.lower())
+        is_coc_percentile_expr = bool(re.fullmatch(r"1?d100(?:[+-]0+)*", expr_compact))
         dnd_chat_detail = None
         if system == "coc":
             if (
                 (explicit_expr or macro)
-                and expr_compact not in ("1d100", "d100")
+                and not is_coc_percentile_expr
                 and attribute_value is None
                 and target in (None, "")
                 and not has_nonzero_bonus

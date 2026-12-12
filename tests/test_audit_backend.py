@@ -24,7 +24,7 @@ import server
 from room_runtime import PRESENCE_TTL, RoomRuntime
 from runtime_bus import AppRuntime
 from server import make_server
-from storage import load_room, uid
+from storage import load_map_image, load_room, uid
 from test_room import Player
 
 
@@ -270,6 +270,23 @@ class HTTPAndProxyAuditTests(unittest.TestCase):
         rid = kp.api("/api/rooms", {"name": "MapRoom"})["id"]
         sid = kp.action(rid, "scene.create", {"kind": "map", "name": "Dungeon"})["id"]
         kp.action(rid, "scene.settings", {"scene": sid, "image": _png_b64("red")})
+        ai = kp.action(rid, "seat.add", {"name": "MapAI", "role": "pl"})
+        ident = kp.api("/api/bridge/identify", {"credential": ai["credential"]})
+        lease = kp.api(
+            "/api/bridge/connect", {"credential": ai["credential"], "manifest": ident}
+        )["lease"]
+
+        # Persisted "map:<sha>" ref and hydrated base64 MUST produce the exact same ETag!
+        with svc.app.db.transaction() as con:
+            st = load_room(con, rid)
+            kp_seat = st["seats"][kp.api(f"/api/rooms/{rid}")["me"]["id"]]
+            self.assertTrue(st["scenes"]["items"][0]["image"].startswith("map:"))
+            etag_ref = scenes.image_etag(st, kp_seat, sid)
+            load_map_image(con, st, sid)
+            self.assertFalse(st["scenes"]["items"][0]["image"].startswith("map:"))
+            etag_hydrated = scenes.image_etag(st, kp_seat, sid)
+            self.assertEqual(etag_ref, etag_hydrated)
+            rev_before = st["revision"]
 
         # Extract cookie from Player's cookie jar for raw http.client ETag assertions.
         jar = next(h.cookiejar for h in kp.client.handlers if hasattr(h, "cookiejar"))
@@ -283,11 +300,12 @@ class HTTPAndProxyAuditTests(unittest.TestCase):
         with conn.getresponse() as resp:
             self.assertEqual(resp.status, 200)
             etag = resp.headers["ETag"]
+            self.assertEqual(etag, etag_ref)
             self.assertEqual(resp.headers["Cache-Control"], "private, no-cache")
             body = resp.read()
             self.assertTrue(body.startswith(b"\x89PNG"))
 
-        # Conditional GET with If-None-Match returns 304 and never calls scenes.image()!
+        # Conditional Cookie GET with If-None-Match returns 304 and never calls scenes.image()!
         with patch.object(scenes, "image", side_effect=AssertionError("must not re-encode")):
             conn.request(
                 "GET",
@@ -299,6 +317,30 @@ class HTTPAndProxyAuditTests(unittest.TestCase):
                 self.assertEqual(resp.headers["ETag"], etag)
                 self.assertEqual(resp.headers["Cache-Control"], "private, no-cache")
                 self.assertEqual(resp.read(), b"")
+
+        # Bearer GET + If-None-Match 304 also works cleanly and never mutates room revision!
+        conn.request("GET", url, headers={"Authorization": f"Bearer {lease}"})
+        with conn.getresponse() as resp:
+            self.assertEqual(resp.status, 200)
+            ai_etag = resp.headers["ETag"]
+            self.assertNotEqual(ai_etag, etag)
+            self.assertEqual(resp.headers["Cache-Control"], "private, no-cache")
+            self.assertTrue(resp.read().startswith(b"\x89PNG"))
+        with patch.object(scenes, "image", side_effect=AssertionError("must not re-encode")):
+            conn.request(
+                "GET",
+                url,
+                headers={"Authorization": f"Bearer {lease}", "If-None-Match": ai_etag},
+            )
+            with conn.getresponse() as resp:
+                self.assertEqual(resp.status, 304)
+                self.assertEqual(resp.headers["ETag"], ai_etag)
+                self.assertEqual(resp.headers["Cache-Control"], "private, no-cache")
+                self.assertEqual(resp.read(), b"")
+
+        # Neither Cookie nor Bearer GET /maps/ may ever increment room["revision"]!
+        with svc.app.db.transaction() as con:
+            self.assertEqual(load_room(con, rid)["revision"], rev_before)
 
     def test_tcp_fin_does_not_refresh_bridge_presence(self):
         now = [1000.0]
@@ -1011,10 +1053,18 @@ class GameAndScenesAuditTests(unittest.TestCase):
             self.assertEqual((dmg["expression"], dmg["total"]), ("2d6+4", 10))
             direct = self.act(self.a, "roll", {"system": "coc", "expression": "1d4+1"})
             self.assertEqual((direct["expression"], direct["total"]), ("1d4+1", 4))
-        # Explicit 1d100 or bonus/target still rolls CoC percentile!
+        # Explicit 1d100, trivial +0/-0 variants, or bonus/target still roll CoC percentile!
         with patch("game.secrets.randbelow", side_effect=[5, 2]):
             pct = self.act(self.a, "roll", {"system": "coc", "expression": "1d100", "target": 50})
             self.assertEqual((pct["expression"], pct["total"], pct["result"]), ("CoC 百分骰", 25, "困难成功"))
+        for trivial in ("1d100+0", "d100-0", "1d100 - 0", "d100+00"):
+            with patch("game.secrets.randbelow", side_effect=[4, 3]):
+                res = self.act(self.a, "roll", {"system": "coc", "expression": trivial})
+                self.assertEqual((res["expression"], res["total"]), ("CoC 百分骰", 34))
+        # Non-zero modifier on 1d100 stays an explicit dice expression.
+        with patch("game.secrets.randbelow", return_value=9):  # 10 + 5 = 15
+            mod = self.act(self.a, "roll", {"system": "coc", "expression": "1d100+5"})
+            self.assertEqual((mod["expression"], mod["total"]), ("1d100+5", 15))
 
     def test_dnd_expression_modifier_advantage_damage_and_chat_breakdown(self):
         # 1d20+5 with advantage preserves +5 and reports both dice + Nat 20.
@@ -1244,7 +1294,7 @@ class GameAndScenesAuditTests(unittest.TestCase):
         self.assertLessEqual(len(scene["explored"]["a"]), scenes.MAX_ITEMS)
         self.assertGreater(scene["revision"], rev0)
 
-        # scene.fog_reset clears explored & bumps revision.
+        # scene.fog_reset clears explored, bumps revision, and emits public/private audit events.
         rev_before_reset = scene["revision"]
         scenes.apply(
             self.room,
@@ -1255,6 +1305,32 @@ class GameAndScenesAuditTests(unittest.TestCase):
         )
         self.assertEqual(scene["explored"], {})
         self.assertGreater(scene["revision"], rev_before_reset)
+        self.assertEqual(self.events[-1], ("场景迷雾已重置", None))
+
+        # Private scene fog_reset emits a manager-only audit event instead of staying silent.
+        assist = {"id": "assist", "name": "副KP", "role": "assistant", "permissions": ["map"]}
+        self.room["seats"]["assist"] = assist
+        priv_sid = scenes.apply(
+            self.room,
+            self.kp,
+            "scene.create",
+            {"kind": "map", "name": "SecretRoom", "visibility": ["k"]},
+            lambda text, audience=None: self.events.append((text, audience)),
+        )["id"]
+        before_priv = len(self.events)
+        scenes.apply(
+            self.room,
+            self.kp,
+            "scene.fog_reset",
+            {"scene": priv_sid},
+            lambda text, audience=None: self.events.append((text, audience)),
+        )
+        self.assertEqual(len(self.events), before_priv + 1)
+        priv_msg, priv_aud = self.events[-1]
+        self.assertEqual(priv_msg, "场景迷雾已重置")
+        self.assertEqual(set(priv_aud), {"k", "assist"})
+        self.assertNotIn("a", priv_aud)
+        self.assertNotIn("b", priv_aud)
 
 
 if __name__ == "__main__":

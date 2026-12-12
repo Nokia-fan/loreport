@@ -456,7 +456,7 @@ class BridgeTests(unittest.TestCase):
                     "persona": [
                         {"text": "private growth", "event": 1},
                         {
-                            "text": "public persona reflection",
+                            "text": "a model can cite public evidence and still write a private fact",
                             "event": 2,
                         },
                     ]
@@ -468,7 +468,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(captured["shared_persona"]["notes"], "curated shared settings")
         self.assertEqual(
             [entry["text"] for entry in captured["shared_persona"]["public_memories"]],
-            ["public persona reflection"],
+            ["already public evidence"],
         )
         self.assertNotIn("private", json.dumps(captured))
         self.assertEqual(len(self.memory.context()["persona"]["growth"]), 2)

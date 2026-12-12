@@ -353,17 +353,20 @@ class Worker:
                 try:
                     if not self.stopping.is_set() and not self.revoked:
                         device.report(self)
-                finally:
+                except BaseException:
                     with self.lock:
-                        if (
-                            self._report_pending
-                            and not self.stopping.is_set()
-                            and not self.revoked
-                        ):
-                            self._report_pending = False
-                        else:
-                            self._report_running = False
-                            return
+                        self._report_running = False
+                    raise
+                with self.lock:
+                    if (
+                        self._report_pending
+                        and not self.stopping.is_set()
+                        and not self.revoked
+                    ):
+                        self._report_pending = False
+                    else:
+                        self._report_running = False
+                        return
 
         threading.Thread(
             target=_run, name="byoh-device-report", daemon=True

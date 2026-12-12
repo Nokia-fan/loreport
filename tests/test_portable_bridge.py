@@ -331,7 +331,7 @@ class PortableBridgeTests(unittest.TestCase):
         self.assertEqual(second["context"]["campaign"]["facts"], [])
         self.assertEqual(
             second["context"]["shared_persona"]["public_memories"][0]["text"],
-            "An optional inference",
+            "Public character likes fireworks.",
         )
         self.assertNotIn(private_text, json.dumps(second))
         self.assertNotIn(private_memory, json.dumps(second))
