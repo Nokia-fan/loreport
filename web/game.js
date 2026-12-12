@@ -11,6 +11,7 @@ export function renderGame(container, ctx) {
   let lastPanelSig = "";
   let dirty = true;
   let cardToolsInitialized = false;
+  let lastEditedCardId = "";
 
   const RULESET_META = {
     coc: {
@@ -262,7 +263,7 @@ export function renderGame(container, ctx) {
       try {
         await fn();
       } catch (err) {
-        notify?.(err.message || String(err));
+        if (!err?._notified) notify?.(err.message || String(err), "error");
       } finally {
         b.disabled = false;
       }
@@ -305,6 +306,89 @@ export function renderGame(container, ctx) {
     if (!writable || latestView.archived)
       throw new Error("当前仅可查阅战役档案");
     return act("game." + op, data);
+  };
+  const needsCardApproval = () => {
+    const { view, gmCards } = getState();
+    return !gmCards && Boolean(view.settings?.cardApproval);
+  };
+  const runCardEdit = async (op, data, appliedMsg = "") => {
+    const res = await run(op, data);
+    if (res?.status === "pending" || needsCardApproval()) {
+      notify?.("已提交角色卡变更申请，等待主持人审核后生效。", "info");
+    } else if (appliedMsg) {
+      notify?.(appliedMsg, "success");
+    }
+    return res;
+  };
+  const RESOURCE_LABELS = {
+    hp: "HP",
+    san: "SAN",
+    mp: "MP",
+    luck: "幸运",
+    ammo: "弹药",
+    slots: "法术位",
+  };
+  const clipText = (value, max = 48) => {
+    const text = String(value ?? "").replace(/\s+/g, " ").trim();
+    return text.length > max ? text.slice(0, max) + "…" : text;
+  };
+  const formatChangeSummary = (change) => {
+    if (!change || typeof change !== "object") return "未知变更";
+    if (Array.isArray(change.changes)) {
+      const parts = change.changes.slice(0, 4).map(formatChangeSummary);
+      const suffix = change.changes.length > 4 ? "…" : "";
+      return `批量变更（${change.changes.length} 项）：${parts.join("；")}${suffix}`;
+    }
+    const kind = change.kind;
+    if (kind === "core") {
+      const key = change.key || "数值";
+      const action = change.action || "set";
+      if (action === "delta") {
+        const num = Number(change.value);
+        const signed =
+          Number.isFinite(num) && num >= 0 ? `+${num}` : String(change.value);
+        return `数值 ${key} ${signed}`;
+      }
+      if (action === "half") return `数值 ${key} 减半`;
+      return `设置 ${key} = ${change.value}`;
+    }
+    if (kind === "archive") {
+      const preview = clipText(change.value);
+      return `更新档案「${change.key || "未命名"}」${preview ? `：${preview}` : "（清空）"}`;
+    }
+    if (kind === "archive_sync") {
+      const keys = Object.keys(change.archive || {});
+      const list = keys.slice(0, 4).join("、") + (keys.length > 4 ? "…" : "");
+      return `同步完整档案（${keys.length} 个栏目${list ? `：${list}` : ""}）`;
+    }
+    if (kind === "item") {
+      return `${change.action === "remove" ? "消耗 / 移除物品" : "获得物品"}「${change.item || ""}」`;
+    }
+    if (kind === "status") {
+      if (change.remove) return `移除状态「${change.name || ""}」`;
+      const rounds = Number(change.rounds);
+      const duration = rounds > 0 ? `${rounds} 轮` : "持续";
+      return `设置状态「${change.name || ""}」（${duration}${change.public ? "，公开" : ""}）`;
+    }
+    if (kind === "appearance") {
+      const preview = clipText(change.value);
+      return preview ? `更新公开外貌：${preview}` : "清空公开外貌";
+    }
+    if (kind === "resource_key") {
+      const label = RESOURCE_LABELS[change.resource] || change.resource || "资源";
+      return change.key
+        ? `绑定资源「${label}」→ ${change.key}`
+        : `重置资源「${label}」为默认`;
+    }
+    if (kind === "import") {
+      const coreCount = Object.keys(change.core || {}).length;
+      const archiveCount = Object.keys(change.archive || {}).length;
+      return `拆解导入角色卡（${coreCount} 项数值、${archiveCount} 个栏目）`;
+    }
+    return Object.entries(change)
+      .filter(([, val]) => val !== undefined && val !== null && val !== "")
+      .map(([k, v]) => `${k}: ${typeof v === "object" ? "…" : v}`)
+      .join("，") || "角色卡变更";
   };
 
   function syncKeyedList(parent, cache, items, getKey, getSig, build, update) {
@@ -653,6 +737,14 @@ export function renderGame(container, ctx) {
   add(gmCombatBtns, modeBtn, nextBtn, collectBtn);
   const reactionBadge = el("p", "", "game-badge");
   reactionBadge.hidden = true;
+  const endReactionBtn = button("完成临时响应", () => {
+    const activeSeat = getState().g.reaction?.seat;
+    return run(
+      "reaction",
+      activeSeat ? { seat: activeSeat, complete: true } : { complete: true },
+    );
+  });
+  endReactionBtn.hidden = true;
   const endTurnBtn = button("结束当前行动", () => run("end_turn", {}));
   endTurnBtn.hidden = true;
   const endedHint = el("p", "当前行动已结束，主持人可推进先攻。", "game-hint");
@@ -710,30 +802,34 @@ export function renderGame(container, ctx) {
     unitController,
     linkedCard,
     hiddenLabel,
-    button("添加单位", () =>
-      run("unit", {
+    button("添加单位", async () => {
+      await run("unit", {
         name: unitName.value,
         score: unitScore.value,
         seat: unitOwner.value || null,
         controller: unitController.value || null,
         card: linkedCard.value || null,
         hidden: hiddenCheck.checked,
-      }),
-    ),
+      });
+      unitName.value = "";
+      unitScore.value = "0";
+      hiddenCheck.checked = false;
+    }),
     batch,
-    button("批量添加单位", () =>
-      run("unit_batch", {
-        units: batch.value
-          .split("\n")
-          .filter((x) => x.trim())
-          .map((line) => {
-            const [name, score, flag] = line
-              .split(/[,，]/)
-              .map((x) => x.trim());
-            return { name, score: score || "0", hidden: flag === "隐藏" };
-          }),
-      }),
-    ),
+    button("批量添加单位", async () => {
+      const parsed = batch.value
+        .split("\n")
+        .filter((x) => x.trim())
+        .map((line) => {
+          const [name, score, flag] = line
+            .split(/[,，]/)
+            .map((x) => x.trim());
+          return { name, score: score || "0", hidden: flag === "隐藏" };
+        });
+      if (!parsed.length) throw new Error("请输入至少一个先攻单位");
+      await run("unit_batch", { units: parsed });
+      batch.value = "";
+    }),
     autoInitBtn,
     initRollWrap,
     reactionSeat,
@@ -744,9 +840,13 @@ export function renderGame(container, ctx) {
         reason: reactionReason.value,
       }),
     ),
-    button("完成响应", () =>
-      run("reaction", { seat: reactionSeat.value, complete: true }),
-    ),
+    button("完成响应", () => {
+      const activeSeat = getState().g.reaction?.seat;
+      return run(
+        "reaction",
+        activeSeat ? { seat: activeSeat, complete: true } : { complete: true },
+      );
+    }),
     button("返回中立主持", () => run("proxy", { id: null })),
     macroName,
     macroExpr,
@@ -769,6 +869,7 @@ export function renderGame(container, ctx) {
     combatRuleHint,
     gmCombatBtns,
     reactionBadge,
+    endReactionBtn,
     endTurnBtn,
     endedHint,
     initList,
@@ -823,11 +924,27 @@ export function renderGame(container, ctx) {
         ),
       );
     }
+    const { writable } = getState();
     Object.entries(c.archive || {}).forEach(([k, v]) => {
       const d = el("details");
       d.dataset.gameDetail = JSON.stringify([c.id, k]);
       d.open = openDetails.has(d.dataset.gameDetail);
-      add(d, el("summary", k), el("p", v));
+      const bodyP = el("p", v, writable && c.core ? "game-archive-body" : "");
+      add(d, el("summary", k), bodyP);
+      if (writable && c.core) {
+        bodyP.title = "点击载入到编辑器";
+        bodyP.addEventListener("click", () => {
+          if (window.getSelection?.()?.toString()) return;
+          loadArchiveSection(c.id, k);
+        });
+        const loadBtn = el("button", "载入到编辑器", "game-archive-load");
+        loadBtn.type = "button";
+        loadBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          loadArchiveSection(c.id, k);
+        });
+        d.append(loadBtn);
+      }
       box.append(d);
     });
   };
@@ -911,7 +1028,7 @@ export function renderGame(container, ctx) {
   const quickChange = (value) => {
     const existing = resourceKey();
     if (!existing) throw new Error("请先录入该资源的数值");
-    return run("change", {
+    return runCardEdit("change", {
       card: cardSelect.value,
       change: { kind: "core", key: existing, action: "delta", value },
     });
@@ -928,7 +1045,32 @@ export function renderGame(container, ctx) {
       : "尚未录入该资源";
     less.disabled = more.disabled = !existing;
   };
-  cardSelect.addEventListener("change", () => updateShortcuts(true));
+  const syncCardEditorFields = (resetArchive = true) => {
+    const selected = selectedCard();
+    appearanceInput.value = selected?.appearance || "";
+    if (resetArchive) {
+      fieldInput.value = "";
+      contentInput.value = "";
+    }
+    lastEditedCardId = selected?.id || "";
+  };
+  const loadArchiveSection = (cardId, sectionKey) => {
+    const card = getState().cards.find((x) => x.id === cardId && x.core);
+    if (!card) return;
+    if (cardSelect.value !== card.id) {
+      cardSelect.value = card.id;
+      updateShortcuts(true);
+      syncCardEditorFields(false);
+    }
+    fieldInput.value = sectionKey;
+    contentInput.value = card.archive?.[sectionKey] ?? "";
+    contentInput.focus();
+    notify?.(`已载入「${card.name} · ${sectionKey}」到编辑器`, "info");
+  };
+  cardSelect.addEventListener("change", () => {
+    updateShortcuts(true);
+    syncCardEditorFields(true);
+  });
   resource.addEventListener("change", () => updateShortcuts(true));
 
   const shortcuts = el("div", null, "game-resource");
@@ -940,14 +1082,18 @@ export function renderGame(container, ctx) {
     more,
     configured,
     button("保存资源对应数值", () =>
-      run("change", {
-        card: cardSelect.value,
-        change: {
-          kind: "resource_key",
-          resource: resource.value,
-          key: configured.value,
+      runCardEdit(
+        "change",
+        {
+          card: cardSelect.value,
+          change: {
+            kind: "resource_key",
+            resource: resource.value,
+            key: configured.value,
+          },
         },
-      }),
+        "资源快捷键已更新。",
+      ),
     ),
   );
   const statusInput = input("状态名称");
@@ -973,12 +1119,16 @@ export function renderGame(container, ctx) {
     settleRoll,
     settleDirection,
     button("结算骰点到数值", () =>
-      run("settle", {
-        card: cardSelect.value,
-        roll: settleRoll.value,
-        key: keyInput.value,
-        direction: settleDirection.value,
-      }),
+      runCardEdit(
+        "settle",
+        {
+          card: cardSelect.value,
+          roll: settleRoll.value,
+          key: keyInput.value,
+          direction: settleDirection.value,
+        },
+        "已将骰点结算到数值。",
+      ),
     ),
   );
   settleWrap.hidden = true;
@@ -1001,81 +1151,109 @@ export function renderGame(container, ctx) {
     st,
     templateFillBtn,
     button("批量录卡", () =>
-      run("st", { card: cardSelect.value, text: st.value }),
+      runCardEdit("st", { card: cardSelect.value, text: st.value }, "批量录卡已生效。"),
     ),
     el("h4", "数值与状态"),
     keyInput,
     amountInput,
     actionSelect,
     button("提交数值变更", () =>
-      run("change", {
-        card: cardSelect.value,
-        change: {
-          kind: "core",
-          key: keyInput.value,
-          action: actionSelect.value,
-          value: amountInput.value,
+      runCardEdit(
+        "change",
+        {
+          card: cardSelect.value,
+          change: {
+            kind: "core",
+            key: keyInput.value,
+            action: actionSelect.value,
+            value: amountInput.value,
+          },
         },
-      }),
+        "数值变更已生效。",
+      ),
     ),
     shortcuts,
     statusInput,
     roundsInput,
     statusVisibility,
     button("设置状态", () =>
-      run("change", {
-        card: cardSelect.value,
-        change: {
-          kind: "status",
-          name: statusInput.value,
-          rounds: roundsInput.value,
-          public: publicStatus.checked,
+      runCardEdit(
+        "change",
+        {
+          card: cardSelect.value,
+          change: {
+            kind: "status",
+            name: statusInput.value,
+            rounds: roundsInput.value,
+            public: publicStatus.checked,
+          },
         },
-      }),
+        "状态已更新。",
+      ),
     ),
     appearanceInput,
     button("更新公开外貌", () =>
-      run("change", {
-        card: cardSelect.value,
-        change: { kind: "appearance", value: appearanceInput.value },
-      }),
+      runCardEdit(
+        "change",
+        {
+          card: cardSelect.value,
+          change: { kind: "appearance", value: appearanceInput.value },
+        },
+        "公开外貌已更新。",
+      ),
     ),
     button("移除状态", () =>
-      run("change", {
-        card: cardSelect.value,
-        change: {
-          kind: "status",
-          name: statusInput.value,
-          rounds: 0,
-          remove: true,
+      runCardEdit(
+        "change",
+        {
+          card: cardSelect.value,
+          change: {
+            kind: "status",
+            name: statusInput.value,
+            rounds: 0,
+            remove: true,
+          },
         },
-      }),
+        "状态已移除。",
+      ),
     ),
     settleWrap,
     fieldInput,
     contentInput,
     button("更新栏目", () =>
-      run("change", {
-        card: cardSelect.value,
-        change: {
-          kind: "archive",
-          key: fieldInput.value,
-          value: contentInput.value,
+      runCardEdit(
+        "change",
+        {
+          card: cardSelect.value,
+          change: {
+            kind: "archive",
+            key: fieldInput.value,
+            value: contentInput.value,
+          },
         },
-      }),
+        "档案栏目已更新。",
+      ),
     ),
     itemInput,
     button("获得物品", () =>
-      run("change", {
-        card: cardSelect.value,
-        change: { kind: "item", action: "add", item: itemInput.value },
-      }),
+      runCardEdit(
+        "change",
+        {
+          card: cardSelect.value,
+          change: { kind: "item", action: "add", item: itemInput.value },
+        },
+        "已添加到背包。",
+      ),
     ),
     button("消耗 / 移除物品", () =>
-      run("change", {
-        card: cardSelect.value,
-        change: { kind: "item", action: "remove", item: itemInput.value },
-      }),
+      runCardEdit(
+        "change",
+        {
+          card: cardSelect.value,
+          change: { kind: "item", action: "remove", item: itemInput.value },
+        },
+        "已从背包移除。",
+      ),
     ),
     recipientSelect,
     button("分享栏目", () =>
@@ -1090,7 +1268,11 @@ export function renderGame(container, ctx) {
     ),
     sourceInput,
     button("拆解导入", () =>
-      run("import", { card: cardSelect.value, text: sourceInput.value }),
+      runCardEdit(
+        "import",
+        { card: cardSelect.value, text: sourceInput.value },
+        "角色卡拆解导入已生效。",
+      ),
     ),
   );
   cardToolsWrap.hidden = true;
@@ -1178,12 +1360,15 @@ export function renderGame(container, ctx) {
         Array.isArray(parsed.archive)
       )
         throw new Error("文件格式或角色不匹配");
-      await run("card_sync", {
-        card: myCard.id,
-        base: parsed.archiveVersion,
-        archive: parsed.archive,
-      });
-      notify?.("已提交本地档案；如房间启用审核，主持通过后才会生效。");
+      await runCardEdit(
+        "card_sync",
+        {
+          card: myCard.id,
+          base: parsed.archiveVersion,
+          archive: parsed.archive,
+        },
+        "本地档案已同步。",
+      );
     }),
   );
   if ("showDirectoryPicker" in window) {
@@ -1433,6 +1618,11 @@ export function renderGame(container, ctx) {
         seats.find((s) => s.id === g.reaction.seat)?.name || g.reaction.seat;
       reactionBadge.textContent = `临时响应：${targetName} ${g.reaction.reason || ""}`;
     }
+    endReactionBtn.hidden = !(
+      writable &&
+      g.reaction &&
+      (gmCombat || g.reaction.seat === me.id)
+    );
     const currentUnit = units.find((u) => u.id === g.current);
     endTurnBtn.hidden = !(
       writable &&
@@ -1540,7 +1730,7 @@ export function renderGame(container, ctx) {
       cardNodes,
       cards,
       (c) => c.id,
-      (c) => JSON.stringify(c),
+      (c) => JSON.stringify([c, writable]),
       (c) => {
         const box = el("article", null, "game-card");
         renderCardBody(box, c);
@@ -1563,10 +1753,16 @@ export function renderGame(container, ctx) {
       syncSelect(recipientSelect, seatOptions);
       settleWrap.hidden = !rolls.length;
       if (rolls.length) syncSelect(settleRoll, rollOptions);
-      updateShortcuts(!cardToolsInitialized || cardChanged || resourceChanged);
+      const switchedCard =
+        !cardToolsInitialized || cardSelect.value !== lastEditedCardId;
+      updateShortcuts(switchedCard || cardChanged || resourceChanged);
+      if (switchedCard) {
+        syncCardEditorFields(cardToolsInitialized);
+      }
       cardToolsInitialized = true;
     } else {
       cardToolsInitialized = false;
+      lastEditedCardId = "";
     }
 
     // 4. Local full card section.
@@ -1579,37 +1775,74 @@ export function renderGame(container, ctx) {
       updateDirButtonLabel();
     }
 
-    // 5. Pending requests section.
-    const pendingItems = gmCards
-      ? (g.requests || []).filter((r) => r.status === "pending")
-      : [];
+    // 5. Pending requests section (shown to KP for review, and to players for their own pending requests).
+    const cardNames = new Map(cards.map((c) => [c.id, c.name]));
+    const seatNames = new Map(seats.map((s) => [s.id, s.name]));
+    const pendingItems = (g.requests || []).filter(
+      (r) => r.status === "pending" && (gmCards || r.seat === me.id),
+    );
     pendingSec.el.hidden = !pendingItems.length;
-    const pendingSig = JSON.stringify([writable, pendingItems]);
+    pendingSec.heading.textContent = gmCards
+      ? `待审核变更（${pendingItems.length}）`
+      : `我的待审核申请（${pendingItems.length}）`;
+    const pendingSig = JSON.stringify([
+      writable,
+      gmCards,
+      pendingItems,
+      [...cardNames.entries()],
+      [...seatNames.entries()],
+    ]);
     if (pendingSig !== lastPendingSig) {
       lastPendingSig = pendingSig;
-      pendingWrap.replaceChildren(
-        ...pendingItems.flatMap((r) => [
-          el("p", `${r.card}：${JSON.stringify(r.change)}`),
-          ...(writable
-            ? [
-                button("通过", () =>
-                  run("review", { id: r.id, approve: true }),
-                ),
-                button("拒绝", () =>
-                  run("review", { id: r.id, approve: false }),
-                ),
-              ]
-            : []),
-        ]),
-      );
+      const nodes = [];
+      if (gmCards && writable && pendingItems.length > 0) {
+        const bulkBar = el("div", null, "game-pending-bulk");
+        add(
+          bulkBar,
+          button("全部通过", async () => {
+            await run("review", {
+              ids: pendingItems.map((r) => r.id),
+              approve: true,
+            });
+            notify?.("已全部通过待审核变更。", "success");
+          }),
+          button("全部驳回", async () => {
+            await run("review", {
+              ids: pendingItems.map((r) => r.id),
+              approve: false,
+            });
+            notify?.("已全部驳回待审核变更。", "info");
+          }),
+        );
+        nodes.push(bulkBar);
+      }
+      for (const r of pendingItems) {
+        const item = el("div", null, "game-pending-item");
+        const cardName = cardNames.get(r.card) || r.card;
+        const requesterName = seatNames.get(r.seat) || "";
+        const summary = formatChangeSummary(r.change);
+        const headerText = gmCards
+          ? `${cardName}${requesterName && requesterName !== cardName ? `（${requesterName}）` : ""} · ${summary}`
+          : `${cardName} · ${summary}（待主持人审核）`;
+        item.append(el("p", headerText));
+        if (gmCards && writable) {
+          const actionsRow = el("div", null, "game-pending-item-actions");
+          add(
+            actionsRow,
+            button("通过", () => run("review", { id: r.id, approve: true })),
+            button("拒绝", () => run("review", { id: r.id, approve: false })),
+          );
+          item.append(actionsRow);
+        }
+        nodes.push(item);
+      }
+      pendingWrap.replaceChildren(...nodes);
     }
 
     // 6. Ledger section (keyed entries preserve <details> state).
     const recentLedger = (g.ledger || []).slice(-20).reverse();
     ledgerSec.el.hidden = !recentLedger.length;
     if (recentLedger.length) {
-      const cardNames = new Map(cards.map((c) => [c.id, c.name]));
-      const seatNames = new Map(seats.map((s) => [s.id, s.name]));
       const ledgerItems = recentLedger.map((x) => {
         const name = cardNames.get(x.card) || x.card;
         const actor = seatNames.get(x.actor) || x.actor;
@@ -1643,6 +1876,7 @@ export function renderGame(container, ctx) {
       latestView.ruleset,
       latestView.settings?.ruleset,
       latestView.settings?.rule,
+      latestView.settings?.cardApproval,
       latestView.me,
       (latestView.seats || []).map((s) => [s.id, s.name]),
     ]);

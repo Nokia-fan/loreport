@@ -211,6 +211,16 @@
   white-space: nowrap;
 }
 
+.room-live.is-reconnecting {
+  background: rgba(232, 165, 90, 0.22);
+  color: #8f432c;
+}
+
+.room-live.is-reconnecting i {
+  background: var(--c-accent-amber, #e8a55a);
+  animation: room-thinking-pulse 1.2s ease-in-out infinite;
+}
+
 .room-live i,
 .room-status {
   display: inline-block;
@@ -327,18 +337,39 @@
   transition: background 0.12s ease, color 0.12s ease;
 }
 
-.room-nav-link span:first-child {
+.room-nav-link span:first-child,
+.room-nav-icon {
   width: 18px;
+  flex: none;
   font-size: 14px;
   text-align: center;
   color: var(--room-muted);
 }
 
-.room-nav-link span:last-child {
+.room-nav-label {
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.room-nav-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  margin-left: auto;
+  border-radius: 9999px;
+  background: var(--room-accent);
+  color: #ffffff;
+  font-family: var(--room-mono);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
 }
 
 .room-nav-link:hover {
@@ -441,6 +472,48 @@
   background: var(--c-accent-amber, #e8a55a);
 }
 
+.room-health-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border-radius: 9999px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.room-health-badge[data-health="retrying"] {
+  background: rgba(232, 165, 90, 0.22);
+  color: #8a5114;
+  border: 1px solid rgba(232, 165, 90, 0.45);
+}
+
+.room-health-badge[data-health="failed"] {
+  background: rgba(196, 74, 58, 0.16);
+  color: #9e2d20;
+  border: 1px solid rgba(196, 74, 58, 0.38);
+}
+
+.room-health-note {
+  margin-top: 6px !important;
+  padding: 5px 8px;
+  border-radius: 6px;
+  font-size: 12px !important;
+  line-height: 1.45;
+}
+
+.room-health-note[data-health="retrying"] {
+  background: rgba(232, 165, 90, 0.18);
+  color: #7c4d14;
+}
+
+.room-health-note[data-health="failed"] {
+  background: rgba(196, 74, 58, 0.14);
+  color: #9e2d20;
+}
+
 .room-subtle-button {
   width: 100%;
   border: 1px dashed var(--room-strong) !important;
@@ -512,6 +585,43 @@
   border: 0;
   background: transparent;
   accent-color: var(--room-accent);
+}
+
+.room-audio-local {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--room-line-soft);
+}
+
+.room-audio-local label {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.room-local-mute {
+  flex: none;
+  padding: 4px 8px !important;
+  border: 1px solid var(--room-line) !important;
+  border-radius: 7px !important;
+  background: #ffffff !important;
+  color: var(--room-ink) !important;
+  font-size: 11px !important;
+  font-weight: 500 !important;
+  line-height: 1.2 !important;
+  white-space: nowrap;
+}
+
+.room-local-mute:hover {
+  background: var(--room-soft) !important;
+}
+
+.room-local-mute[aria-pressed="true"] {
+  background: var(--room-dark) !important;
+  border-color: var(--room-dark) !important;
+  color: var(--c-on-dark, #faf9f5) !important;
 }
 
 /* =========================================================
@@ -1124,6 +1234,9 @@
 }
 
 .room-tabs button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   white-space: nowrap;
   padding: 7px 11px !important;
   border-radius: 8px !important;
@@ -1131,6 +1244,22 @@
   font-size: 12px !important;
   font-weight: 500 !important;
   transition: background 0.12s ease, color 0.12s ease;
+}
+
+.room-tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 9999px;
+  background: var(--room-accent);
+  color: #ffffff;
+  font-family: var(--room-mono);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
 }
 
 .room-tabs button:hover {
@@ -1227,8 +1356,17 @@
   overflow: auto;
 }
 
+.room-draft-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
 .room-library-card > div:last-child,
-.room-draft > div {
+.room-draft > .room-draft-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
@@ -1691,6 +1829,10 @@
     display: none;
   }
 
+  .room-live.is-reconnecting {
+    display: inline-flex;
+  }
+
   .room-header-actions {
     gap: 5px;
   }
@@ -1759,6 +1901,10 @@
 
   .room-live {
     display: none;
+  }
+
+  .room-live.is-reconnecting {
+    display: inline-flex;
   }
 
   .room-header-actions {
@@ -1878,4 +2024,100 @@
     flex-basis: 30px;
     font-size: 12px;
   }
+}
+
+/* Supplemental styles for Classic Scenes & Game enhancements */
+.scene-map-error {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 18px;
+  text-align: center;
+  background: rgba(24, 23, 21, 0.86);
+  color: var(--c-on-dark, #faf9f5);
+  font-size: 13px;
+}
+
+.scene-map-error button {
+  padding: 7px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--room-accent);
+  background: var(--room-accent);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.scene-map-error button:hover {
+  background: var(--room-accent-active);
+}
+
+.scene-upload.is-uploading {
+  opacity: 0.72;
+  pointer-events: none;
+}
+
+.scene-mark-detail-text {
+  margin: 4px 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--room-soft);
+  border: 1px solid var(--room-line);
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--room-ink);
+}
+
+.game-archive-load {
+  margin-top: 6px;
+  padding: 4px 9px !important;
+  font-size: 11px !important;
+}
+
+.game-archive-body {
+  cursor: pointer;
+}
+
+.game-archive-body:hover {
+  background: rgba(204, 120, 92, 0.08);
+  border-radius: 6px;
+}
+
+.game-pending-bulk {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--room-line-soft);
+}
+
+.game-pending-item {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--room-bg);
+  border: 1px solid var(--room-line);
+}
+
+.game-pending-item p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.game-pending-item-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }

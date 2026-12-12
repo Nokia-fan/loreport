@@ -571,11 +571,15 @@ async function enterRoom(id) {
           : `${roomPath(id)}?after=${encodeURIComponent(revision ?? "")}&wait=15`;
         const next = await api(url, { signal: controller.signal });
         if (epoch !== roomEpoch) return;
+        if (reconnecting) {
+          reconnecting = false;
+          room.instance.setConnectionState?.("connected");
+          notify("连接已恢复", "success");
+        }
         if (!next.unchanged) {
           revision = next.revision ?? next.rev ?? revision;
           applyView(next);
         }
-        reconnecting = false;
       } catch (error) {
         if (epoch !== roomEpoch || error.name === "AbortError") return;
         if (
@@ -583,25 +587,37 @@ async function enterRoom(id) {
           (error.status === 401 || error.status === 403 || error.status === 404)
         )
           throw error;
-        reconnecting = true;
-        notify("连接暂时中断，正在重新连接…", "error");
+        if (!reconnecting) {
+          reconnecting = true;
+          room.instance.setConnectionState?.("reconnecting");
+          notify("连接暂时中断，正在重新连接…", "error");
+        }
         await new Promise((resolve) => setTimeout(resolve, 2000));
       }
     }
   } catch (error) {
     if (epoch !== roomEpoch || error.name === "AbortError") return;
+    const isUnauthorized = error instanceof ApiError && error.status === 401;
     stopRoom();
     const recoveryEpoch = roomEpoch;
-    history.replaceState(null, "", location.pathname + location.search);
     try {
       await refreshSession();
     } catch {
       /* Keep the known session when offline. */
     }
     if (recoveryEpoch !== roomEpoch) return;
-    if (session.user) renderLobby();
-    else renderAuth();
-    notify(error.message || "无法打开房间，请重试。", "error");
+    if (isUnauthorized || !session.user) {
+      session = { ...session, user: null, rooms: [] };
+      renderAuth();
+      notify(
+        error.message || "登录状态已过期，重新登录后将返回原房间。",
+        "error",
+      );
+    } else {
+      history.replaceState(null, "", location.pathname + location.search);
+      renderLobby();
+      notify(error.message || "无法打开房间，请重试。", "error");
+    }
   }
 }
 
@@ -722,8 +738,13 @@ if (adminPath) {
     else openAdmin();
   });
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) hideAdmin();
-    else openAdmin();
+    if (document.hidden) {
+      if (!adminView?.hasOpenTokenModal?.()) hideAdmin();
+    } else if (adminView) {
+      adminView.validateSession();
+    } else {
+      openAdmin();
+    }
   });
 } else {
   accountChannel?.addEventListener("message", async ({ data }) => {

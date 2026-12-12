@@ -77,35 +77,107 @@ const sceneDropdown = (ctx, sceneId, value) =>
     "关联场景",
   );
 
+const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+const ALLOWED_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
+const MARK_KIND_LABELS = {
+  mark: "普通标记",
+  terrain: "地形",
+  secret: "主持人秘密",
+  ping: "Ping 位置",
+};
+
+const notifyScene = (ctx, message, kind = "error") => {
+  if (ctx.notify) ctx.notify(message, kind);
+  else window.alert(message);
+};
+
 function editor(container, title, fields, submit, remove) {
   const dialog = el("dialog", "scene-dialog");
   const form = el("form", "scene-form");
   const actions = el("div", "scene-dialog-actions");
+  const cancelBtn = button("取消", () => dialog.close());
   const save = el("button", "", "保存");
   save.type = "submit";
-  actions.append(
-    button("取消", () => dialog.close()),
-    save,
-  );
-  if (remove)
-    actions.prepend(
-      button("删除", async () => {
+  actions.append(cancelBtn, save);
+  let removeBtn = null;
+  if (remove) {
+    removeBtn = button("删除", async () => {
+      if (save.disabled) return;
+      save.disabled = true;
+      removeBtn.disabled = true;
+      try {
         if (await remove()) dialog.close();
-      }),
-    );
+      } finally {
+        save.disabled = false;
+        removeBtn.disabled = false;
+      }
+    });
+    actions.prepend(removeBtn);
+  }
   form.append(el("h3", "", title), ...fields, actions);
   dialog.append(form);
   container.append(dialog);
   dialog.onclose = () => dialog.remove();
   form.onsubmit = async (event) => {
     event.preventDefault();
+    if (save.disabled) return;
     save.disabled = true;
+    if (removeBtn) removeBtn.disabled = true;
     try {
       if (await submit()) dialog.close();
     } finally {
       save.disabled = false;
+      if (removeBtn) removeBtn.disabled = false;
     }
   };
+  dialog.showModal();
+}
+
+function showMarkDetail(container, ctx, scene, mark, send, canDelete) {
+  const dialog = el("dialog", "scene-dialog");
+  const body = el("div", "scene-form scene-mark-detail");
+  const kindLabel = MARK_KIND_LABELS[mark.kind] || mark.kind || "地图标记";
+  const authorName = mark.author
+    ? ctx.view.seats?.find((s) => s.id === mark.author)?.name
+    : "";
+  body.append(el("h3", "", `地图标记 · ${kindLabel}`));
+  body.append(
+    el(
+      "p",
+      "scene-mark-detail-text",
+      mark.text ? mark.text : "（无文字说明）",
+    ),
+  );
+  const metaParts = [`坐标 (${mark.x}, ${mark.y})`];
+  if (authorName) metaParts.push(`创建者：${authorName}`);
+  body.append(el("p", "scene-hint", metaParts.join(" · ")));
+  const actions = el("div", "scene-dialog-actions");
+  const closeBtn = button("关闭", () => dialog.close());
+  actions.append(closeBtn);
+  if (canDelete) {
+    const deleteBtn = button("删除标记", async () => {
+      if (!window.confirm(`删除标记「${mark.text || kindLabel}」？`)) return;
+      deleteBtn.disabled = true;
+      try {
+        if (
+          await send("remove", {
+            scene: scene.id,
+            collection: "marks",
+            id: mark.id,
+          })
+        ) {
+          dialog.close();
+        }
+      } finally {
+        deleteBtn.disabled = false;
+      }
+    });
+    actions.prepend(deleteBtn);
+  }
+  body.append(actions);
+  dialog.append(body);
+  container.append(dialog);
+  dialog.onclose = () => dialog.remove();
   dialog.showModal();
 }
 
@@ -140,13 +212,43 @@ function mapImageKey(scene, me, isManager, bump = 0) {
 }
 
 export function renderScenes(container, ctx) {
-  ctx.workspace = {
+  let dirty = true;
+  let destroyed = false;
+  const workspace = {
     selected: null,
     mapTool: "move",
     cameras: new Map(),
     imageBumps: new Map(),
     cachedImages: new Map(),
+    activeInteractions: 0,
+    pendingToolStart: null,
+    rulerHint: null,
+    uploading: false,
+    deferredRender: false,
+    isInteracting() {
+      return (
+        workspace.activeInteractions > 0 ||
+        Boolean(workspace.pendingToolStart) ||
+        workspace.uploading
+      );
+    },
+    beginInteraction() {
+      workspace.activeInteractions += 1;
+    },
+    endInteraction() {
+      workspace.activeInteractions = Math.max(0, workspace.activeInteractions - 1);
+      workspace.flushDeferred();
+    },
+    flushDeferred() {
+      if (destroyed || container.hidden || workspace.isInteracting()) return;
+      if (workspace.deferredRender || dirty) {
+        dirty = false;
+        workspace.deferredRender = false;
+        renderContent(container, ctx);
+      }
+    },
   };
+  ctx.workspace = workspace;
   const signature = (view) =>
     JSON.stringify([
       view.scenes,
@@ -159,13 +261,19 @@ export function renderScenes(container, ctx) {
     ]);
   let last = signature(ctx.view);
   let active = ctx.view.scenes?.active;
-  let dirty = true;
   const exit = (event) => {
-    if (
-      event.key === "Escape" &&
-      container.classList.contains("scene-fullscreen") &&
-      !container.querySelector("dialog[open]")
-    ) {
+    if (event.key !== "Escape" || container.querySelector("dialog[open]")) return;
+    if (workspace.pendingToolStart) {
+      workspace.pendingToolStart = null;
+      const hintEl = container.querySelector(".scene-hint");
+      if (hintEl) {
+        hintEl.textContent =
+          "坐标 0–1000。拖动棋子移动，测距与迷雾使用两次点击确定范围。";
+      }
+      workspace.flushDeferred();
+      return;
+    }
+    if (container.classList.contains("scene-fullscreen")) {
       toggleFullscreen(container, false);
     }
   };
@@ -194,12 +302,23 @@ export function renderScenes(container, ctx) {
         dirty = true;
       }
       if (!container.hidden && dirty) {
-        dirty = false;
-        renderContent(container, ctx);
+        if (workspace.isInteracting()) {
+          workspace.deferredRender = true;
+        } else {
+          dirty = false;
+          workspace.deferredRender = false;
+          renderContent(container, ctx);
+        }
       }
     },
     destroy() {
+      destroyed = true;
       document.removeEventListener("keydown", exit);
+      workspace.activeInteractions = 0;
+      workspace.pendingToolStart = null;
+      workspace.rulerHint = null;
+      workspace.uploading = false;
+      workspace.deferredRender = false;
       ctx.workspace.cachedImages.clear();
       container.replaceChildren();
     },
@@ -230,6 +349,9 @@ function renderContent(container, ctx) {
   const scene = scenes.find((s) => s.id === workspace.selected);
   const selectScene = (id) => {
     workspace.selected = id;
+    workspace.pendingToolStart = null;
+    workspace.rulerHint = null;
+    workspace.deferredRender = false;
     renderContent(container, ctx);
   };
   const send = async (op, data) => {
@@ -243,7 +365,9 @@ function renderContent(container, ctx) {
       }
       return result;
     } catch (e) {
-      (ctx.notify || window.alert)(e?.message || String(e));
+      if (!e?._notified) {
+        notifyScene(ctx, e?.message || String(e), "error");
+      }
       return false;
     }
   };
@@ -359,10 +483,21 @@ function renderContent(container, ctx) {
 function renderMap(container, ctx, scene, send, isManager, canPlay, roomId) {
   const workspace = ctx.workspace;
   const tools = el("div", "scene-tools");
-  let start = null;
+  if (
+    workspace.pendingToolStart &&
+    workspace.pendingToolStart.sceneId !== scene.id
+  ) {
+    workspace.pendingToolStart = null;
+  }
   const instruction =
     "坐标 0–1000。拖动棋子移动，测距与迷雾使用两次点击确定范围。";
-  const hint = el("p", "scene-hint", instruction);
+  const initialHint =
+    workspace.pendingToolStart?.sceneId === scene.id
+      ? `起点 (${workspace.pendingToolStart.point.x}, ${workspace.pendingToolStart.point.y})，请点击终点（按 Esc 取消）`
+      : workspace.rulerHint?.sceneId === scene.id
+        ? workspace.rulerHint.text
+        : instruction;
+  const hint = el("p", "scene-hint", initialHint);
   if (canPlay) {
     const choices = [
       ["move", "移动"],
@@ -377,10 +512,13 @@ function renderMap(container, ctx, scene, send, isManager, canPlay, roomId) {
     for (const [value, label] of choices) {
       const b = button(label, () => {
         workspace.mapTool = value;
-        start = null;
+        const hadPending = Boolean(workspace.pendingToolStart);
+        workspace.pendingToolStart = null;
+        workspace.rulerHint = null;
         hint.textContent = instruction;
         for (const c of tools.querySelectorAll("[data-tool]"))
           c.classList.toggle("selected", c.dataset.tool === value);
+        if (hadPending) workspace.flushDeferred();
       });
       b.dataset.tool = value;
       b.classList.toggle("selected", workspace.mapTool === value);
@@ -428,18 +566,63 @@ function renderMap(container, ctx, scene, send, isManager, canPlay, roomId) {
         );
       }),
     );
-    const upload = el("label", "scene-upload", "上传底图");
+    const upload = el("label", "scene-upload");
+    const uploadText = el("span", "", "上传底图");
     const file = el("input");
     file.type = "file";
     file.accept = "image/png,image/jpeg,image/webp";
     file.onchange = () => {
-      if (!file.files[0]) return;
+      const picked = file.files?.[0];
+      if (!picked) return;
+      if (picked.type && !ALLOWED_IMAGE_TYPES.has(picked.type)) {
+        file.value = "";
+        notifyScene(ctx, "仅支持 PNG、JPEG 或 WebP 格式底图", "error");
+        return;
+      }
+      if (picked.size <= 0) {
+        file.value = "";
+        notifyScene(ctx, "所选底图文件为空", "error");
+        return;
+      }
+      if (picked.size > MAX_IMAGE_BYTES) {
+        file.value = "";
+        notifyScene(ctx, "底图文件不能超过 4 MiB", "error");
+        return;
+      }
+      const finishUpload = () => {
+        file.value = "";
+        file.disabled = false;
+        upload.classList.remove("is-uploading");
+        uploadText.textContent = "上传底图";
+        workspace.uploading = false;
+        workspace.flushDeferred();
+      };
+      workspace.uploading = true;
+      file.disabled = true;
+      upload.classList.add("is-uploading");
+      uploadText.textContent = "正在上传底图…";
       const reader = new FileReader();
-      reader.onload = () =>
-        send("settings", { scene: scene.id, image: reader.result });
-      reader.readAsDataURL(file.files[0]);
+      reader.onerror = () => {
+        finishUpload();
+        notifyScene(ctx, "读取底图文件失败，请重试", "error");
+      };
+      reader.onabort = () => {
+        finishUpload();
+      };
+      reader.onload = async () => {
+        try {
+          const ok = await send("settings", {
+            scene: scene.id,
+            image: reader.result,
+          });
+          if (ok) notifyScene(ctx, "底图已更新", "success");
+        } finally {
+          finishUpload();
+        }
+      };
+      reader.readAsDataURL(picked);
     };
-    upload.append(file);
+    upload.append(uploadText, file);
     tools.append(upload);
     tools.append(
       button("添加棋子", () => editToken(container, ctx, scene, send)),
@@ -459,9 +642,27 @@ function renderMap(container, ctx, scene, send, isManager, canPlay, roomId) {
     isManager,
     workspace.imageBumps.get(scene.id) || 0,
   );
+  const mapError = el("div", "scene-map-error");
+  mapError.hidden = true;
+  mapError.append(
+    el("p", "", "地图图片加载失败，可能是网络波动或服务器繁忙。"),
+    button("重新加载地图", () => {
+      workspace.cachedImages.delete(scene.id);
+      workspace.imageBumps.set(
+        scene.id,
+        (workspace.imageBumps.get(scene.id) || 0) + 1,
+      );
+      renderContent(container, ctx);
+    }),
+  );
   const cached = workspace.cachedImages.get(scene.id);
+  const cacheUsable =
+    cached &&
+    cached.key === imageKey &&
+    !cached.failed &&
+    !(cached.img.complete && cached.img.naturalWidth === 0);
   let img;
-  if (cached && cached.key === imageKey) {
+  if (cacheUsable) {
     img = cached.img;
     if (img.naturalWidth && img.naturalHeight) {
       map.style.setProperty(
@@ -470,17 +671,21 @@ function renderMap(container, ctx, scene, send, isManager, canPlay, roomId) {
       );
     }
   } else {
+    if (cached && cached.failed) workspace.cachedImages.delete(scene.id);
     img = el("img", "scene-map-image");
     img.alt = "权限与迷雾裁剪后的地图";
     img.draggable = false;
     img.src = `/api/rooms/${encodeURIComponent(roomId)}/maps/${encodeURIComponent(scene.id)}?v=${encodeURIComponent(imageKey)}`;
-    workspace.cachedImages.set(scene.id, { key: imageKey, img });
+    workspace.cachedImages.set(scene.id, { key: imageKey, img, failed: false });
     const liveIds = new Set((ctx.view.scenes?.items || []).map((item) => item.id));
     for (const id of workspace.cachedImages.keys()) {
       if (!liveIds.has(id)) workspace.cachedImages.delete(id);
     }
   }
   img.onload = () => {
+    const entry = workspace.cachedImages.get(scene.id);
+    if (entry && entry.img === img) entry.failed = false;
+    mapError.hidden = true;
     if (img.naturalWidth && img.naturalHeight) {
       map.style.setProperty(
         "--image-ratio",
@@ -488,9 +693,17 @@ function renderMap(container, ctx, scene, send, isManager, canPlay, roomId) {
       );
     }
   };
+  img.onerror = () => {
+    const entry = workspace.cachedImages.get(scene.id);
+    if (entry && entry.img === img) {
+      entry.failed = true;
+      workspace.cachedImages.delete(scene.id);
+    }
+    mapError.hidden = false;
+  };
   map.append(img);
   const overlay = el("div", "scene-map-overlay");
-  map.append(overlay);
+  map.append(overlay, mapError);
   const coordsAt = (clientX, clientY) => {
     const r = overlay.getBoundingClientRect();
     return {
@@ -540,13 +753,17 @@ function renderMap(container, ctx, scene, send, isManager, canPlay, roomId) {
       event,
       sample,
       async (dx, dy) => {
-        if (path.length > 1 || Math.hypot(dx, dy) > 3) {
-          path.push(coordsAt(event.clientX + dx, event.clientY + dy));
-          await send("draw", { scene: scene.id, path });
+        try {
+          if (path.length > 1 || Math.hypot(dx, dy) > 3) {
+            path.push(coordsAt(event.clientX + dx, event.clientY + dy));
+            await send("draw", { scene: scene.id, path });
+          }
+        } finally {
+          svg.remove();
         }
-        svg.remove();
       },
       () => svg.remove(),
+      workspace,
     );
   });
   overlay.addEventListener("click", async (ev) => {
@@ -583,41 +800,55 @@ function renderMap(container, ctx, scene, send, isManager, canPlay, roomId) {
           }),
       );
     } else if (["reveal", "cover", "ruler"].includes(mapTool)) {
-      if (!start) {
-        start = p;
-        hint.textContent = `起点 (${p.x}, ${p.y})，请点击终点`;
+      const pending = workspace.pendingToolStart;
+      if (!pending || pending.sceneId !== scene.id || pending.tool !== mapTool) {
+        workspace.pendingToolStart = { sceneId: scene.id, tool: mapTool, point: p };
+        workspace.rulerHint = null;
+        hint.textContent = `起点 (${p.x}, ${p.y})，请点击终点（按 Esc 取消）`;
         return;
       }
-      if (mapTool === "ruler")
-        hint.textContent = `距离 ${((Math.hypot(p.x - start.x, p.y - start.y) / scene.grid_size) * scene.scale).toFixed(2)} ${scene.unit}`;
-      else {
+      const start = pending.point;
+      workspace.pendingToolStart = null;
+      if (mapTool === "ruler") {
+        const resultText = `距离 ${((Math.hypot(p.x - start.x, p.y - start.y) / scene.grid_size) * scene.scale).toFixed(2)} ${scene.unit}`;
+        workspace.rulerHint = { sceneId: scene.id, text: resultText };
+        hint.textContent = resultText;
+        workspace.flushDeferred();
+      } else {
         const x = Math.min(p.x, start.x),
           y = Math.min(p.y, start.y),
           w = Math.abs(p.x - start.x),
           h = Math.abs(p.y - start.y);
-        if (w && h)
-          await send("fog", { scene: scene.id, mode: mapTool, x, y, w, h });
+        workspace.beginInteraction();
+        try {
+          if (w && h)
+            await send("fog", { scene: scene.id, mode: mapTool, x, y, w, h });
+        } finally {
+          workspace.endInteraction();
+        }
       }
-      start = null;
     }
   });
   for (const mark of scene.marks || []) {
+    const kindLabel = MARK_KIND_LABELS[mark.kind] || mark.kind || "地图标记";
     const m = el(
       "button",
       `scene-mark ${mark.kind}`,
       mark.kind === "ping" ? "◎" : mark.kind === "secret" ? "◆" : "✦",
     );
     m.type = "button";
-    m.title = mark.text || mark.kind;
+    m.title = mark.text || kindLabel;
+    m.setAttribute(
+      "aria-label",
+      `${kindLabel}：${mark.text || "无文字说明"}`,
+    );
     m.style.left = `${mark.x / 10}%`;
     m.style.top = `${mark.y / 10}%`;
-    m.onclick = () => {
-      if (
-        canPlay &&
-        (isManager || mark.author === ctx.view.me.id) &&
-        window.confirm(`删除标记「${mark.text || mark.kind}」？`)
-      )
-        send("remove", { scene: scene.id, collection: "marks", id: mark.id });
+    m.onclick = (event) => {
+      event.stopPropagation();
+      const canDelete =
+        canPlay && (isManager || mark.author === ctx.view.me?.id);
+      showMarkDetail(container, ctx, scene, mark, send, canDelete);
     };
     overlay.append(m);
   }
@@ -649,7 +880,16 @@ function renderMap(container, ctx, scene, send, isManager, canPlay, roomId) {
     if (movable) {
       t.addEventListener("pointerdown", (ev) => {
         if (workspace.mapTool !== "move" || ev.button !== 0) return;
-        t.setPointerCapture(ev.pointerId);
+        try {
+          t.setPointerCapture(ev.pointerId);
+        } catch {}
+        workspace.beginInteraction();
+        let settled = false;
+        const finishInteraction = () => {
+          if (settled) return;
+          settled = true;
+          workspace.endInteraction();
+        };
         const origin = { x: ev.clientX, y: ev.clientY };
         const path = [{ x: token.x, y: token.y }];
         const move = (e) => {
@@ -663,32 +903,49 @@ function renderMap(container, ctx, scene, send, isManager, canPlay, roomId) {
           t.style.left = `${next.x / 10}%`;
           t.style.top = `${next.y / 10}%`;
         };
-        const done = async (e) => {
+        const cleanup = () => {
           t.removeEventListener("pointermove", move);
           t.removeEventListener("pointerup", done);
           t.removeEventListener("pointercancel", cancel);
-          t.style.left = `${token.x / 10}%`;
-          t.style.top = `${token.y / 10}%`;
-          if (Math.hypot(e.clientX - origin.x, e.clientY - origin.y) > 4) {
-            const last = coords(e);
-            path.splice(Math.min(path.length, 99), Infinity, last);
-            await send("move", {
-              scene: scene.id,
-              id: token.id,
-              ...last,
-              path,
-            });
-          } else if (isManager) editToken(container, ctx, scene, send, token);
+          t.removeEventListener("lostpointercapture", cancel);
+        };
+        const done = async (e) => {
+          cleanup();
+          try {
+            if (Math.hypot(e.clientX - origin.x, e.clientY - origin.y) > 4) {
+              const last = coords(e);
+              t.style.left = `${last.x / 10}%`;
+              t.style.top = `${last.y / 10}%`;
+              path.splice(Math.min(path.length, 99), Infinity, last);
+              const ok = await send("move", {
+                scene: scene.id,
+                id: token.id,
+                ...last,
+                path,
+              });
+              if (!ok) {
+                t.style.left = `${token.x / 10}%`;
+                t.style.top = `${token.y / 10}%`;
+              }
+            } else {
+              t.style.left = `${token.x / 10}%`;
+              t.style.top = `${token.y / 10}%`;
+              if (isManager) editToken(container, ctx, scene, send, token);
+            }
+          } finally {
+            finishInteraction();
+          }
         };
         const cancel = () => {
-          t.removeEventListener("pointermove", move);
-          t.removeEventListener("pointerup", done);
+          cleanup();
           t.style.left = `${token.x / 10}%`;
           t.style.top = `${token.y / 10}%`;
+          finishInteraction();
         };
         t.addEventListener("pointermove", move);
         t.addEventListener("pointerup", done);
-        t.addEventListener("pointercancel", cancel, { once: true });
+        t.addEventListener("pointercancel", cancel);
+        t.addEventListener("lostpointercapture", cancel);
       });
       t.onclick = (event) => {
         if (isManager && event.detail === 0)
@@ -706,15 +963,37 @@ function renderMap(container, ctx, scene, send, isManager, canPlay, roomId) {
       const end = p.path[p.path.length - 1];
       const row = el("div", "", `${name} → (${end.x}, ${end.y})`);
       row.title = p.path.map((q) => `(${q.x},${q.y})`).join(" → ");
-      if (isManager && canPlay)
-        row.append(
-          button("批准", () =>
-            send("approve", { scene: scene.id, id: p.id, decision: "accept" }),
-          ),
-          button("拒绝", () =>
-            send("approve", { scene: scene.id, id: p.id, decision: "reject" }),
-          ),
-        );
+      if (isManager && canPlay) {
+        const acceptBtn = button("批准", async () => {
+          acceptBtn.disabled = true;
+          rejectBtn.disabled = true;
+          try {
+            await send("approve", {
+              scene: scene.id,
+              id: p.id,
+              decision: "accept",
+            });
+          } finally {
+            acceptBtn.disabled = false;
+            rejectBtn.disabled = false;
+          }
+        });
+        const rejectBtn = button("拒绝", async () => {
+          acceptBtn.disabled = true;
+          rejectBtn.disabled = true;
+          try {
+            await send("approve", {
+              scene: scene.id,
+              id: p.id,
+              decision: "reject",
+            });
+          } finally {
+            acceptBtn.disabled = false;
+            rejectBtn.disabled = false;
+          }
+        });
+        row.append(acceptBtn, rejectBtn);
+      }
       list.append(row);
     }
     container.append(list);
@@ -877,8 +1156,17 @@ function editEdge(container, ctx, scene, send, isManager, edge) {
   );
 }
 
-function dragPointer(target, down, move, commit, cancel) {
-  target.setPointerCapture(down.pointerId);
+function dragPointer(target, down, move, commit, cancel, workspace) {
+  try {
+    target.setPointerCapture(down.pointerId);
+  } catch {}
+  workspace?.beginInteraction?.();
+  let settled = false;
+  const finish = () => {
+    if (settled) return;
+    settled = true;
+    workspace?.endInteraction?.();
+  };
   const offset = (event) => [
     event.clientX - down.clientX,
     event.clientY - down.clientY,
@@ -888,18 +1176,28 @@ function dragPointer(target, down, move, commit, cancel) {
     target.removeEventListener("pointermove", moving);
     target.removeEventListener("pointerup", done);
     target.removeEventListener("pointercancel", cancelled);
+    target.removeEventListener("lostpointercapture", cancelled);
   };
-  const done = (event) => {
+  const done = async (event) => {
     cleanup();
-    commit(...offset(event));
+    try {
+      await commit(...offset(event));
+    } finally {
+      finish();
+    }
   };
   const cancelled = () => {
     cleanup();
-    cancel();
+    try {
+      cancel();
+    } finally {
+      finish();
+    }
   };
   target.addEventListener("pointermove", moving);
   target.addEventListener("pointerup", done);
   target.addEventListener("pointercancel", cancelled);
+  target.addEventListener("lostpointercapture", cancelled);
 }
 
 function renderBoard(
@@ -997,6 +1295,7 @@ function renderBoard(
         pan(0, 0);
         viewport.classList.remove("panning");
       },
+      ctx.workspace,
     );
   };
   if (canPlay) {
@@ -1107,7 +1406,7 @@ function renderBoard(
           }
           move(0, 0);
         };
-        dragPointer(card, event, move, done, () => move(0, 0));
+        dragPointer(card, event, move, done, () => move(0, 0), ctx.workspace);
       };
     }
     board.append(card);

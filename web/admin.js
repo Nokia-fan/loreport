@@ -333,6 +333,9 @@ export function mountAdmin(
         : { method: "POST", body: JSON.stringify(body) }),
     });
 
+  const hasOpenTokenModal = () =>
+    Boolean(dialog.open && dialog.dataset.tokenModal === "1");
+
   function validateSession() {
     if (signal.aborted) return Promise.resolve(false);
     if (!validation) {
@@ -346,7 +349,10 @@ export function mountAdmin(
         .catch((error) => {
           if (signal.aborted) return false;
           if (error.status === 401 || error.status === 403) onDenied();
-          else onUnavailable();
+          else if (hasOpenTokenModal()) {
+            errorMessage.textContent =
+              "网络连接暂时中断，请先保存当前一次性重置凭证。";
+          } else onUnavailable();
           return false;
         })
         .finally(() => {
@@ -490,6 +496,7 @@ export function mountAdmin(
   }
 
   function openDialog(title, body) {
+    delete dialog.dataset.tokenModal;
     dialog.innerHTML = `<h2 id="admin-dialog-title">${html(title)}</h2>${body}
       <p role="alert" class="admin-message admin-error" data-dialog-error></p>`;
     if (!dialog.open) dialog.showModal();
@@ -577,6 +584,7 @@ export function mountAdmin(
       <p class="admin-message" role="status" data-copy-status></p>
       <div class="admin-dialog-buttons">${button("关闭", "data-dismiss")}<button type="button" class="admin-button admin-primary" data-copy>复制凭证</button></div>`,
     );
+    dialog.dataset.tokenModal = "1";
     dialog.querySelector("[data-copy]").onclick = async () => {
       const token = dialog.querySelector("[data-token]");
       const copyStatus = dialog.querySelector("[data-copy-status]");
@@ -645,6 +653,7 @@ export function mountAdmin(
     if (mutating) event.preventDefault();
   });
   dialog.addEventListener("close", () => {
+    delete dialog.dataset.tokenModal;
     if (!dialog.open) dialog.replaceChildren();
   });
   const shell = find(".admin-shell");
@@ -669,6 +678,7 @@ export function mountAdmin(
 
   return {
     validateSession,
+    hasOpenTokenModal,
     destroy() {
       lifetime.abort();
       clearInterval(validationTimer);
