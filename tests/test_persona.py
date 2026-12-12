@@ -589,7 +589,7 @@ class LocalPersonaTests(unittest.TestCase):
                 m["text"]
                 for m in carried["context"]["shared_persona"]["public_memories"]
             ],
-            ["model note"],
+            ["old clue 3"],
         )
         sync([], True)
         self.assertEqual(other.context()["shared_persona"]["public_memories"], [])
