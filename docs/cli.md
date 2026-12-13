@@ -13,7 +13,7 @@ py -3.11 -m loreport_cli --profile keeper say "我把灯放在海图旁。"
 py -3.11 -m loreport_cli --profile keeper room watch --channel ic
 ```
 
-将示例地址换成自己的站点。已有邀请码时用 `room join 邀请码 --name 席位名`。命令 `use` 保存或显示此配置在本站的默认房间，`--room` 只选择本次命令的房间。按 Ctrl+C 结束监听。`auth register` 用于站点开放注册时创建账户，`auth status` 查看当前会话，`auth logout` 在服务器注销。密码可在终端隐藏输入或经 `--password-stdin` 从标准输入读取一行。密码重置使用 `auth reset` 和站点签发的一次性凭证。
+将示例地址换成自己的站点。已有邀请码时用 `room join 邀请码 --name 席位名`。站点生成的 16 位邀请码即使以 `-` 开头也可原样使用。命令 `use` 保存或显示此配置在本站的默认房间，`--room` 只选择本次命令的房间。按 Ctrl+C 结束监听。`auth register` 用于站点开放注册时创建账户，`auth status` 查看当前会话，`auth logout` 在服务器注销。密码可在终端隐藏输入或经 `--password-stdin` 从标准输入读取一行。密码重置使用 `auth reset` 和站点签发的一次性凭证。
 
 命令行选项优先于环境变量。支持 `LOREPORT_SERVER`、`LOREPORT_PROFILE`、`LOREPORT_ROOM` 和 `LOREPORT_TIMEOUT`。默认配置名为 `default`，默认本机服务为 `http://127.0.0.1:18765`。远端使用 HTTPS，明文 HTTP 只接受 `127.0.0.1` 或 `[::1]`；客户端不跟随重定向。每个 profile 的会话按服务器 origin 隔离。
 

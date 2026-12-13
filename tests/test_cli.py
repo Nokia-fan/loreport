@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import warnings
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -262,10 +263,12 @@ class AuthTests(CLITestCase):
 
     def test_bad_password_exits_3_and_leaves_no_session(self):
         self.register_http(self.player(), "守夜人")
-        run = self.fails(
-            EXIT_AUTH, "auth", "login", "--user", "守夜人", "--password-stdin", "--json",
-            stdin="wrong-password\n",
-        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("always", DeprecationWarning)
+            run = self.fails(
+                EXIT_AUTH, "auth", "login", "--user", "守夜人", "--password-stdin", "--json",
+                stdin="wrong-password\n",
+            )
         self.assertEqual(EXIT_AUTH, run.error["code"])
         self.fails(EXIT_AUTH, "auth", "status", "--json")
         self.assertFalse(context_token(self.config_dir, self.base))
@@ -1268,6 +1271,23 @@ class TestCLIAuditFixes(CLITestCase):
         self.assertIn(ic_id, ids)
         self.assertIn(ooc_id, ids)
         self.assertNotIn(dm_id, ids)
+
+    def test_room_join_handles_invites_that_look_like_flags(self):
+        import secrets
+
+        self.register_via_cli("房主")
+        self.register_via_cli("玩家", profile="pl")
+        token = secrets.token_urlsafe
+        for prefix in ("-", "--", "-h"):
+            invite = prefix.ljust(16, "X")
+            with self.subTest(prefix=prefix):
+                with mock.patch("room.secrets.token_urlsafe", side_effect=lambda n: invite if n == 12 else token(n)):
+                    rid = self.new_room("测试邀请" + prefix)
+                self.assertEqual(self.view()["invite"], invite)
+                joined = self.ok("room", "join", invite, "--profile", "pl", "--json")
+                self.assertEqual(joined.json["id"], rid)
+        self.assertIn("help", self.ok("room", "join", "--help", "--json").json)
+        self.fails(EXIT_USAGE, "room", "join", "--unknown", "--json")
 
     def test_scene_settings_without_changes_is_read_only(self):
         self.register_via_cli("制图师")

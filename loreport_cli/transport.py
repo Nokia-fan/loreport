@@ -107,6 +107,12 @@ def _chain(path):
     return [*reversed(path.parents), path]
 
 
+def _windows_reserved(part):
+    if hasattr(os.path, "isreserved"):
+        return os.path.isreserved(part)
+    return Path(part).is_reserved()  # Python 3.11 and 3.12
+
+
 def _config_path():
     override = os.environ.get("LOREPORT_CONFIG_DIR")
     create_parent = False
@@ -130,7 +136,7 @@ def _config_path():
     if os.name == "nt" and (
         not re.fullmatch(r"[A-Za-z]:\\", path.anchor)
         or any(
-            Path(part).is_reserved() or part.endswith((".", " "))
+            _windows_reserved(part) or part.endswith((".", " "))
             or any(ord(c) < 32 or c in '<>:"|?*' for c in part)
             for part in path.parts[1:]
         )

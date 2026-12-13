@@ -16,6 +16,14 @@ class Parser(argparse.ArgumentParser):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, allow_abbrev=False, **kwargs)
 
+    def _parse_optional(self, arg_string):
+        # room.py uses token_urlsafe(12). A leading '-', '--' or '-h' is
+        # part of a 16-character invite, even with options after it.
+        if (self.get_default("path") == "room join"
+                and re.fullmatch(r"-[A-Za-z0-9_-]{15}", arg_string)):
+            return None
+        return super()._parse_optional(arg_string)
+
     def error(self, message):
         # argparse's original diagnostic may contain a password pasted on argv.
         if message.startswith("the following arguments are required:"):
