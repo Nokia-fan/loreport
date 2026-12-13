@@ -19,7 +19,7 @@ class AgentDownloadTest(unittest.TestCase):
     def test_guide_installs_the_source_only_package_in_a_clean_home(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            home = root / "agent home"
+            home = root / "agent home 猫🐱"
             home.mkdir()
             with make_server("127.0.0.1", 0, root / "site.sqlite3") as site:
                 thread = threading.Thread(target=site.serve_forever, daemon=True)
@@ -34,10 +34,16 @@ class AgentDownloadTest(unittest.TestCase):
                         r"```python\n(.+?)\n```", guide.replace("\r\n", "\n"), re.S
                     )
                     self.assertIsNotNone(script)
+                    installer = home / "download.py"
+                    installer.write_text(
+                        'import sys\nsys.stdout.reconfigure(encoding="gbk")\n' + script[1],
+                        encoding="utf-8",
+                    )
+                    env = dict(os.environ, HOME=str(home), USERPROFILE=str(home))
+                    env.update(http_proxy="http://127.0.0.1:1", no_proxy="")
                     run = subprocess.run(
-                        [sys.executable, "-I", "-", origin],
-                        input=script[1],
-                        env=dict(os.environ, HOME=str(home), USERPROFILE=str(home)),
+                        [sys.executable, "-I", installer, origin],
+                        env=env,
                         cwd=home,
                         encoding="utf-8",
                         capture_output=True,
@@ -52,6 +58,14 @@ class AgentDownloadTest(unittest.TestCase):
             self.assertEqual(
                 hashlib.sha256(package.read_bytes()).hexdigest(), manifest["sha256"]
             )
+            launch = subprocess.run(
+                [sys.executable, "-I", "-X", "utf8", package, "--help"],
+                env=env,
+                cwd=home,
+                capture_output=True,
+                timeout=20,
+            )
+            self.assertEqual(launch.returncode, 0, launch.stderr)
             with ZipFile(package) as archive:
                 self.assertIsNone(archive.testzip())
                 source = Path(__file__).resolve().parents[1]

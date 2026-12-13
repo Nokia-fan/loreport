@@ -341,6 +341,86 @@ class NativeProtocolTests(unittest.TestCase):
                 )
             )
 
+    def test_acp_environment_forwards_only_the_selected_explicit_api_key(self):
+        ambient = {
+            "NODE_OPTIONS": "unsafe",
+            "BYOH_TOKEN": "private",
+            "SSH_PRIVATE_KEY": "private-signing-key",
+            "AWS_ACCESS_KEY_ID": "cloud-access-id",
+            "BYOH_OFFLINE_TEST_KEY": "unsupported-alias-key",
+            "SELECTED_API_KEY": "selected-key",
+            "UNRELATED_API_KEY": "unrelated-key",
+        }
+        capabilities = {
+            "agentCapabilities": {
+                "sessionCapabilities": dict.fromkeys(("list", "resume", "close"))
+            }
+        }
+        for provider, reference, expected in (
+            ("selected", "SELECTED_API_KEY", {"SELECTED_API_KEY": "selected-key"}),
+            (None, "SELECTED_API_KEY", {}),
+            ("built-in", "SELECTED_API_KEY", {}),
+            ("selected", "MISSING_API_KEY", {}),
+            ("selected", "NODE_OPTIONS", {}),
+            ("selected", "BYOH_TOKEN", {}),
+            ("selected", "SSH_PRIVATE_KEY", {}),
+            ("selected", "AWS_ACCESS_KEY_ID", {}),
+            ("selected", "BYOH_OFFLINE_TEST_KEY", {}),
+        ):
+            with (
+                self.subTest(provider=provider, reference=reference),
+                tempfile.TemporaryDirectory() as tmp,
+                patch.dict("os.environ", ambient, clear=True),
+                patch.object(dsh, "settings") as settings,
+                patch.object(dsh.subprocess, "Popen") as spawn,
+            ):
+                providers = {
+                    "selected": {"apiKeyEnv": reference},
+                    "unrelated": {"apiKeyEnv": "UNRELATED_API_KEY"},
+                }
+                settings.return_value = (
+                    [{"id": "llm-pi-ai", "config": {"providers": providers}}],
+                    {"provider": provider} if provider else {},
+                    None,
+                )
+                peer = dsh.ACP({"node": "node", "entry": "entry"}, tmp)
+                peer.call = Mock(return_value=capabilities)
+                spawn.return_value.stdout.readline.return_value = b""
+                with peer:
+                    kwargs = spawn.call_args.kwargs
+                    patch_file = Path(spawn.call_args.args[0][-1]).read_text(encoding="utf8")
+                    extra_env = {
+                        key: value for key, value in kwargs["env"].items()
+                        if key not in ("DSH_HOME", "DSH_TELEMETRY_DISABLED")
+                    }
+                    self.assertEqual(extra_env, expected)
+                    for value in ambient.values():
+                        self.assertNotIn(value, patch_file)
+
+    def test_provider_credential_cannot_reference_the_runtime_environment(self):
+        for name in ("PATH", "http_proxy", "DSH_HOME", "DSH_TELEMETRY_DISABLED"):
+            with self.subTest(name=name):
+                self.assertFalse(dsh._valid_provider_config("example", {"apiKeyEnv": name}))
+
+    def test_env_authenticated_acp_refuses_a_restored_different_provider(self):
+        peer = dsh.ACP({"workspace": str(Path.cwd()), "model": None}, Path.cwd())
+        peer.credential_provider = "another-provider"
+        peer.call = Mock(return_value=options("current"))
+        with self.assertRaisesRegex(dsh.Error, "提供方不一致"):
+            peer.open("existing")
+        peer.call.assert_called_once()
+
+    def test_provider_errors_do_not_expose_arbitrary_keys(self):
+        peer = dsh.ACP({}, Path.cwd())
+        secret = "any-format-test-key"
+        failure = peer._acp_error("session/prompt", {"message": f"Rejected {secret}"})
+        self.assertNotIn(secret, failure)
+        missing = peer._acp_error(
+            "session/prompt", {"message": f"no credential for provider route: {secret}"}
+        )
+        self.assertNotIn(secret, missing)
+        self.assertIn("doctor", missing)
+
     def test_unbound_or_private_session_is_never_adopted(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(dsh, "ACP") as cls:
             root = Path(tmp)

@@ -35,6 +35,8 @@ TERMINAL = {
     "discarded",
     "rejected",
 }
+# A queued DSH reply is still waiting for the server's acknowledgement.
+MODEL_CHANGE_STATES = (TERMINAL - {"queued"}) | {"waiting"}
 
 
 class BridgeStopped(client.BridgeError):
@@ -428,6 +430,22 @@ class Dispatch:
                 self._on_done()
 
 
+def check_model_change(config, previous, report):
+    """Only an idle, managed listener on the same provider can switch in place."""
+    selected = config.get("model")
+    old = report.get("model")
+    if (not report.get("managed") or not old or not selected
+            or config["agent"] not in ("codex", "dsh")
+            or client.archive_hash(dict(config, model=old)) != previous
+            or (config["agent"] == "dsh" and (
+                config.get("session") or not selected.partition("/")[2]
+                or old.partition("/")[0] != selected.partition("/")[0]
+            ))):
+        raise client.BridgeError("只能在同一设备、宿主配置和提供方内切换模型。已保留原监听。")
+    if report.get("status") not in MODEL_CHANGE_STATES:
+        raise client.BridgeError("监听正在处理任务，请等回帖完成后重试。已保留原模型。")
+
+
 class Listener:
     def __init__(
         self, exchange, config, directory, *, stop_event=None, on_publish=None
@@ -437,6 +455,7 @@ class Listener:
         self.config = config
         self.run_id = secrets.token_hex(16)
         self.signature = client.archive_hash(config)
+        self.model_lock = threading.RLock()
         self.records = client.load_json(directory / "jobs.json", {}, limit=128 * 1024)
         self.inflight = None
         self.published = None
@@ -447,10 +466,18 @@ class Listener:
         self._marks = 0
 
     def publish(self, status, *, attempts=0, reason=None):
+        # Both hosts publish 'dispatching' before reading a job's model. An
+        # idle change and the transition to a running job must be serialized.
+        with self.model_lock:
+            return self._publish(status, attempts=attempts, reason=reason)
+
+    def _publish(self, status, *, attempts, reason):
         report = {
             "enabled": True,
             "status": status,
             "agent": self.config["agent"],
+            **({"model": self.config["model"], "managed": self.on_publish is not None}
+               if self.config.get("model") else {}),
             "pid": os.getpid(),
             "attempts": attempts,
             **({"lastReply": self.last_reply} if self.last_reply else {}),

@@ -137,6 +137,9 @@ def lock_seat_directory(stack, path):
 
 
 def attach_wake(report, config):
+    if config and config.get("model"):
+        # This is the local installer receipt, never the site's agent-report.
+        report = dict(report, wakeModel=config["model"])
     if config is None or "wake" in report:
         return report
     try:
@@ -351,21 +354,50 @@ def add_wake_args(parser, *, required=False):
     parser.add_argument("--dsh-home")
     parser.add_argument("--dsh-profile", choices=("web", "acp"))
     parser.add_argument("--dsh-session")
-    parser.add_argument("--wake-model", metavar="MODEL")
+    parser.add_argument(
+        "--wake-model", metavar="MODEL",
+        help="override the invoking session model (DSH: PROVIDER/MODEL)",
+    )
+    parser.add_argument(
+        "--from-current-session", action="store_true",
+        help="require the current session's model instead of a host default",
+    )
+    parser.add_argument("--codex-provider", metavar="ID", help="confirmed Codex provider for --wake-model")
     parser.add_argument("--codex-bin", metavar="PATH")
     parser.add_argument("--wake-url", metavar="URL")
 
 
-def get_wake_config(args):
+def get_wake_config(args, *, activating=False):
     from . import wake_transports
 
+    if args.from_current_session and args.wake_agent not in ("codex", "dsh"):
+        raise client.BridgeError("--from-current-session 仅适用于 Codex 或独立 DSH。")
+    if args.codex_provider is not None and (args.wake_agent != "codex" or not args.wake_model):
+        raise client.BridgeError("--codex-provider 需要同时指定 --wake-agent codex 和 --wake-model。")
     if args.wake_agent == "antigravity":
         raise client.BridgeError("当前接入工具没有可验证的 Antigravity 原生冷启动入口。可手动调用 MCP/CLI 接单，未使用配对码。")
     if args.wake_agent == "dsh":
         from . import dsh
         if args.codex_bin or args.wake_url:
             raise client.BridgeError("DSH uses its native ACP entry.")
-        return dsh.discover(args)
+        config = dsh.discover(args)
+        if args.from_current_session and args.dsh_session:
+            raise client.BridgeError("沿用当前模型时请勿传入 --dsh-session，游戏对话由桥接单独管理。")
+        if (args.wake_model is None and not args.dsh_session
+                and (args.from_current_session or os.environ.get("DSH_SHELL") == "1")):
+            if activating and _dsh_caller(args):
+                # Activation locates the exact, still-live preflight. Its
+                # selected model survives delayed or expired checkpoints.
+                return config
+            current = dsh.session_model(config["home"])
+            if current:
+                config["model"] = current["provider"] + "/" + current["model"]
+            elif not getattr(args, "list_models", False):
+                raise client.BridgeError(
+                    "暂时无法确认当前 DSH 会话模型。请稍后重试，或由宿主确认后传入 "
+                    "--wake-model 提供方/模型。未切换到默认模型。"
+                )
+        return config
     if any((args.workspace, args.dsh_bin, args.dsh_home, args.dsh_profile, args.dsh_session)):
         raise client.BridgeError("DSH options require --wake-agent dsh.")
     if args.wake_agent is None:
@@ -384,6 +416,21 @@ def get_wake_config(args):
             "--wake-model and --codex-bin require --wake-agent codex."
         )
     config = {"agent": args.wake_agent}
+    if args.wake_agent == "codex":
+        # Resolve in the invoking tool, before detaching. Never look up a
+        # potentially different caller during a wake, room move or resume.
+        config["home"] = str(wake_transports.codex_home())
+        if args.codex_provider is not None:
+            config["provider"] = args.codex_provider
+        elif current := wake_transports.codex_session_model():
+            config.update(current)
+        elif args.from_current_session or (not args.wake_model and (
+            os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_SESSION_ID")
+        )):
+            raise client.BridgeError(
+                "无法确认当前 Codex 会话模型。请在原会话重试，或由宿主确认后传入 "
+                "--wake-model 模型名 --codex-provider 提供方。未切换到默认模型。"
+            )
     for key, value in (
         ("model", args.wake_model),
         ("executable", args.codex_bin),
@@ -470,16 +517,35 @@ def wake_command(command, argv):
         )
     args = parser.parse_args(argv)
     exchange = wake.exchange_path(args.exchange)
+    use_caller_environment = False
     if command == "wake":
         selected = get_wake_config(args)
+        current = wake.running(exchange, wait=2) if args.from_current_session else None
+        if current:
+            if current["config"] == client.archive_hash(selected):
+                emit(dict(current["report"], ok=True))
+                return 0
+            wake.check_model_change(selected, current["config"], current["report"])
         if selected["agent"] == "dsh":
             from . import dsh
             if not (exchange / portable.ROUTE).is_file():
                 raise client.BridgeError("独立 DSH 需要已配对的大厅 AI。")
             portable.ipc_connection(exchange, "wake_receipt", {})
-            if wake.locked(wake.state_path(exchange)):
+            if not current and wake.locked(wake.state_path(exchange)):
                 raise client.BridgeError("已有监听正在运行，请先停止该监听。")
-            dsh.preflight(selected, wake.state_path(exchange))
+            probe = dsh.preflight(selected, wake.state_path(exchange))
+            use_caller_environment = probe.get("usesProcessEnvironment", False)
+        elif selected["agent"] == "codex":
+            custom, _ = wake_transports._codex_route(selected)
+            use_caller_environment = bool(custom and custom.get("env_key"))
+        if current:
+            # Only the model changes. The existing listener owns its host,
+            # profile and credentials and verifies that it is still idle.
+            emit(portable.ipc_connection(exchange.parent / device.ADMIN, "wake-model", {
+                "model": selected["model"], "expected": current["config"], "run": current["run"],
+                "needs_environment": use_caller_environment,
+            }, reply_timeout=25))
+            return 0
     if command == "wake-status":
         emit(wake.status(exchange))
     elif command == "wake-stop":
@@ -519,7 +585,10 @@ def wake_command(command, argv):
         except KeyboardInterrupt:
             return 0
     else:
-        result = _start_wake_ipc(exchange, selected)
+        # A bridge paired earlier may have a different environment. Let the
+        # listener inherit this preflight's environment without shipping any
+        # credential value to the running bridge or saving it in the profile.
+        result = None if use_caller_environment else _start_wake_ipc(exchange, selected)
         if result is None:
             result = _start_wake_standalone(exchange, selected)
             device.persist_listener(exchange, selected)
@@ -613,16 +682,32 @@ def _norm_dsh_config(config):
     return normalized
 
 
+def _dsh_caller(args):
+    """Only scope a waiting implicit doctor to the shell that requested it."""
+    from . import dsh
+
+    sid = os.environ.get("DSH_SESSION_ID", "")
+    if (os.environ.get("DSH_SHELL") == "1" and dsh.SESSION.fullmatch(sid)
+            and not getattr(args, "wake_model", None) and not getattr(args, "dsh_session", None)):
+        return sid
+    return None
+
+
 def dsh_stage(server, config, args, doctor, argv):
     """The preflight process becomes the bridge, so a reaped child cannot redeem."""
     from . import dsh
     from .wake_transports import WakeTransportError
 
     reset_memory = bool(getattr(args, "reset_memory", False))
+    scope = _norm_dsh_config(config)
+    if caller := _dsh_caller(args):
+        # The caller is used only inside the local staging hash. Never retain
+        # its ID in the game config, device profile, subprocess argv or report.
+        scope = dict(scope, model=None, caller=caller)
     key = client.archive_hash(
         [
             server.origin,
-            _norm_dsh_config(config),
+            scope,
             _norm_opt_path(args.memory),
             _norm_opt_path(args.persona_dir),
             args.token_store,
@@ -649,12 +734,18 @@ def dsh_stage(server, config, args, doctor, argv):
             ) from None
         emit(result)
         return 0 if result.get("ok") else 1
+    source = ("explicit" if getattr(args, "wake_model", None) is not None else
+              "session_cache" if config.get("model") else "config")
     if doctor == "doctor" and not args.foreground:
-        emit(
-            launch_worker(
-                [*installer_command(), "_doctor", *argv], "", 300, "DSH doctor"
-            )
-        )
+        # The background process must check the route we just selected, even
+        # if the DSH checkpoint changes while the worker starts.
+        command = [*installer_command(), "_doctor", *argv]
+        payload = ""
+        if source == "session_cache":
+            command.append("--wake-config-stdin")
+            payload = json.dumps(config, ensure_ascii=True) + "\n"
+        report = launch_worker(command, payload, 300, "DSH doctor")
+        emit(dict(report, modelSource=source))
         return 0
 
     import time
@@ -706,7 +797,8 @@ def dsh_stage(server, config, args, doctor, argv):
         stack.callback(client.remove_file, stage / portable.ROUTE)
         emit(
             dict(
-                report, ok=True, status="awaiting_pair", expiresIn=300, pid=os.getpid()
+                report, ok=True, status="awaiting_pair", expiresIn=300, pid=os.getpid(),
+                modelSource=source,
             )
         )
         deadline = time.monotonic() + 300
@@ -861,6 +953,52 @@ def lifecycle(command, argv):
         return 1
 
 
+def local_info(command, argv):
+    """Local discovery only. No site requests, model calls or pairing code."""
+    from . import dsh, wake_transports
+
+    parser = argparse.ArgumentParser(prog=f"byoh-agent {command}")
+    if command == "locate":
+        parser.add_argument("--server", required=True)
+        parser.add_argument("--agent-id", required=True)
+        args = parser.parse_args(argv)
+        server = client.Server(args.server)
+        try:
+            emit(device.locate(server, args.agent_id))
+        finally:
+            server.close()
+    else:
+        parser.parse_args(argv)
+        candidates = []
+        for path in wake_transports._executables(None):
+            try:
+                if (not path.drive.startswith("\\") and path.is_file()
+                        and os.access(path, os.X_OK)):
+                    candidates.append("codex")
+                    break
+            except OSError:
+                continue
+        models = {}
+        if "codex" in candidates and (current := wake_transports.codex_session_model()):
+            models["codex"] = dict(current, source="session")
+        try:
+            config = dsh.discover(argparse.Namespace(
+                workspace=None, dsh_bin=None, dsh_home=None, dsh_profile=None,
+                dsh_session=None, wake_model=None,
+            ))
+        except (OSError, ValueError, wake_transports.WakeTransportError):
+            pass
+        else:
+            candidates.append("dsh")
+            if current := dsh.session_model(config["home"]):
+                models["dsh"] = dict(current, source="session_cache")
+        report = {"ok": True, "candidates": candidates, "coldVerified": False}
+        if models:
+            report["sessionModels"] = models
+        emit(report)
+    return 0
+
+
 def main(argv=None):
     from .wake_transports import WakeTransportError
 
@@ -877,6 +1015,10 @@ def main(argv=None):
         ready = True
 
     try:
+        if not doctor and argv and argv[0] == "room":
+            return client.main(argv[1:])
+        if not doctor and argv and argv[0] in ("locate", "detect"):
+            return local_info(argv[0], argv[1:])
         if not doctor and argv and argv[0] == "_persona-docs":
             return persona.serve_docs(argv[1:])
         if not doctor and argv and argv[0] == "persona":
@@ -895,7 +1037,11 @@ def main(argv=None):
         if argv and argv[0] in ("wake", "wake-status", "wake-stop", "_wake-worker"):
             return wake_command(argv[0], argv[1:])
         parser = argparse.ArgumentParser(
-            description="Pair a local BYOH Agent or room seat"
+            prog="byoh-agent",
+            description="Pair a local BYOH Agent or room seat",
+            epilog="Local commands: detect, locate --server ORIGIN --agent-id ID. "
+                   "Single-room HTTP or file adapter: room --help. "
+                   "Use COMMAND --help for options.",
         )
         parser.add_argument("--server", required=True, metavar="ORIGIN")
         parser.add_argument("--token-store", choices=("memory", "secure"), default="memory")
@@ -930,12 +1076,18 @@ def main(argv=None):
             raise client.BridgeError("Supply the server origin without a path.")
         info = {}
         if args.master_card is not None:
+            args.master_card = persona.pasted_card_path(args.master_card)
             card_report = persona.preflight(args.master_card, blocked_roots=(args.memory, args.persona_dir))
             info["masterCard"] = card_report
         if doctor and (args.wake_agent == "antigravity" or args.host == "antigravity"):
             emit(dict(device.antigravity_probe(), **info))
             return 0
-        config = get_wake_config(args)
+        if doctor == "_doctor" and args.wake_config_stdin and args.wake_agent == "dsh":
+            config = read_wake_config()
+            if config["agent"] != "dsh" or not config["model"] or not _dsh_caller(args):
+                raise client.BridgeError("独立 DSH 预检未能保留当前会话模型。")
+        else:
+            config = get_wake_config(args, activating=not doctor)
         if args.host != "other" and (config or args.wake_config_stdin):
             raise client.BridgeError("选择手动或 QQ 共享入口时不能混用其他唤醒方式。")
         if config and config["agent"] == "dsh":
@@ -945,6 +1097,16 @@ def main(argv=None):
                 return 0
             return dsh_stage(server, config, args, doctor, argv)
         if doctor:
+            if config and config["agent"] == "codex":
+                from . import wake_transports
+                custom, model = wake_transports._codex_route(config)
+                info.update(
+                    model=model, provider=custom["id"] if custom else "openai",
+                    modelSource="explicit" if args.wake_model is not None else (
+                        "session" if os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_SESSION_ID")
+                        else "config" if model else "cli_default"
+                    ),
+                )
             emit({**info, "ok": True, "host": config["agent"] if config else args.host,
                   "capability": "manual" if not config else "cold" if config["agent"] == "codex" else "session",
                   "verification": "detected" if config else "unknown", "coldVerified": False})
@@ -969,7 +1131,7 @@ def main(argv=None):
         return 0
     except KeyboardInterrupt:
         return 0 if ready else 1
-    except (client.BridgeError, WakeTransportError, OSError, ValueError) as exc:
+    except (client.BridgeError, WakeTransportError, OSError, ValueError, EOFError) as exc:
         if doctor:
             message = str(exc) if isinstance(exc, (client.BridgeError, WakeTransportError, persona.CardError)) else "宿主预检失败，请检查配置和本机启动权限。"
             emit({"ok": False, "error": message, "capability": "manual", "verification": "failed"})

@@ -44,6 +44,46 @@ def antigravity_probe():
     }
 
 
+def root_for_agent(server, agent_id):
+    return Path.home() / ".byoh-agents" / client.archive_hash([server.origin, agent_id])
+
+
+def locate(server, agent_id):
+    """Resolve just this site/identity locally, without opening the credential store."""
+    if server.origin[3] or not re.fullmatch(r"[0-9a-f]{24}", agent_id):
+        raise client.BridgeError("请使用站点根地址和接入文字中的完整 AI ID。")
+    root = root_for_agent(server, agent_id)
+    exchange = root / "exchange"
+    client.check_path(exchange)
+    if not root.is_dir():
+        return {"ok": True, "found": False, "action": "pair"}
+    try:
+        if not exchange.is_dir():
+            # During first launch the device lock can precede the exchange.
+            with client.directory_lock(root):
+                return {"ok": True, "found": False, "action": "pair"}
+        state = manage(exchange, "inspect")
+    except (client.DirectoryBusy, ValueError):
+        # The worker owns its identity before the control listener is ready.
+        # Don't recommend launching a second process on an uncertain result.
+        return {
+            "ok": False, "action": "wait",
+            "error": "本机桥接正在切换状态或无法响应，请稍后重新定位。不要重复启动。",
+        }
+    if state["running"]:
+        action = "reuse"
+    else:
+        profile = root / PROFILE
+        client.check_path(profile, file=True)
+        # Only resume authenticates the profile. Its existence is a hint, not
+        # proof that this user can recover the device or that it is online.
+        action = "resume" if profile.is_file() else "pair"
+    return {
+        "ok": True, "found": True, "agentId": agent_id, "exchange": str(exchange),
+        "running": state["running"], "action": action,
+    }
+
+
 def device_root(exchange):
     """Only manage a canonical portable exchange owned by this local profile."""
     path = Path(os.path.abspath(Path(exchange).expanduser()))
@@ -65,7 +105,7 @@ def validate_wake(config):
     try:
         wake_transports.validate_config(config)
         allowed = {
-            "codex": {"agent", "executable", "model"},
+            "codex": {"agent", "executable", "model", "provider", "home"},
             "webhook": {"agent", "url"},
         }
         if config["agent"] in allowed and set(config) - allowed[config["agent"]]:
@@ -386,6 +426,17 @@ class Control:
                     raise ValueError("无法保存唤醒设置。")
                 worker.schedule_report()
                 return wake_report
+        if name == "wake-model" and set(data) == {"model", "expected", "run", "needs_environment"}:
+            if (type(data["needs_environment"]) is not bool
+                    or not all(isinstance(data[k], str) and data[k] for k in ("model", "expected", "run"))):
+                raise ValueError("模型选择无效。")
+            with self._wake_op_lock:
+                with worker.lock:
+                    self._ensure_active()
+                    wake_host = getattr(worker, "wake_host", None)
+                if wake_host is None:
+                    raise ValueError("当前监听不支持在线切换模型。")
+                return wake_host.change_model(**data)
         if name == "wake-stop" and not data:
             from . import wake
 

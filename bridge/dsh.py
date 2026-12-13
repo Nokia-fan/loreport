@@ -1,4 +1,4 @@
-"""DSH native ACP. Only the installed harness resolves provider credentials."""
+"""DSH native ACP with an isolated profile and native credential resolution."""
 
 from __future__ import annotations
 
@@ -38,6 +38,7 @@ agent-team tool-agent-team
 """.split()
 NAME = re.compile(r"[a-zA-Z0-9_.:/@+-]{1,160}")
 SESSION = re.compile(r"[a-zA-Z0-9_-]{1,160}")
+API_KEY_ENV = re.compile(r"[a-z][a-z0-9_]*_api_key", re.ASCII | re.I)
 ENQUEUE_RETRY_DELAYS = (0.0, 0.25, 0.5, 1.0)
 
 TURN_INSTRUCTIONS = (
@@ -96,6 +97,43 @@ process.stdout.write(JSON.stringify(chosen));
 """
 
 
+def session_model(home):
+    """Read only this shell session's DSH rc.1/rc.5 model-selection checkpoint."""
+    sid = os.environ.get("DSH_SESSION_ID", "")
+    source = os.environ.get("DSH_HOME")
+    if os.environ.get("DSH_SHELL") != "1" or not source or not SESSION.fullmatch(sid):
+        return None
+    try:
+        root = Path(source).expanduser()
+        if (not root.is_absolute() or root.drive.startswith("\\")
+                or root.resolve() != Path(home).resolve()):
+            return None
+        # The checkpoint is derived metadata, not the installation dialog's
+        # event log. Never search other sessions, or open/resume the source ID.
+        path = root / "storages" / "session_projcache" / "sessions" / (sid + ".json")
+        document = client.load_json(path, limit=1024 * 1024)
+        if not document or document["version"] != 7:
+            return None
+        rows = document["record"]["rows"]
+        selection = rows["modelSelection"]
+        seq = selection["seq"]
+        # A released projection can trail the rest of the checkpoint. A live
+        # shell normally gets a write every few seconds. Reject old snapshots.
+        if (selection["ver"] != 3 or type(seq) is not int or seq < 0
+                or any(row["seq"] > seq for row in rows.values())
+                or abs(time.time() - path.stat().st_mtime) > 60):
+            return None
+        state = selection["val"]
+        current = state["pending"] if state["pending"] is not None else state["lastUsed"]
+        provider, model = current["provider"], current["model"]
+        if (not provider or not model or "/" in provider
+                or not NAME.fullmatch(provider + "/" + model)):
+            return None
+        return {"provider": provider, "model": model}
+    except (client.BridgeError, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return None
+
+
 def discover(args):
     workspace = Path(args.workspace or Path.cwd()).expanduser().resolve()
     home = (
@@ -103,7 +141,21 @@ def discover(args):
         .expanduser()
         .resolve()
     )
-    binary = args.dsh_bin or os.environ.get("DSH_BIN") or shutil.which("dsh")
+    binary = args.dsh_bin or os.environ.get("DSH_BIN")
+    node = None
+    if os.environ.get("DSH_SHELL") == "1":
+        # A running DSH may use a portable install or a different version from
+        # PATH. Only accept the native npm layout and Node executable here.
+        package = Path(os.environ.get("DSH_INSTALL_DIR") or "")
+        runtime = Path(os.environ.get("DSH_NODE_EXECUTABLE") or "")
+        if (not binary and package.is_absolute() and not package.drive.startswith("\\")
+                and package.parts[-2:] == ("@deepseek-ai", "dsh")
+                and (package / "lib" / "bin.js").is_file()):
+            binary = package / "lib" / "bin.js"
+        if (runtime.is_absolute() and not runtime.drive.startswith("\\")
+                and runtime.name.lower() in ("node", "node.exe") and runtime.is_file()):
+            node = str(runtime)
+    binary = binary or shutil.which("dsh")
     # Portable npm installs often keep the runtime beside the data directory.
     if not binary and (args.dsh_home or os.environ.get("DSH_HOME")):
         for base in (home.parent, home.parent / "app"):
@@ -113,7 +165,7 @@ def discover(args):
             if installed.is_file():
                 binary = installed
                 break
-    node = shutil.which("node")
+    node = node or shutil.which("node")
     if not binary or not node:
         raise Error(
             "未发现 DSH 原生 ACP 启动器。请指定 --dsh-bin 和 Node，或改为手动接单。"
@@ -141,7 +193,12 @@ def discover(args):
         missing.append("--workspace（目录不存在）")
     if missing:
         raise Error("DSH 路径无效：" + "；".join(missing) + "。未使用配对码。")
-    profile = args.dsh_profile or (
+    profile = args.dsh_profile
+    if (not profile and os.environ.get("DSH_SHELL") == "1"
+            and os.environ.get("DSH_PROFILE") in ("web", "acp")
+            and os.environ.get("DSH_HOME") and Path(os.environ["DSH_HOME"]).resolve() == home):
+        profile = os.environ["DSH_PROFILE"]
+    profile = profile or (
         "web" if (home / "profiles/web/cordis.patch.yml").is_file() else "acp"
     )
     config = dict(
@@ -196,6 +253,7 @@ def _valid_provider_config(key, provider):
     if not isinstance(provider, dict):
         return False
     url = urlsplit(provider.get("baseURL", ""))
+    reference = provider.get("apiKeyEnv", "")
     return not (
         not NAME.fullmatch(key)
         or set(provider)
@@ -209,7 +267,9 @@ def _valid_provider_config(key, provider):
             "defaultContextWindow",
             "defaultMaxTokens",
         }
-        or not re.fullmatch(r"[A-Za-z_]\w{0,127}", provider.get("apiKeyEnv", ""))
+        or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", reference)
+        or reference.upper() in transport.CHILD_ENV
+        or reference.upper() in ("DSH_HOME", "DSH_TELEMETRY_DISABLED")
         or (
             url.geturl()
             and (
@@ -222,6 +282,15 @@ def _valid_provider_config(key, provider):
             )
         )
     )
+
+
+def _selected_credential_reference(overlay, route):
+    provider = route.get("provider")
+    if provider:
+        for row in overlay:
+            if row["id"] == "llm-pi-ai":
+                return row["config"]["providers"].get(provider, {}).get("apiKeyEnv")
+    return None
 
 
 def settings(config):
@@ -373,6 +442,8 @@ class ACP:
         self.document_material = []
         self.document_reads = 0
         self._in_prompt = False
+        self.credential_provider = None
+        self.managed_credential_only = False
 
     def __enter__(self):
         overlay, self.route, self.effort = settings(self.config)
@@ -380,13 +451,19 @@ class ACP:
         self.temp = tempfile.TemporaryDirectory(prefix="byoh-acp-")
         try:
             work = Path(self.temp.name)
-            # A clean ACP profile protects against additional plugins or tools.
-            # DSH resolves its own credential store. No credentials pass through Python.
+            # DSH keeps its managed store precedence. Forward at most the explicit
+            # API-key reference of the selected provider to this ACP child.
             env = dict(
                 environment(),
                 DSH_HOME=str(work / "profile"),
                 DSH_TELEMETRY_DISABLED="1",
             )
+            reference = _selected_credential_reference(overlay, self.route)
+            if reference:
+                self.managed_credential_only = API_KEY_ENV.fullmatch(reference) is None
+                if not self.managed_credential_only and (credential := os.environ.get(reference)):
+                    env[reference] = credential
+                    self.credential_provider = self.route["provider"]
             overlay.append(
                 {"id": "session-persistence-jsonl", "config": {"root": str(self.root)}}
             )
@@ -471,6 +548,10 @@ class ACP:
         lower = raw_msg.lower()
         if method == "session/resume":
             return "DSH 无法恢复指定会话，请核对工作区、会话占用和模型权限。"
+        if "no credential for provider route" in lower:
+            if self.managed_credential_only:
+                return "所选 DSH 模型缺少凭据。请在 DSH 的模型设置中保存该提供方的托管凭据，再运行 doctor。"
+            return "所选 DSH 模型缺少凭据。请在 DSH 登录，或从已配置该路由凭据的终端重新运行 doctor。"
         if any(tok in lower for tok in ("429", "rate limit", "too many requests", "quota", "insufficient_quota", "balance")):
             return "DSH 模型触发速率限制或余额/额度不足（429），请稍后重试。"
         if any(tok in lower for tok in ("401", "403", "unauthorized", "invalid api key", "authentication", "forbidden")):
@@ -481,16 +562,12 @@ class ACP:
             return "DSH 连接模型服务超时或上游服务暂不可用，请检查网络或代理设置。"
         if any(tok in lower for tok in ("model_not_found", "unknown model", "unsupported model", "not available")):
             return "所选 DSH 模型不可用或不在当前账号权限内，未切换模型。"
-        detail = client.sanitize_failure_reason(raw_msg, limit=100)
+        # An upstream error may echo an arbitrary provider key.
         if method == "session/prompt":
-            if detail:
-                return f"DSH 推理请求失败：{detail}"
             return "DSH 推理请求失败，请检查模型服务与配额。"
         if method in ("session/set_config_option", "session/new"):
-            if detail:
-                return f"所选 DSH 模型不可用或请求被拒绝（{detail}），未切换模型。"
             return "所选 DSH 模型不可用、未获授权或请求被拒绝，未切换模型。"
-        return f"DSH 原生控制请求失败：{detail}" if detail else "DSH 原生控制请求失败。"
+        return "DSH 原生控制请求失败。"
 
     def call(self, method, *, timeout=25, **params):
         self.seq += 1
@@ -679,6 +756,8 @@ class ACP:
             refreshed, options = model_options(result)
             if refreshed != current:
                 raise Error("DSH 未保持所选模型。")
+        if self.credential_provider and current.partition("/")[0] != self.credential_provider:
+            raise Error("DSH 会话与所选凭据的提供方不一致，已停止。")
         return current, list(options)
 
     def prompt(self, text):
@@ -720,7 +799,17 @@ def catalog(config):
     with tempfile.TemporaryDirectory(prefix="byoh-models-") as store:
         with ACP(config, store) as peer:
             current, choices = peer.open()
-    return {"ok": True, "model": current, "models": choices, "verification": "detected"}
+    next_step = "去掉 --list-models 运行 doctor，验证所选模型的凭据和调用。"
+    if peer.managed_credential_only:
+        next_step = "请在 DSH 的模型设置中核对该提供方的托管凭据，然后" + next_step
+    return {
+        "ok": True,
+        "model": current,
+        "models": choices,
+        "verification": "detected",
+        "coldVerified": False,
+        "nextStep": next_step,
+    }
 
 
 def _clean_nonce(raw):
@@ -767,7 +856,10 @@ def preflight(config, directory=None):
         with ACP(config, directory) as peer:
             if peer.open(sid)[0] != model:
                 raise Error("DSH 恢复后的模型不一致。")
-    return dict(capability="cold", verification="probed", model=model, models=models)
+    return dict(
+        capability="cold", verification="probed", model=model, models=models,
+        usesProcessEnvironment=bool(peer.credential_provider),
+    )
 
 
 def bind_session(config, directory, turn, *, card=None):

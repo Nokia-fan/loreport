@@ -19,6 +19,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import ssl
@@ -26,16 +27,56 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from bridge import dsh, persona  # noqa: E402
+from bridge import agent_setup, dsh, persona  # noqa: E402
 
 TOOL = "mcp__byoh__read_document"
 DOCUMENT = "SYNTHETIC DOCUMENT CONTENT FOR OFFLINE ACCEPTANCE"
 PRELUDE = "我先查阅一下附档。"
 MISSING_REPLY = "无法读取 missing.md，先按主卡继续。"
+KEY_ENV = "BYOH_OFFLINE_TEST_API_KEY"
+KEY_VALUE = "synthetic-provider-key"
+MANAGED_KEY_REF = "BYOH_OFFLINE_TEST_KEY"
+PREFLIGHT_TEXT = re.compile(
+    r"Reply with exactly this code and nothing else: ([0-9a-f]{16})"
+)
+
+
+def verify_session_route(peer, config, provider):
+    """Use a real checkpoint, with simulated shell markers and a conflicting default."""
+    home = Path(peer.temp.name) / "profile"
+    options = argparse.ArgumentParser()
+    agent_setup.add_wake_args(options)
+    args = options.parse_args([
+        "--wake-agent", "dsh", "--workspace", config["workspace"], "--from-current-session",
+    ])
+    with patch.dict(os.environ, {
+        "DSH_SHELL": "1", "DSH_HOME": str(home), "DSH_SESSION_ID": peer.sid,
+        "DSH_INSTALL_DIR": str(Path(config["entry"]).parents[1]),
+        "DSH_NODE_EXECUTABLE": config["node"], "DSH_PROFILE": "acp",
+    }):
+        deadline = time.monotonic() + 6
+        while not dsh.session_model(home) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        active = agent_setup.get_wake_config(args)
+        if active["model"] != config["model"] or active["session"] is not None:
+            raise RuntimeError("Wrong model selected or installation dialog reused")
+        route = config["model"].partition("/")[0]
+        settings = [
+            {"id": "llm-pi-ai", "config": {"providers": {route: dict(provider, apiKeyEnv=KEY_ENV)}}},
+            {"id": "acp", "config": {"provider": "unused", "model": "wrong-default"}},
+        ]
+        profile = home / "profiles" / "acp" / "cordis.patch.yml"
+        profile.parent.mkdir(parents=True, exist_ok=True)
+        profile.write_text(json.dumps(settings), encoding="utf-8")
+        result = dsh.preflight(active)
+        if result["model"] != config["model"] or result["verification"] != "probed":
+            raise RuntimeError("DSH did not honor the current session model")
+    print("session: native checkpoint, independent game conversation and model override verified")
 
 
 def main():
@@ -80,24 +121,40 @@ def main():
                 length = int(self.headers["Content-Length"])
                 if length > 2_000_000 or self.path != "/v1/chat/completions":
                     raise ValueError("Unexpected request")
+                if self.headers.get("Authorization") != f"Bearer {KEY_VALUE}":
+                    raise ValueError("Synthetic authentication failed")
                 data = json.loads(self.rfile.read(length))
                 messages = data.get("messages", [])
                 names = [
                     item.get("function", {}).get("name")
                     for item in data.get("tools", [])
                 ]
-                if names != [TOOL] or data.get("model") != model_id or not messages:
-                    raise ValueError("Unexpected model or offered tools")
+                if data.get("model") != model_id or not messages:
+                    raise ValueError("Unexpected model or empty conversation")
                 last_role = messages[-1].get("role")
+                nonce = None
+                if not names:
+                    for item in reversed(messages):
+                        if item.get("role") != "user":
+                            continue
+                        content = item.get("content")
+                        if isinstance(content, list):
+                            content = "".join(part.get("text", "") for part in content)
+                        nonce = PREFLIGHT_TEXT.search(content or "")
+                        if nonce:
+                            break
                 results = [
                     item.get("content")
                     for item in messages
                     if item.get("role") == "tool"
                 ]
-                requests.append(
-                    {"tools": names, "last_role": last_role, "tool_results": results}
-                )
-                if last_role == "tool":
+                requests.append("preflight" if nonce else last_role)
+                if nonce and last_role == "user":
+                    delta = {"role": "assistant", "content": nonce.group(1)}
+                    finish = "stop"
+                elif names != [TOOL]:
+                    raise ValueError("Unexpected tool list")
+                elif last_role == "tool":
                     if expected_status == "failed":
                         if "无法打开人格卡或文档" not in str(results[-1]):
                             raise ValueError("Missing document error not delivered")
@@ -219,34 +276,39 @@ def main():
             child_env.update(
                 USERPROFILE=str(home),
                 HOME=str(home),
+                TEMP=str(root),
+                TMP=str(root),
+                TMPDIR=str(root),
                 NODE_EXTRA_CA_CERTS=str(cert),
-                BYOH_OFFLINE_TEST_KEY="synthetic-placeholder",
             )
+            child_env[KEY_ENV] = KEY_VALUE
+            child_env["BYOH_OFFLINE_OTHER_API_KEY"] = "unused-synthetic-key"
             profile = home / "profiles" / "acp"
             profile.mkdir(parents=True)
             provider = {
-                "apiKeyEnv": "BYOH_OFFLINE_TEST_KEY",
+                "apiKeyEnv": KEY_ENV,
                 "api": "openai-completions",
                 "baseURL": f"https://127.0.0.1:{server.server_port}/v1",
                 "models": [
                     {"id": model_id, "name": "Offline test", "contextWindow": 32768}
                 ],
             }
-            (profile / "cordis.patch.yml").write_text(
-                json.dumps(
-                    [
-                        {
-                            "id": "llm-pi-ai",
-                            "config": {"providers": {provider_id: provider}},
-                        },
-                        {
-                            "id": "acp",
-                            "config": {"provider": provider_id, "model": model_id},
-                        },
-                    ]
-                ),
-                encoding="utf8",
-            )
+            rows = [
+                {
+                    "id": "llm-pi-ai",
+                    "config": {
+                        "providers": {
+                            provider_id: provider,
+                            "unused": dict(
+                                provider, apiKeyEnv="BYOH_OFFLINE_OTHER_API_KEY"
+                            ),
+                        }
+                    },
+                },
+                {"id": "acp", "config": {"provider": provider_id, "model": model_id}},
+            ]
+            profile_patch = profile / "cordis.patch.yml"
+            profile_patch.write_text(json.dumps(rows), encoding="utf8")
             cfg = {
                 "agent": "dsh",
                 "node": str(Path(node).resolve()),
@@ -257,10 +319,54 @@ def main():
                 "model": f"{provider_id}/{model_id}",
                 "session": None,
             }
+
+            def verify_missing_key(config, message):
+                before = len(requests)
+                try:
+                    dsh.preflight(config)
+                except dsh.Error as exc:
+                    if message not in str(exc) or len(requests) != before:
+                        raise
+                else:
+                    raise RuntimeError("Preflight should fail when the selected credential is absent")
+
             with (
                 patch.dict(os.environ, child_env, clear=True),
-                patch.object(dsh, "environment", return_value=child_env),
+                patch.object(tempfile, "tempdir", str(root)),
+                patch.object(
+                    dsh.transport,
+                    "CHILD_ENV",
+                    dsh.transport.CHILD_ENV | {"NODE_EXTRA_CA_CERTS"},
+                ),
             ):
+                unpinned = dict(cfg, model=None)
+                model_list = dsh.catalog(unpinned)
+                if (
+                    model_list["model"] != cfg["model"]
+                    or model_list["verification"] != "detected"
+                    or model_list["coldVerified"] is not False
+                    or requests
+                ):
+                    raise RuntimeError("Catalog should find the selected model without claiming inference")
+                with patch.dict(os.environ, {KEY_ENV: ""}):
+                    verify_missing_key(unpinned, "所选 DSH 模型缺少凭据")
+                for selection in (unpinned, cfg):
+                    doctor = dsh.preflight(selection)
+                    if doctor["model"] != cfg["model"] or doctor["verification"] != "probed":
+                        raise RuntimeError("Preflight used the wrong model or returned no proof")
+                print("preflight: listed without inference, rejected missing key, verified default and explicit model")
+                provider["apiKeyEnv"] = MANAGED_KEY_REF
+                profile_patch.write_text(json.dumps(rows), encoding="utf8")
+                os.environ[MANAGED_KEY_REF] = "unsupported-env-placeholder"
+                if "托管凭据" not in dsh.catalog(cfg)["nextStep"]:
+                    raise RuntimeError("Catalog should explain the managed credential path")
+                verify_missing_key(cfg, "托管凭据")
+                store = home / ".credentials.yaml"
+                store.write_text(
+                    json.dumps({"version": 1, "refs": {MANAGED_KEY_REF: KEY_VALUE}}),
+                    encoding="utf8",
+                )
+                store.chmod(0o600)
                 report = persona.configure(exchange, card)
                 if report.get("documents") is not True:
                     raise RuntimeError(
@@ -321,6 +427,8 @@ def main():
 
                         peer.frames.get = tracked_get
                         answer = dsh._answer(peer, material, peer.document_material)
+                        if mode == "new":
+                            verify_session_route(peer, cfg, provider)
                         expected_material = (
                             [DOCUMENT] if expected_status == "completed" else []
                         )
@@ -345,8 +453,9 @@ def main():
                     print(
                         f"{mode}: one allowed tool, prelude, {expected_status} result and reply verified"
                     )
-            if errors or [x["last_role"] for x in requests] != ["user", "tool"] * 3:
+            if errors or requests != ["preflight"] * 2 + ["user", "tool", "preflight"] + ["user", "tool"] * 2:
                 raise RuntimeError("Unexpected mock-provider request sequence")
+            print("managed reference: unsupported env alias rejected and native store authenticated document requests")
         finally:
             if thread is not None:
                 server.shutdown()

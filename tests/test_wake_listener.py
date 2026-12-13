@@ -57,6 +57,34 @@ def turn(
 
 
 class WakeSelectionTests(unittest.TestCase):
+    def test_attach_uses_the_environment_that_passed_provider_preflight(self):
+        for host, inherited in (("dsh", True), ("dsh", False), ("codex", True), ("codex", False)):
+            config = {"agent": host}
+            custom = {"env_key": "FIXTURE_API_KEY"} if inherited else None
+            with (
+                self.subTest(host=host, inherited=inherited),
+                tempfile.TemporaryDirectory() as scratch,
+                patch.object(agent_setup, "get_wake_config", return_value=config),
+                patch.object(portable, "ipc_connection", return_value={}),
+                patch.object(wake, "locked", return_value=False),
+                patch.object(dsh, "preflight", return_value={"usesProcessEnvironment": inherited}),
+                patch.object(wake_transports, "_codex_route", return_value=(custom, "test-model")),
+                patch.object(agent_setup, "_start_wake_ipc", return_value={"ok": True}) as ipc,
+                patch.object(agent_setup, "_start_wake_standalone", return_value={"ok": True}) as standalone,
+                patch.object(device, "persist_listener") as persist,
+                patch.object(agent_setup, "emit"),
+            ):
+                path = Path(scratch).resolve()
+                (path / portable.ROUTE).write_text("{}", encoding="utf-8")
+                agent_setup.wake_command("wake", ["--exchange", str(path), "--wake-agent", host])
+                if inherited:
+                    ipc.assert_not_called()
+                    standalone.assert_called_once_with(path, config)
+                    persist.assert_called_once_with(path, config)
+                else:
+                    ipc.assert_called_once_with(path, config)
+                    standalone.assert_not_called()
+
     def test_filters_free_ai_terminal_expired_and_legacy_without_hiding_mention(self):
         with tempfile.TemporaryDirectory() as root:
             directory = Path(root)

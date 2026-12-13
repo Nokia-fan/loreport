@@ -1,5 +1,6 @@
 """Local BYOH wake delivery. The portable worker owns authorization and replies."""
 
+import contextlib
 import ctypes
 import http.client
 import ipaddress
@@ -9,6 +10,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import tempfile
 import threading
@@ -233,11 +235,16 @@ def validate_config(config):
     ):
         raise WakeTransportError("Codex CLI 路径须指向绝对路径的本机可执行文件。")
     model = config.get("model")
-    if model is not None and (
-        not isinstance(model, str)
-        or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}", model)
-    ):
+    if model is not None and not _valid_codex_model(model):
         raise WakeTransportError("Codex 模型名称无效。")
+    if "provider" in config and (not model or not _valid_codex_provider(config["provider"])):
+        raise WakeTransportError("Codex 会话提供方无效。")
+    home = config.get("home")
+    if "home" in config and (
+        not isinstance(home, str) or "\0" in home or not Path(home).is_absolute()
+        or Path(home).drive.startswith("\\")
+    ):
+        raise WakeTransportError("Codex 配置目录须为本机绝对路径。")
 
 
 def _webhook(url, turn, cancel):
@@ -1075,34 +1082,110 @@ def _codex_argv(path):
     return [path]
 
 
-def _codex_custom_provider():
-    """Read a validated custom model_provider from user's Codex config.toml when configured."""
-    home = os.environ.get("CODEX_HOME")
-    config_path = (Path(home) if home else Path.home() / ".codex") / "config.toml"
+def _valid_codex_model(model):
+    return isinstance(model, str) and bool(
+        re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}", model)
+    )
+
+
+def _valid_codex_provider(provider):
+    return isinstance(provider, str) and bool(re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", provider))
+
+
+def codex_home():
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().absolute()
+
+
+def codex_session_model():
+    """Read only the invoking thread's model metadata, never the latest conversation."""
+    from . import client
+
+    thread = os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_SESSION_ID")
+    if not thread or not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", thread):
+        return None
     try:
-        if not config_path.is_file() or config_path.stat().st_size > 128 * 1024:
+        import sqlite3
+    except ImportError:
+        return None
+    try:
+        home = codex_home()
+        settings = _read_codex_config()
+        location = settings.get("sqlite_home") or os.environ.get("CODEX_SQLITE_HOME") or home
+        directory = Path(location).expanduser()
+        if settings.get("sqlite_home") and not directory.is_absolute():
+            directory = home / directory
+        if not directory.is_absolute() or directory.drive.startswith("\\"):
             return None
-        data = tomllib.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, UnicodeError):
+        # Versioned state DB is optional. Don't open transcripts, search by
+        # workspace or resume a thread to discover its model.
+        databases = [
+            (int(match[1]), path) for path in directory.glob("state_*.sqlite")
+            if (match := re.fullmatch(r"state_([0-9]{1,5})\.sqlite", path.name))
+        ]
+        if not databases:
+            return None
+        database = max(databases)[1]
+        client.check_path(database, file=True)
+        with contextlib.closing(sqlite3.connect(
+            database.as_uri() + "?mode=ro", uri=True, timeout=0.2,
+        )) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            row = db.execute(
+                "SELECT model, model_provider FROM threads WHERE id=? LIMIT 1", (thread,)
+            ).fetchone()
+    except (sqlite3.Error, client.BridgeError, OSError, TypeError, ValueError, WakeTransportError):
         return None
-    if not isinstance(data, dict):
+    if not row or not row[0]:
         return None
+    model, provider = row
+    if not _valid_codex_model(model) or not _valid_codex_provider(provider):
+        return None
+    return {"model": model, "provider": provider}
+
+
+def _read_codex_config(home=None):
+    config_path = (Path(home) if home else codex_home()) / "config.toml"
+    limit = 128 * 1024
+    invalid = "无法读取 Codex config.toml，请确认文件有效且不超过 128 KiB。"
+    try:
+        info = config_path.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise WakeTransportError(invalid)
+        with config_path.open("rb") as source:
+            raw = source.read(limit + 1)
+        if len(raw) > limit:
+            raise WakeTransportError(invalid)
+        return tomllib.loads(raw.decode("utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        raise WakeTransportError(invalid) from None
+
+
+def _codex_custom_provider(data=None):
+    """Validate the declared custom model provider and retain only allowed fields."""
+    if data is None:
+        data = _read_codex_config()
     provider = data.get("model_provider")
-    if not isinstance(provider, str) or not provider or provider == "openai":
+    if provider is None or provider == "openai":
         return None
-    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", provider):
-        return None
+    invalid = "Codex 自定义提供方配置无效，请检查 config.toml 中的 model_provider 和对应配置。"
+    if not _valid_codex_provider(provider):
+        raise WakeTransportError(invalid)
     providers = data.get("model_providers")
     if not isinstance(providers, dict):
-        return None
+        raise WakeTransportError(invalid)
     entry = providers.get(provider)
     if not isinstance(entry, dict):
-        return None
+        raise WakeTransportError(invalid)
     base_url = entry.get("base_url")
     if base_url is not None:
         if not isinstance(base_url, str):
-            return None
-        url = urlsplit(base_url)
+            raise WakeTransportError(invalid)
+        try:
+            url = urlsplit(base_url)
+        except ValueError:
+            raise WakeTransportError(invalid) from None
         is_local = False
         if url.hostname:
             if url.hostname.lower() == "localhost":
@@ -1121,12 +1204,12 @@ def _codex_custom_provider():
             or url.query
             or url.fragment
         ):
-            return None
+            raise WakeTransportError(invalid)
     env_key = entry.get("env_key")
     if env_key is not None and (
         not isinstance(env_key, str) or not re.fullmatch(r"[A-Za-z_]\w{0,127}", env_key)
     ):
-        return None
+        raise WakeTransportError(invalid)
     wire_api = entry.get("wire_api")
     if wire_api is not None and (
         not isinstance(wire_api, str) or wire_api not in ("chat", "responses")
@@ -1142,6 +1225,28 @@ def _codex_custom_provider():
         **({"env_key": env_key} if env_key else {}),
         **({"wire_api": wire_api} if wire_api else {}),
     }
+
+
+def _codex_route(config):
+    settings = _read_codex_config(config.get("home"))
+    if "provider" in config:
+        # Resolve the pinned provider by ID against the local allowlisted
+        # settings each time. No endpoint or credential goes into the binding.
+        settings = dict(settings, model_provider=config["provider"])
+    custom = _codex_custom_provider(settings)
+    if custom and (reference := custom.get("env_key")) and not os.environ.get(reference, "").strip():
+        raise WakeTransportError(
+            "当前进程无法使用 Codex 自定义提供方指定的 env_key。请从可使用该提供方的终端启动桥接。"
+        )
+    model = config.get("model")
+    if model is not None:
+        return custom, model
+    model = settings.get("model")
+    if (custom is not None or model is not None) and not _valid_codex_model(model):
+        raise WakeTransportError(
+            "请在 Codex config.toml 顶层设置有效的 model，或用 --wake-model 指定。"
+        )
+    return custom, model
 
 
 def _executables(explicit):
@@ -1202,7 +1307,7 @@ if os.name == "nt":
     )
 
 
-def _run_process(command, workdir, cancel, *, prompt=None, timeout, extra_env=()):
+def _run_process(command, workdir, cancel, *, prompt=None, timeout, extra_env=(), codex_home=None):
     _check_cancel(cancel)
     deadline = time.monotonic() + timeout
     windows_options = (
@@ -1212,13 +1317,16 @@ def _run_process(command, workdir, cancel, *, prompt=None, timeout, extra_env=()
     )
     process, job, worker = None, None, None
     try:
+        env = _child_env(extra_env)
+        if codex_home:
+            env["CODEX_HOME"] = codex_home
         process = subprocess.Popen(
             command,
             stdin=subprocess.PIPE if prompt is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=workdir,
-            env=_child_env(extra_env),
+            env=env,
             **windows_options,
         )
         if os.name == "nt":
@@ -1326,14 +1434,17 @@ def preflight(config):
         return dict(config)
     with tempfile.TemporaryDirectory(prefix="byoh-codex-check-") as workdir:
         path = _find_codex(config.get("executable"), workdir, None)
-        custom = _codex_custom_provider()
-        if custom and (not custom.get("env_key") or os.environ.get(custom["env_key"])):
+        custom, model = _codex_route(config)
+        if model and config.get("home"):
+            config = dict(config, model=model, provider=custom["id"] if custom else "openai")
+        if custom:
             return dict(config, executable=path)
         status, _, _ = _run_process(
             [*_codex_argv(path), "--no-daemon", "login", "status"],
             workdir,
             None,
             timeout=5,
+            codex_home=config.get("home"),
         )
         if status:
             raise WakeTransportError("Codex CLI 尚未登录，请先在本机完成 Codex 登录。")
@@ -1524,7 +1635,7 @@ def _codex(config, turn, cancel):
         if retry_hint := config.get("_retry_hint"):
             base += f"{retry_hint}\n"
         result = root / "response.json"
-        custom = _codex_custom_provider()
+        custom, model = _codex_route(config)
         provider_id = custom["id"] if custom else "openai"
         extra_env = (custom["env_key"],) if custom and custom.get("env_key") else ()
         codex_bin = _find_codex(config.get("executable"), workspace, cancel)
@@ -1575,8 +1686,9 @@ def _codex(config, turn, cancel):
                     )
         for feature in DISABLED_FEATURES:
             command.extend(("--disable", feature))
-        if config.get("model") is not None:
-            command.extend(("--model", config["model"]))
+        if model is not None:
+            command.extend(("--model", model))
+
         def infer(instruction, documents):
             _check_cancel(cancel)
             instructions.write_text(base + instruction, encoding="utf-8")
@@ -1606,19 +1718,12 @@ def _codex(config, turn, cancel):
                     request = _encode(followup)
                 if len(request) > PROMPT_BUDGET:
                     raise WakeTransportError("资料超出本轮上下文预算，请缩短主卡或附档。")
-            if extra_env:
-                status, stdout, stderr = _run_process(
-                    command + ["-"],
-                    workspace,
-                    cancel,
-                    prompt=request,
-                    timeout=CODEX_TIMEOUT,
-                    extra_env=extra_env,
-                )
-            else:
-                status, stdout, stderr = _run_process(
-                    command + ["-"], workspace, cancel, prompt=request, timeout=CODEX_TIMEOUT
-                )
+            options = {"extra_env": extra_env} if extra_env else {}
+            if config.get("home"):
+                options["codex_home"] = config["home"]
+            status, stdout, stderr = _run_process(
+                command + ["-"], workspace, cancel, prompt=request, timeout=CODEX_TIMEOUT, **options
+            )
             if status:
                 raise WakeTransportError(_codex_error(status, stdout, stderr))
             _check_cancel(cancel)

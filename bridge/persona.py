@@ -92,6 +92,17 @@ def _roots(exchange, extra=()):
     return tuple(dict.fromkeys(_root(p) for p in (exchange, *extra, *bindings) if p))
 
 
+def pasted_card_path(path):
+    """Accept Explorer's quoted absolute path without interpreting shell syntax."""
+    if os.name == "nt" and isinstance(path, str):
+        raw = path.strip()
+        if len(raw) >= 2 and raw[0] == raw[-1] == '"':
+            raw = raw[1:-1]
+        if re.match(r"^[A-Za-z]:[\\/]", raw):
+            return raw
+    return path
+
+
 def _master(path, roots):
     card = load_card(path, blocked_roots=roots)
     if not card.text.strip():
@@ -141,7 +152,7 @@ def report(card):
 
 def preflight(path, exchange=None, *, blocked_roots=()):
     local = _alias(exchange)[1] if exchange else ()
-    return report(_master(path, _roots(exchange, (*blocked_roots, *local))))
+    return report(_master(pasted_card_path(path), _roots(exchange, (*blocked_roots, *local))))
 
 
 def manage(argv):
@@ -184,7 +195,7 @@ def configure(exchange, path, *, blocked_roots=()):
             card = None
             client.remove_file(location)
         else:
-            card = _master(path, _roots(exchange, (*blocked_roots, *local)))
+            card = _master(pasted_card_path(path), _roots(exchange, (*blocked_roots, *local)))
             client.atomic_json(location, {"path": str(card.path)})
     return report(card)
 

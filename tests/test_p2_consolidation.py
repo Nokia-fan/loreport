@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 from test_room import Player
 
-from bridge import client, device, portable, wake
+from bridge import client, device, dsh, portable, wake
 from server import make_server
 from storage import uid
 
@@ -187,6 +187,82 @@ class P2UnitTests(unittest.TestCase):
         self.assertIsNone(worker.wake_config)
         self.assertIsNone(worker.wake_host.status())
         self.assertFalse(wake.status(self.exchange)["enabled"])
+
+    def test_managed_model_switch_serializes_with_dispatch_and_secure_profile(self):
+        worker = self._make_worker()
+        worker.recovery = "secure"
+        host = worker.wake_host = portable.WakeHost(worker)
+        control = device.Control(worker)
+        cfg = dict(agent="codex", model="first", provider="openai", home=str(self.home))
+        with patch.object(worker, "schedule_report"):
+            self.addCleanup(host.stop)
+            control("wake-start", {"config": cfg})
+            state = wake.running(self.exchange)
+            args = dict(expected=state["config"], run=state["run"], model="second", needs_environment=False)
+            listener = host._listener
+            self.assertTrue(state["report"]["managed"])
+            for status in ("dispatching", "queued", "retrying"):
+                listener.publish(status)
+                with self.assertRaisesRegex(client.BridgeError, "处理任务"):
+                    control("wake-model", args)
+            listener.publish("delivered")
+            with patch.object(device, "save_profile", side_effect=OSError("disk full")):
+                with self.assertRaisesRegex(client.BridgeError, "无法保存"):
+                    control("wake-model", args)
+            with patch.object(listener, "publish", side_effect=OSError("status unavailable")):
+                with self.assertRaisesRegex(client.BridgeError, "已保留原监听"):
+                    control("wake-model", args)
+                self.assertEqual(client.load_json(self.agent_root / device.PROFILE)["metadata"]["wake"], cfg)
+                with patch.object(device, "save_profile", side_effect=(None, OSError("disk full"))):
+                    with self.assertRaisesRegex(client.BridgeError, "恢复配置未能回滚"):
+                        control("wake-model", args)
+            self.assertEqual(worker.wake_config, cfg)
+            self.assertEqual(wake.status(self.exchange)["model"], "first")
+            with self.assertRaisesRegex(client.BridgeError, "状态已变化"):
+                control("wake-model", dict(args, run="stale"))
+            report = control("wake-model", args)
+            self.assertEqual(report["model"], "second")
+            self.assertIs(host._listener, listener)
+            self.assertEqual(wake.running(self.exchange)["run"], state["run"])
+            self.assertEqual(listener.config, dict(cfg, model="second"))
+            self.assertEqual(worker.wake_config, listener.config)
+            stored = client.load_json(self.agent_root / device.PROFILE)["metadata"]
+            self.assertEqual(stored["wake"], listener.config)
+            self.assertNotIn("model", device.wake_summary(worker))
+            with self.assertRaisesRegex(client.BridgeError, "状态已变化"):
+                control("wake-model", dict(args, model="stale"))
+            self.assertEqual(host.start(worker.wake_config)["model"], "second")
+            host.stop()
+
+    def test_managed_dsh_checks_worker_environment_and_retains_its_game_scope(self):
+        worker = self._make_worker()
+        host = worker.wake_host = portable.WakeHost(worker)
+        control = device.Control(worker)
+        cfg = dict(agent="dsh", node=str(self.root / "node"), entry=str(self.root / "bin.js"),
+                   home=str(self.home), workspace=str(self.root), profile="acp",
+                   session=None, model="fixture/first")
+        reference = "BYOH_SYNTHETIC_ROUTE_API_KEY"
+        providers = {"fixture": {"apiKeyEnv": reference}}
+        overlay = [{"id": "llm-pi-ai", "config": {"providers": providers}}]
+        with (patch.object(worker, "schedule_report"),
+              patch.object(dsh, "listen", side_effect=lambda listener: listener.stop_event.wait(15)),
+              patch.object(dsh, "settings", return_value=(overlay, {"provider": "fixture"}, None)),
+              patch.dict(os.environ, {reference: ""})):
+            self.addCleanup(host.stop)
+            control("wake-start", {"config": cfg})
+            state = wake.running(self.exchange)
+            args = dict(expected=state["config"], run=state["run"], model="fixture/new", needs_environment=True)
+            with self.assertRaisesRegex(client.BridgeError, "环境变量"):
+                control("wake-model", args)
+            self.assertEqual(worker.wake_config, cfg)
+            os.environ[reference] = "synthetic-value"
+            with self.assertRaisesRegex(client.BridgeError, "同一设备"):
+                control("wake-model", dict(args, model="another/new"))
+            result = control("wake-model", args)
+            self.assertEqual(result["model"], "fixture/new")
+            self.assertEqual(worker.wake_config, dict(cfg, model="fixture/new"))
+            self.assertNotIn("synthetic-value", str(result))
+            host.stop()
 
     def test_local_exchange_wait_change_wakes_immediately_on_notify_and_stop(self):
         worker = self._make_worker()
