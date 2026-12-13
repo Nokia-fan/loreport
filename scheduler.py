@@ -461,7 +461,7 @@ def _activate(room, state, job, manual=False):
     return True
 
 
-def _wake(room, seat_id, event, manual, reason):
+def _wake(room, seat_id, event, manual, reason, *, connecting=False):
     state = _clean(room)
     seat = room["seats"].get(seat_id)
     channel = event.get("channel", "")
@@ -470,7 +470,7 @@ def _wake(room, seat_id, event, manual, reason):
     ):
         return None
     work = {"seat": seat_id, "channel": channel, "event": event}
-    if not _valid(room, work, seat) or not accepts_jobs(seat):
+    if not _valid(room, work, seat) or (not connecting and not accepts_jobs(seat)):
         return None
     if not manual and (seat.get("wake") == "manual" or not _limit(room, channel)):
         return None
@@ -678,13 +678,14 @@ def _mention_budget(room, state, channel):
     return max(1, limit - chain["count"])
 
 
-def on_event(room, event, targets):
+def on_event(room, event, targets, *, connecting=()):
     channel = event.get("channel", "")
     if channel not in ("ic", "ooc") and not channel.startswith("dm/"):
-        return
+        return {}, {}
     source = room["seats"].get(event.get("seat"), {})
+    from_human = source.get("kind") == "human"
     state = _clean(room)
-    if source.get("kind") == "human":
+    if from_human:
         if (
             channel != "ooc"
             or _campaign_closed(room)
@@ -698,20 +699,73 @@ def on_event(room, event, targets):
             if _closed(room, channel):
                 raise PermissionError("AI 自动响应已暂停")
             _claim(room, _chain(state, channel), channel)
-    if not _closed(room, channel):
-        choices = targets if isinstance(targets, dict) else dict.fromkeys(targets)
-        # A human OOC mention may run alongside a reserved IC turn. Bound that
-        # exception per message, counting only seats actually queued or woken.
-        capped = source.get("kind") == "human" and channel == "ooc"
-        allowance = _mention_budget(room, state, channel) if capped else None
-        for seat_id in sorted(choices, key=lambda sid: choices[sid] != "mention"):
-            mention = capped and choices[seat_id] == "mention"
-            if mention and not allowance:
-                continue
-            pending = state.get("mentions", {}).get(seat_id)
-            job = wake(room, seat_id, event, reason=choices[seat_id])
-            if mention and (job or state.get("mentions", {}).get(seat_id) is not pending):
-                allowance -= 1
+    choices = targets if isinstance(targets, dict) else dict.fromkeys(targets)
+    if _closed(room, channel):
+        return {
+            sid: {"status": "not_sent", "reason": "unavailable"}
+            for sid, reason in choices.items()
+            if from_human and reason == "mention"
+        }, {}
+    # A human OOC mention may run alongside a reserved IC turn. Bound that
+    # exception per message, counting only seats actually queued or woken.
+    capped = from_human and channel == "ooc"
+    allowance = _mention_budget(room, state, channel) if capped else None
+    deliveries, deferred = {}, {}
+    for seat_id in sorted(choices, key=lambda sid: choices[sid] != "mention"):
+        reason = choices[seat_id]
+        mention = from_human and reason == "mention"
+        if mention and capped and not allowance:
+            deliveries[seat_id] = {"status": "not_sent", "reason": "limit"}
+            continue
+        pending = state.get("mentions", {}).get(seat_id)
+        job = _wake(room, seat_id, event, False, reason, connecting=seat_id in connecting)
+        if not mention:
+            continue
+        seat = room["seats"].get(seat_id, {})
+        if job and seat_id in connecting:
+            # Count this mention against the current message's budget, but wait
+            # for the destination lease before making it runnable.
+            deferred[seat_id] = state["jobs"].pop(job)
+            deliveries[seat_id] = {"status": "connecting"}
+        elif job:
+            deliveries[seat_id] = {"status": "scheduled"}
+        elif state.get("mentions", {}).get(seat_id) is not pending:
+            deliveries[seat_id] = {"status": "queued"}
+        else:
+            reason = "limit"
+            if seat.get("wake") == "manual":
+                reason = "manual"
+            elif not _valid(room, {"channel": channel, "event": event}, seat):
+                reason = "unavailable"
+            deliveries[seat_id] = {"status": "not_sent", "reason": reason}
+            continue
+        if capped:
+            allowance -= 1
+    if deferred:
+        chain = _chain(state, channel)
+        # A disconnected seat must not consume capacity in subsequent events.
+        chain["count"] -= sum(job["epoch"] == chain["epoch"] for job in deferred.values())
+    return deliveries, deferred
+
+
+def resume_move_mention(room, seat, job):
+    channel = job["channel"]
+    if (
+        not _closed(room, channel)
+        and _limit(room, channel) > 0
+        and accepts_jobs(seat)
+        and seat.get("wake") != "manual"
+        and _valid(room, job, seat)
+    ):
+        state = _state(room)
+        if _chain(state, channel)["epoch"] != job["epoch"]:
+            # A later human message opened a new chain. The earlier message
+            # already admitted this reply under its own budget.
+            state["jobs"][job["id"]] = job
+        else:
+            # This epoch can have filled while the seat was connecting. An
+            # exhausted move mention must never spend a later message's slot.
+            _activate(room, state, job)
 
 
 def _job(room, seat, job_id):

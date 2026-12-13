@@ -4,6 +4,7 @@
  */
 
 import { hasPerm, isRoomWritable, isSeatThinking } from "./contract.js";
+import { mentionNotice } from "/agents.js";
 import { appendChildren, clear, createImeGuard, el, formatTime, openModal, toast, uid } from "./dom.js";
 
 const NEAR_BOTTOM_THRESHOLD = 96;
@@ -976,7 +977,9 @@ export function createStageTimeline({ roomId = "", act, onOpenQuickDice, onChann
       pendingByChannel.set(channel, attempt);
     }
     try {
-      await act("chat.send", data, attempt.id);
+      const response = await act("chat.send", data, attempt.id);
+      const delivery = mentionNotice(response, currentView?.seats);
+      if (delivery && activeChannel === channel && composerTextarea.isConnected) toast(delivery, "info", 6000);
       if (pendingByChannel.get(channel) === attempt) {
         pendingByChannel.delete(channel);
         saveStoredDraft(channel, "");

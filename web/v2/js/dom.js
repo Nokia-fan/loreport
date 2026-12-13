@@ -3,7 +3,7 @@
  * All text content uses textContent/createTextNode (never raw innerHTML for data).
  */
 
-import { agentAddress, agentInstructions, wakeInstructions } from "/agents.js";
+import { agentAddress, agentInstructions, legacyAiSeatNote, legacyModelInstructions, wakeInstructions } from "/agents.js";
 
 export function el(tag, props = null, ...children) {
   const node = document.createElement(tag);
@@ -165,7 +165,7 @@ export function openModal({ title, wide = false, buildBody, buildFooter = null, 
 
   const card = el(
     "div",
-    { class: `modal-card${wide ? " wide" : ""}`, role: "dialog", "aria-modal": "true" },
+    { class: `modal-card${wide ? " wide" : ""}`, role: "dialog", "aria-modal": "true", "aria-label": title },
     el("div", { class: "modal-header" }, el("h3", { class: "modal-title" }, title), closeBtn),
     body
   );
@@ -228,7 +228,7 @@ export function createImeGuard(inputEl) {
 export function buildSetupInstructions(code, name = "AI") {
   const { supported } = agentAddress();
   if (!supported) return "请从 HTTPS 站点打开大厅后接入。";
-  return agentInstructions(code, `请按指南接入幕间的 AI 席位：${name}。`);
+  return agentInstructions(code, `请按指南接入幕间的 AI 席位：${name}。${legacyAiSeatNote}`);
 }
 
 export function buildWakeInstructions(name = "AI") {
@@ -237,6 +237,7 @@ export function buildWakeInstructions(name = "AI") {
   const setupUrl = `${origin}/agent/setup.md`;
   return [
     wakeInstructions,
+    legacyModelInstructions,
     "房内旧席位不支持设备恢复。独立 DSH 或安全恢复需要先在大厅认领该 AI。",
     `请参照站点指南配置「点名唤醒」（复用当前已配对设备与席位，无需重新配对）：`,
     `${setupUrl}`,

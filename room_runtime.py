@@ -10,6 +10,7 @@ from threading import RLock
 PRESENCE_TTL = 45
 AGENT_REPORT_TTL = 90
 AGENT_REPLY_TTL = 3600
+AGENT_MOVE_TTL = 45
 SEAT_HEALTH_TTL = 1800
 
 
@@ -23,6 +24,7 @@ class RoomRuntime:
         self._presence = {}
         self._agent_reports = {}
         self._agent_replies = {}
+        self._agent_moves = {}
         self._seat_health = {}
         self._next_purge = 0
 
@@ -47,7 +49,7 @@ class RoomRuntime:
         for key, expires in list(self._presence.items()):
             if expires < now:
                 del self._presence[key]
-        for bucket in (self._agent_reports, self._agent_replies, self._seat_health):
+        for bucket in (self._agent_reports, self._agent_replies, self._agent_moves, self._seat_health):
             for key, value in list(bucket.items()):
                 if value[0] <= now:
                     del bucket[key]
@@ -63,6 +65,7 @@ class RuntimeTransaction:
         self._presence = {}
         self._agent_reports = {}
         self._agent_replies = {}
+        self._agent_moves = {}
         self._seat_health = {}
 
     @contextmanager
@@ -189,6 +192,80 @@ class RuntimeTransaction:
                 {"result": result, "at": int(self._runtime.clock() * 1000), "draft": draft},
             )
 
+    def start_agent_move(self, key, generation, *, deadline=None):
+        self._require_write()
+        with self._private_guard():
+            if deadline is None:
+                deadline = self._runtime.monotonic() + AGENT_MOVE_TTL
+            self._agent_moves[key] = (deadline, generation, None)
+
+    def _agent_move(self, key):
+        return self._agent_moves.get(key) or self._runtime._agent_moves.get(key, (0, None, None))
+
+    def agent_move_deadline(self, key, generation):
+        with self._private_guard():
+            deadline, original_generation, _ = self._agent_move(key)
+            if original_generation == generation and deadline > self._runtime.monotonic():
+                return deadline
+            return None
+
+    @staticmethod
+    def _current_move_mention(mention, access_revision):
+        return mention is not None and (
+            access_revision is None
+            or not mention[0]["channel"].startswith("dm/")
+            or mention[1] == access_revision
+        )
+
+    def agent_move(self, key, *, access_revision=None):
+        with self._private_guard():
+            deadline, _, mention = self._agent_move(key)
+            remaining = max(0, int((deadline - self._runtime.monotonic()) * 1000))
+            return remaining, self._current_move_mention(mention, access_revision)
+
+    def queue_move_mention(self, key, job, access_revision):
+        self._require_write()
+        with self._private_guard():
+            deadline, generation, mention = self._agent_move(key)
+            remaining = int((deadline - self._runtime.monotonic()) * 1000)
+            if remaining > 0 and not self._current_move_mention(mention, access_revision):
+                event = job["event"]
+                # Keep a reference to the version in the timeline. Entering the
+                # room rechecks the author's and recipient's current access.
+                job = {name: value for name, value in job.items() if name not in ("text", "event")}
+                job["event"] = {key: event[key] for key in ("id", "version", "seat")}
+                self._agent_moves[key] = (deadline, generation, (job, access_revision))
+                return remaining
+            return 0
+
+    def finish_agent_move(self, key):
+        self._require_write()
+        with self._private_guard():
+            deadline, generation, mention = self._agent_move(key)
+            if deadline > self._runtime.monotonic():
+                self._agent_moves[key] = (0, generation, None)
+                if mention is not None:
+                    return generation, deepcopy(mention)
+
+    def cancel_move_mentions(self, rid, *, event_id=None, sender_id=None, can_send=None):
+        self._require_write()
+        with self._private_guard():
+            now = self._runtime.monotonic()
+            for key in self._agent_moves.keys() | self._runtime._agent_moves.keys():
+                if key[0] != rid:
+                    continue
+                deadline, generation, mention = self._agent_move(key)
+                if deadline <= now or mention is None:
+                    continue
+                job = mention[0]
+                event = job["event"]
+                if (
+                    (event_id is None or event["id"] == event_id)
+                    and (sender_id is None or event["seat"] == sender_id)
+                    and (can_send is None or not can_send(job["channel"]))
+                ):
+                    self._agent_moves[key] = (deadline, generation, None)
+
     def seat_health(self, rid, sid):
         return self._agent_value(
             self._seat_health, self._runtime._seat_health, (rid, sid)
@@ -214,6 +291,7 @@ class RuntimeTransaction:
             or self._presence
             or self._agent_reports
             or self._agent_replies
+            or self._agent_moves
             or self._seat_health
         ):
             return
@@ -225,6 +303,11 @@ class RuntimeTransaction:
             runtime._receipts.update(self._receipts)
             runtime._agent_reports.update(self._agent_reports)
             runtime._agent_replies.update(self._agent_replies)
+            for key, move in self._agent_moves.items():
+                if move[0]:
+                    runtime._agent_moves[key] = move
+                else:
+                    runtime._agent_moves.pop(key, None)
             runtime._seat_health.update(self._seat_health)
             for key, expires in self._presence.items():
                 runtime._presence[key] = max(expires, runtime._presence.get(key, -1))
@@ -235,6 +318,7 @@ class RuntimeTransaction:
         self._presence.clear()
         self._agent_reports.clear()
         self._agent_replies.clear()
+        self._agent_moves.clear()
         self._seat_health.clear()
         if self._locked:
             self._locked = False

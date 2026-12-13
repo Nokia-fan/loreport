@@ -974,6 +974,45 @@ class LocalExchange:
         self.session = getattr(worker, "wake_session", None)
         self.last_target = None
 
+    def live_model_work(self):
+        """Snapshot locally attested work under the worker lock, without remote I/O."""
+        from . import wake
+
+        worker = self.worker
+        if not worker.lock.acquire(blocking=False):
+            return None
+        try:
+            target = worker.status()["target"]
+            if target is None and not worker.needs_refresh:
+                return set(), set()
+            if not worker.ready or not worker.route or target is None:
+                return None
+            adapter = worker.route[1]
+            active = mcp_stdio.active(adapter.root, require_live=True)
+            # The outbox may still be awaiting a receipt after the turn stops
+            # appearing in the pending list.
+            queued = set(adapter.pending_replies) - adapter.receipts.keys()
+            queued.update(
+                key for key in active
+                if key not in adapter.receipts
+                and mcp_stdio.regular(adapter.root / (key + ".response.json"))
+            )
+            pending = set()
+            for turn in mcp_stdio.pending_turns(adapter.root, require_live=True):
+                if turn["key"] in queued or turn["key"] in adapter.receipts:
+                    continue
+                snapshot = turn["context"].get("snapshot", {})
+                if (snapshot.get("accessRevision") == worker.access_revision
+                        and snapshot.get("id") == target["room"]
+                        and turn["job"].get("seat") == target["seat"]
+                        and mcp_stdio.eligible_wake(turn)):
+                    pending.add((wake.scope(dict(turn, target=target)), wake.job_identity(turn)))
+            return pending, queued
+        except (OSError, ValueError, KeyError, TypeError, client.BridgeError):
+            return None
+        finally:
+            worker.lock.release()
+
     def poll(
         self, *, key=None, skip=(), target=None, require_verified=False, verify=None
     ):
@@ -1108,6 +1147,7 @@ class WakeHost:
         self._state_lock = threading.Lock()
         self._thread = None
         self._stop_event = None
+        self._listener = None
         self._signature = None
         self._report = None
         self._active = False
@@ -1126,6 +1166,8 @@ class WakeHost:
         config = dict(config)
         try:
             wake_transports.validate_config(config)
+            if config["agent"] == "codex":
+                wake_transports._codex_route(config)
         except wake_transports.WakeTransportError as exc:
             raise client.BridgeError(str(exc)) from None
         signature = client.archive_hash(config)
@@ -1192,6 +1234,7 @@ class WakeHost:
                         try:
                             with self._state_lock:
                                 self._active = True
+                                self._listener = listener
                                 self._signature = signature
                                 self._stop_event = stop_ev
                             initial = listener.publish("waiting")
@@ -1224,6 +1267,7 @@ class WakeHost:
                     with self._state_lock:
                         if self._stop_event is stop_ev:
                             self._active = False
+                            self._listener = None
                             self._signature = None
                             self._stop_event = None
                             self._report = None
@@ -1256,6 +1300,71 @@ class WakeHost:
                     detail or f"Could not start the local wake process ({type(err).__name__})."
                 ) from err
             return dict(startup["report"])
+
+    def change_model(self, model, expected, run, needs_environment):
+        """Commit a preflighted model without stopping a bridge or a live turn."""
+        from . import wake, wake_transports
+
+        worker = self.worker
+        changed = "监听状态已变化，请重新检查 wake-status。"
+        with self._lock:
+            with self._state_lock:
+                listener = self._listener
+            if not listener or not listener.published or listener.run_id != run or listener.signature != expected:
+                raise client.BridgeError(changed)
+            config = dict(listener.config, model=model)
+            device.validate_wake(config)
+            wake.check_model_change(config, expected, listener.published)
+            # The preflight ran in another process. Check this worker's own
+            # provider access before changing anything. Never transfer a key.
+            try:
+                if config["agent"] == "codex":
+                    wake_transports._codex_route(config)
+                elif needs_environment:
+                    from . import dsh
+
+                    overlay, route, _ = dsh.settings(config)
+                    reference = dsh._selected_credential_reference(overlay, route)
+                    if not (reference and dsh.API_KEY_ENV.fullmatch(reference) and os.environ.get(reference, "").strip()):
+                        raise client.BridgeError("原监听无法使用当前 DSH 提供方的环境变量。已保留原模型。")
+            except wake_transports.WakeTransportError as exc:
+                raise client.BridgeError(str(exc)) from None
+            # publish() also takes the model lock before notifying the worker.
+            with listener.model_lock, worker.lock:
+                if (worker.stopping.is_set() or worker.revoked or listener.stopped()
+                        or listener.signature != expected or worker.wake_config != listener.config
+                        or listener.inflight is not None or not listener.published):
+                    raise client.BridgeError(changed)
+                prior, prior_probed = worker.wake_config, worker.probed
+                if listener.model_work_pending():
+                    raise client.BridgeError(wake.MODEL_CHANGE_BUSY)
+                wake.check_model_change(config, expected, listener.published)
+                previous = listener.published
+                worker.wake_config = config
+                worker.probed = config["agent"] == "dsh"
+                saved = False
+                try:
+                    if worker.recovery == "secure":
+                        device.save_profile(worker)
+                        saved = True
+                    listener.config = config
+                    listener.signature = client.archive_hash(config)
+                    result = listener.publish("waiting")
+                except (OSError, client.BridgeError):
+                    worker.wake_config, worker.probed = prior, prior_probed
+                    listener.config, listener.signature, listener.published = prior, expected, previous
+                    if saved:
+                        try:
+                            device.save_profile(worker)
+                        except (OSError, client.BridgeError):
+                            raise client.BridgeError(
+                                "当前仍使用原模型，但恢复配置未能回滚。请检查磁盘或目录权限，"
+                                "并在重启前重新配置点名唤醒。"
+                            ) from None
+                    raise client.BridgeError("无法保存模型选择，已保留原监听。") from None
+                with self._state_lock:
+                    self._signature = listener.signature
+                return result
 
     def stop(self, timeout=15):
         with self._lock:
@@ -1502,11 +1611,7 @@ def run(server, code, restore, persona_dir, ready, mcp_command, *,
     snapshot = pairing_snapshot(server, code)
     identity = {key: snapshot[key] for key in IDENTITY}
     home = Path.home()
-    root = (
-        home
-        / ".byoh-agents"
-        / client.archive_hash([server.origin, identity["agentId"]])
-    )
+    root = device.root_for_agent(server, identity["agentId"])
     exchange = root / "exchange"
     private_directory(root.parent)
     private_directory(root)

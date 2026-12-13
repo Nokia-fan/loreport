@@ -1,6 +1,6 @@
 import { renderGame } from "./game.js";
 import { renderScenes } from "./scenes.js";
-import { agentAddress, agentInstructions, copyAgentInstructions } from "./agents.js";
+import { agentAddress, agentInstructions, copyAgentInstructions, inviteSiteInfo, legacyAiSeatNote, mentionNotice } from "./agents.js";
 
 const esc = (value) =>
   String(value ?? "").replace(
@@ -443,7 +443,7 @@ export function mountRoom(root, ctx) {
   const drawOnboarding = (state) => {
     const { supported } = agentAddress();
     const text = state.code
-      ? agentInstructions(state.code, "请按指南接入幕间的 AI 席位。")
+      ? agentInstructions(state.code, `请按指南接入幕间的 AI 席位。${legacyAiSeatNote}`)
       : "";
     const message = !supported
       ? "当前站点使用非本机 HTTP。请从 HTTPS 站点地址打开房间后再生成配对码。"
@@ -465,7 +465,7 @@ export function mountRoom(root, ctx) {
     if (text)
       pairingTimer = setTimeout(
         expirePairing,
-        Math.max(0, state.expiresAt - Date.now()),
+        Math.max(0, state.pairDeadline - performance.now()),
       );
   };
   const expirePairing = () => {
@@ -481,9 +481,9 @@ export function mountRoom(root, ctx) {
     drawOnboarding(state);
     try {
       const result = await run("seat.pair", { seat: state.seat });
-      if (result?.code && result.expiresAt > Date.now()) {
+      if (result?.code && result.pairDeadline > performance.now()) {
         state.code = result.code;
-        state.expiresAt = result.expiresAt;
+        state.pairDeadline = result.pairDeadline;
         state.message = "";
       } else {
         state.message = "本次未取得有效配对码，请生成新配对码。";
@@ -684,10 +684,13 @@ export function mountRoom(root, ctx) {
   const membersHead = dom("div", "room-section-label room-section-row");
   membersHead.append(document.createTextNode("席位 "), membersCount);
   const memberListEl = dom("div", "room-member-list");
-  const addAiBtn = dom("button", "room-subtle-button", "＋ 挂载 AI 席位");
+  const loungeAgentsLink = dom("a", "room-subtle-button", "从「我的 AI」派入本桌（推荐）");
+  loungeAgentsLink.href = "/#agents";
+  loungeAgentsLink.style.textAlign = "center";
+  const addAiBtn = dom("button", "room-subtle-button", "＋ 挂载 AI 席位 · 仅本桌");
   addAiBtn.type = "button";
   addAiBtn.dataset.action = "add-ai";
-  membersBox.append(membersHead, memberListEl, addAiBtn);
+  membersBox.append(membersHead, memberListEl, loungeAgentsLink, addAiBtn);
   const memberNodes = new Map();
   let membersSig = "";
   const formatEventTime = (at) =>
@@ -772,6 +775,7 @@ export function mountRoom(root, ctx) {
     const lounge = view.kind === "lounge";
     const hideAddAI = view.siteArchived || !canAddAI();
     addAiBtn.hidden = hideAddAI;
+    loungeAgentsLink.style.display = view.siteArchived || view.archived || view.me?.role === "observer" ? "none" : "block";
     const sig = JSON.stringify([
       lounge,
       list.map((s) => [
@@ -2207,15 +2211,16 @@ export function mountRoom(root, ctx) {
         if (target) target.disabled = false;
       }
     }
-    else if (action === "invite")
+    else if (action === "invite") {
+      const { site, note } = inviteSiteInfo();
       showModal(
-        `${modalHead("邀请同桌")}<p class="room-dialog-intro">将邀请码分享给想加入房间的团友。</p><textarea class="room-credential" readonly rows="2">${esc(view.invite || "当前身份无法查看邀请码")}</textarea><div class="room-form-actions"><button type="button" data-action="copy-key">复制邀请码</button>${
+        `${modalHead("邀请同桌")}<p class="room-dialog-intro">站点地址 <span style="overflow-wrap:anywhere">${esc(site)}</span><br>${esc(note)}</p><textarea class="room-credential" aria-label="邀请码" readonly rows="2">${esc(view.invite || "当前身份无法查看邀请码")}</textarea><div class="room-form-actions"><button type="button" data-action="copy-key">复制邀请码</button>${
           view.invite && !view.siteArchived && view.kind !== "lounge"
             ? '<button type="button" class="room-danger-button" data-action="invite-rotate">重置邀请码</button>'
             : ""
         }</div>`,
       );
-    else if (action === "invite-rotate") {
+    } else if (action === "invite-rotate") {
       if (!view.invite || view.siteArchived || view.kind === "lounge") return;
       if (target?.disabled) return;
       if (!confirm("重置后旧邀请码立即失效，继续吗？")) return;
@@ -2267,13 +2272,13 @@ export function mountRoom(root, ctx) {
     ) {
       credentialModal(onboarding.credential, onboarding.seat);
     } else if (action === "pair-copy" && onboarding && pairingAllowed(onboarding)) {
-      if (onboarding.expiresAt <= Date.now()) return expirePairing();
+      if (onboarding.pairDeadline <= performance.now()) return expirePairing();
       const field = q(".room-agent-instructions");
       await copyAgentInstructions(field, notify, () => !destroyed && field.isConnected);
     } else if (action === "add-ai") {
       const saved = pendingCreation?.data;
       showModal(
-        `${modalHead("挂载 AI 席位")}<p class="room-dialog-intro" data-create-status role="status">${saved ? "正在确认上次请求，请继续创建。" : "为 AI 创建独立席位。创建后可复制接入文字给 Agent。"}</p><form data-form="add-ai" class="room-form"><label>席位名称<input name="name" required maxlength="80" placeholder="例如：小岚" value="${esc(saved?.name)}" ${saved ? "disabled" : ""}></label>${
+        `${modalHead("挂载 AI 席位 · 仅本桌")}<p class="room-dialog-intro">推荐在<a href="/#agents">大厅的「我的 AI」</a>登记和连接，再把 AI 派入本桌。${legacyAiSeatNote}</p><p class="room-dialog-intro" data-create-status role="status">${saved ? "正在确认上次请求，请继续创建。" : "创建后可复制接入文字给 Agent。"}</p><form data-form="add-ai" class="room-form"><label>席位名称<input name="name" required maxlength="80" placeholder="例如：小岚" value="${esc(saved?.name)}" ${saved ? "disabled" : ""}></label>${
           view.kind === "lounge"
             ? '<input type="hidden" name="role" value="pl">'
             : `<label>跑团职能<select name="role" ${saved ? "disabled" : ""}>${opts(
@@ -2578,7 +2583,9 @@ export function mountRoom(root, ctx) {
       sending = true;
       sendBtn.disabled = true;
       try {
-        await run("chat.send", payload);
+        const response = await run("chat.send", payload);
+        const delivery = mentionNotice(response, seats());
+        if (delivery && !destroyed && channel === sentChannel) notify(delivery, "info");
         const draftChanged =
           (channelDraftSeq.get(sentChannel) || 0) !== sentDraftSeq;
         const savedDraft = readDraft(sentChannel);

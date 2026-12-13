@@ -217,6 +217,7 @@ class WakeTransportTests(unittest.TestCase):
         self.assertEqual(len(requests), 1)
 
     def test_codex_starts_clean_process_and_preserves_structured_reply(self):
+        model = "kimi/k3[1m]"
         response = {
             "text": "我仔细听。",
             "intents": [{"op": "game.roll", "data": {"expression": "1d100"}}],
@@ -255,7 +256,7 @@ print(json.dumps({'type': 'turn.completed', 'usage': {}}))
             self.assertIn("read-only", command)
             self.assertIn("mcp_servers={}", command)
             self.assertIn('web_search="disabled"', command)
-            self.assertEqual(command[command.index("--model") + 1], "example-model")
+            self.assertEqual(command[command.index("--model") + 1], model)
             self.assertIn("shell_tool", command)
             self.assertIn("hooks", command)
             self.assertIn("plugins", command)
@@ -275,10 +276,12 @@ print(json.dumps({'type': 'turn.completed', 'usage': {}}))
             )
 
         with (
+            tempfile.TemporaryDirectory() as home,
             patch.dict(
                 os.environ,
                 {
                     "OPENAI_API_KEY": "API_SECRET",
+                    "CODEX_HOME": home,
                     "CODEX_THREAD_ID": "THREAD_SECRET",
                     "UNRELATED_SECRET": "1",
                 },
@@ -286,7 +289,7 @@ print(json.dumps({'type': 'turn.completed', 'usage': {}}))
             patch.object(wake, "_find_codex", return_value=sys.executable),
             patch.object(wake, "_run_process", side_effect=run_fake),
         ):
-            result = wake.dispatch({"agent": "codex", "model": "example-model"}, TURN)
+            result = wake.dispatch({"agent": "codex", "model": model}, TURN)
         self.assertEqual(result, response)
         self.assertFalse(workspace_paths[0].exists())
 
@@ -421,12 +424,196 @@ print(json.dumps({'type': 'turn.completed'}))
             return 1, b"", b"401 unauthorized SECRET"
 
         with (
+            patch.object(wake, "_read_codex_config", return_value={}),
             patch.object(wake, "_find_codex", return_value=sys.executable),
             patch.object(wake, "_run_process", side_effect=run_fake),
             self.assertRaisesRegex(wake.WakeTransportError, "登录已失效") as failure,
         ):
             wake.dispatch({"agent": "codex"}, TURN)
         self.assertNotIn("SECRET", str(failure.exception))
+
+    def test_codex_builtin_provider_uses_configured_model_or_cli_default(self):
+        cases = (
+            (None, None, None),
+            ("", None, None),
+            ('model = "chosen"\n', None, "chosen"),
+            ('model_provider = "openai"\nmodel = "chosen"\n', None, "chosen"),
+            ('model = "chosen"\n', "override", "override"),
+            ('model = "invalid model"\n', "override", "override"),
+        )
+
+        def run_fake(command, *args, **kwargs):
+            if command[2:4] == ["login", "status"]:
+                return 0, b"", b"Logged in"
+            self.assertIn("--ignore-user-config", command)
+            self.assertIn('model_provider="openai"', command)
+            self.assertNotIn("extra_env", kwargs)
+            reply = Path(command[command.index("--output-last-message") + 1])
+            reply.write_text('{"text":"{\\"text\\":\\"ok\\"}"}', encoding="utf-8")
+            return 0, b'{"type":"turn.completed"}\n', b""
+
+        for source, override, expected in cases:
+            with (
+                self.subTest(source=source, override=override),
+                tempfile.TemporaryDirectory() as home,
+                patch.dict(os.environ, {"CODEX_HOME": home}),
+                patch.object(wake, "_find_codex", return_value=sys.executable),
+                patch.object(wake, "_run_process", side_effect=run_fake) as cli,
+            ):
+                if source is not None:
+                    (Path(home) / "config.toml").write_text(source, encoding="utf-8")
+                config = {"agent": "codex", "model": override}
+                self.assertEqual(wake.dispatch(wake.preflight(config), TURN), {"text": "ok"})
+                self.assertEqual(cli.call_count, 2)
+                self.assertEqual(cli.call_args_list[0].args[0][2:], ["login", "status"])
+                command = cli.call_args.args[0]
+                if expected is None:
+                    self.assertNotIn("--model", command)
+                else:
+                    self.assertEqual(command[command.index("--model") + 1], expected)
+
+    def test_codex_unusable_config_fails_before_login_or_inference(self):
+        cases = (
+            (b'model = "unterminated\n', "config.toml"),
+            (b"x" * (128 * 1024 + 1), "128 KiB"),
+            (b'\xff', "config.toml"),
+            (b'model = "invalid model"\n', "--wake-model"),
+        )
+        with (
+            tempfile.TemporaryDirectory() as home,
+            patch.dict(os.environ, {"CODEX_HOME": home}),
+            patch.object(wake, "_find_codex", return_value=sys.executable),
+            patch.object(wake, "_run_process") as cli,
+        ):
+            config = {"agent": "codex"}
+            for source, message in cases:
+                with self.subTest(message=message, size=len(source)):
+                    (Path(home) / "config.toml").write_bytes(source)
+                    with self.assertRaisesRegex(wake.WakeTransportError, message):
+                        wake.preflight(config)
+                    with self.assertRaisesRegex(wake.WakeTransportError, message):
+                        wake.dispatch(config, TURN)
+                    cli.assert_not_called()
+
+    def test_custom_env_key_cannot_be_replaced_by_generic_cli_login(self):
+        with (
+            tempfile.TemporaryDirectory() as home,
+            patch.dict(os.environ, {"CODEX_HOME": home}),
+            patch.object(wake, "_find_codex", return_value=sys.executable),
+            patch.object(wake, "_run_process", return_value=(0, b"", b"Logged in")) as cli,
+        ):
+            (Path(home) / "config.toml").write_text(
+                'model = "local"\nmodel_provider = "fixture"\n'
+                '[model_providers.fixture]\nbase_url = "http://127.0.0.1:1/v1"\n'
+                'env_key = "BYOH_FAKE_MISSING_API_KEY"\n', encoding="utf-8",
+            )
+            config = {"agent": "codex"}
+            for value in (None, "", " "):
+                if value is None:
+                    os.environ.pop("BYOH_FAKE_MISSING_API_KEY", None)
+                else:
+                    os.environ["BYOH_FAKE_MISSING_API_KEY"] = value
+                with self.assertRaisesRegex(wake.WakeTransportError, "env_key"):
+                    wake.preflight(config)
+                with self.assertRaisesRegex(wake.WakeTransportError, "env_key"):
+                    wake.dispatch(config, TURN)
+            cli.assert_not_called()
+
+    def test_codex_custom_provider_inherits_model_and_honors_explicit_override(self):
+        def run_fake(command, *args, **kwargs):
+            self.assertIn("--ignore-user-config", command)
+            self.assertIn('model_provider="local_proxy"', command)
+            self.assertIn(
+                'model_providers.local_proxy.base_url="http://127.0.0.1:12345/v1"',
+                command,
+            )
+            self.assertIn("mcp_servers={}", command)
+            self.assertIn("read-only", command)
+            self.assertEqual(command[command.index("code_mode_host") - 1], "--disable")
+            self.assertEqual(kwargs["extra_env"], ("BYOH_TEST_CODEX_KEY",))
+            chosen = command[command.index("--model") + 1]
+            reply = Path(command[command.index("--output-last-message") + 1])
+            reply.write_text(
+                json.dumps({"text": json.dumps({"text": chosen})}), encoding="utf-8"
+            )
+            return 0, b'{"type":"turn.completed"}\n', b""
+
+        with (
+            tempfile.TemporaryDirectory() as home,
+            patch.dict(os.environ, {"CODEX_HOME": home, "BYOH_TEST_CODEX_KEY": "fake"}),
+            patch.object(wake, "_find_codex", return_value=sys.executable),
+            patch.object(wake, "_run_process", side_effect=run_fake) as cli,
+        ):
+            (Path(home) / "config.toml").write_text(
+                'model = "my-local-model"\n'
+                'model_provider = "local_proxy"\n'
+                '[model_providers.local_proxy]\n'
+                'base_url = "http://127.0.0.1:12345/v1"\n'
+                'wire_api = "responses"\n'
+                'env_key = "BYOH_TEST_CODEX_KEY"\n',
+                encoding="utf-8",
+            )
+            for override, expected in ((None, "my-local-model"), ("other/model", "other/model")):
+                with self.subTest(override=override):
+                    cli.reset_mock()
+                    config = {"agent": "codex"}
+                    if override is not None:
+                        config["model"] = override
+                    resolved = wake.preflight(config)
+                    cli.assert_not_called()
+                    self.assertEqual(wake.dispatch(resolved, TURN), {"text": expected})
+
+    def test_codex_custom_provider_without_usable_model_requires_override(self):
+        provider = (
+            'model_provider = "local_proxy"\n'
+            '[model_providers.local_proxy]\n'
+            'base_url = "http://127.0.0.1:12345/v1"\n'
+        )
+        with (
+            tempfile.TemporaryDirectory() as home,
+            patch.dict(os.environ, {"CODEX_HOME": home}),
+            patch.object(wake, "_find_codex", return_value=sys.executable),
+            patch.object(wake, "_run_process") as cli,
+        ):
+            for model in ("", "model = 123\n", 'model = "invalid model"\n'):
+                with self.subTest(model=model):
+                    (Path(home) / "config.toml").write_text(model + provider, encoding="utf-8")
+                    config = {"agent": "codex"}
+                    with self.assertRaisesRegex(wake.WakeTransportError, "--wake-model"):
+                        wake.preflight(config)
+                    with self.assertRaisesRegex(wake.WakeTransportError, "--wake-model"):
+                        wake.dispatch(config, TURN)
+                    explicit = dict(config, model="valid-model")
+                    self.assertEqual(
+                        wake.preflight(explicit), dict(explicit, executable=sys.executable)
+                    )
+                    cli.assert_not_called()
+
+    def test_codex_invalid_custom_provider_never_falls_back_to_openai(self):
+        invalid_configs = (
+            "model_provider = 123\n",
+            'model_provider = "missing_provider"\n',
+            (
+                'model_provider = "local_proxy"\n'
+                '[model_providers.local_proxy]\n'
+                'base_url = "http://example.invalid/v1"\n'
+            ),
+        )
+        with (
+            tempfile.TemporaryDirectory() as home,
+            patch.dict(os.environ, {"CODEX_HOME": home}),
+            patch.object(wake, "_find_codex", return_value=sys.executable),
+            patch.object(wake, "_run_process") as cli,
+        ):
+            config = {"agent": "codex", "model": "example-model"}
+            for invalid in invalid_configs:
+                with self.subTest(invalid=invalid):
+                    (Path(home) / "config.toml").write_text(invalid, encoding="utf-8")
+                    with self.assertRaisesRegex(wake.WakeTransportError, "提供方配置无效"):
+                        wake.preflight(config)
+                    with self.assertRaisesRegex(wake.WakeTransportError, "提供方配置无效"):
+                        wake.dispatch(config, TURN)
+                    cli.assert_not_called()
 
     def test_codex_discards_unexpected_host_tool_event(self):
         event = b'{"type":"item.started","item":{"type":"command_execution"}}'
@@ -511,6 +698,7 @@ print(json.dumps({'type': 'turn.completed'}))
 
     def test_codex_preflight_returns_resolved_binary_without_inference(self):
         with (
+            patch.object(wake, "_read_codex_config", return_value={}),
             patch.object(wake, "_find_codex", return_value=sys.executable),
             patch.object(
                 wake, "_run_process", return_value=(0, b"", b"Logged in")

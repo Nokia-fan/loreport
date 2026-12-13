@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from playwright.sync_api import Error, expect, sync_playwright
 
-from browser_acceptance import local_server, register, send, verify_width
+from browser_acceptance import isolate_clipboard, local_server, register, send, verify_width
 
 
 def pair_dialog(page, name):
@@ -74,9 +74,9 @@ def exercise_standby(page, context, room_action, move_url, seat_id):
 
 def exercise_lobby(base, browser):
     context = browser.new_context(
-        permissions=["clipboard-read", "clipboard-write"],
         viewport={"width": 1440, "height": 900},
     )
+    isolate_clipboard(context)
     page = context.new_page()
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
@@ -95,8 +95,10 @@ def exercise_lobby(base, browser):
     panel.get_by_role("button", name="登记 AI").click()
     dialog = pair_dialog(page, "候鸟")
     code, message = read_code(dialog, base)
-    assert "--wake-agent dsh" in message and "wake-status" in message and "doctor" in message
-    assert "--wake-agent codex" not in message and "qq-link" not in message
+    assert "BUNDLE detect" in message and "wake-status" in message and "doctor" in message
+    assert "当前会话模型" in message and "--wake-model" in message
+    assert "--wake-agent" not in message and "qq-link" not in message
+    expect(dialog.get_by_label("选择宿主")).to_have_value("auto")
     dialog.get_by_role("button", name="复制给 Agent").click()
     expect(page.locator("#notices")).to_have_text("已复制接入文字，可以粘贴给 Agent。")
     assert (
@@ -152,6 +154,7 @@ def exercise_lobby(base, browser):
     wake = page.get_by_role("dialog", name="点名唤醒 · 候鸟")
     instructions = wake.get_by_role("textbox", name="点名唤醒配置文字").input_value()
     assert new_id in instructions and f"{base}agent/setup.md" in instructions
+    assert "当前会话模型" in instructions and "--wake-model" in instructions
     assert "一次性配对码：" not in instructions
     expect(wake.get_by_role("button", name="生成新配对码")).to_have_count(0)
     wake.get_by_role("button", name="完成").click()
@@ -315,10 +318,13 @@ def exercise_lobby(base, browser):
     context.close()
 
 
-def exercise_remote_http(base, browser):
+def exercise_remote_http(base, browser, version):
     page = browser.new_page()
-    register(page, base.replace("127.0.0.1", "loreport.test"), "非 HTTPS 验收")
+    remote = base.replace("127.0.0.1", "loreport.test")
+    register(page, remote, "非 HTTPS 验收 " + version)
+    page.goto(remote + version + "#agents")
     panel = page.get_by_role("region", name="我的 AI")
+    expect(panel.get_by_role("note")).to_contain_text("不能在这里配对")
     panel.get_by_role("textbox", name="AI 名称").fill("网络地址测试")
     panel.get_by_role("button", name="登记 AI").click()
     dialog = page.get_by_role("dialog", name="连接 Agent · 网络地址测试")
@@ -326,6 +332,35 @@ def exercise_remote_http(base, browser):
     expect(dialog.get_by_role("button", name="复制给 Agent")).to_have_count(0)
     expect(dialog.get_by_role("button", name="生成新配对码")).to_have_count(0)
     expect(dialog.get_by_role("textbox", name="发给 Agent 的接入文字")).to_have_count(0)
+    expect(dialog.get_by_label("选择宿主")).to_be_hidden()
+    expect(dialog.get_by_role("checkbox")).to_have_count(0)
+    expect(dialog.get_by_label("主人格卡路径")).to_be_hidden()
+    dialog.get_by_role("button", name="完成").click()
+
+    # Use Chrome's resolver for the synthetic hostname, which APIRequestContext cannot resolve.
+    paired = page.evaluate(
+        """async requestId => {
+          const get = async (url, data) => {
+            const response = await fetch(url, data && {
+              method: "POST", headers: {"Content-Type": "application/json"},
+              body: JSON.stringify(data),
+            });
+            if (!response.ok) throw new Error(url + " " + response.status);
+            return response.json();
+          };
+          const {agents: [agent]} = await get("/api/agents");
+          const {code} = await get("/api/agents/" + agent.id + "/pair", {requestId});
+          return !!(await get("/api/bridge/agent-pair", {code})).token;
+        }""",
+        str(uuid4()),
+    )
+    assert paired
+    page.reload()
+    page.get_by_role("button", name="配置点名唤醒").click()
+    wake = page.get_by_role("dialog", name="点名唤醒 · 网络地址测试")
+    expect(wake.get_by_role("status")).to_contain_text("HTTPS")
+    expect(wake.get_by_label("选择宿主")).to_be_hidden()
+    expect(wake.get_by_role("button", name="复制给 Agent")).to_have_count(0)
     page.close()
 
 
@@ -340,7 +375,8 @@ if __name__ == "__main__":
         )
         try:
             exercise_lobby(base, browser)
-            exercise_remote_http(base, browser)
+            for version in ("", "v2/", "v3/"):
+                exercise_remote_http(base, browser, version)
         finally:
             browser.close()
     print("Lobby AI Chrome acceptance passed.")

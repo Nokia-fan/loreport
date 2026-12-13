@@ -84,6 +84,17 @@ class LocalPersonaTests(unittest.TestCase):
             "context": persona.enrich(self.context, self.exchange),
         }
 
+    @unittest.skipUnless(os.name == "nt", "Windows Explorer clipboard convention")
+    def test_windows_pasted_master_is_one_path_in_doctor_and_management(self):
+        card = self.folder / "青色 旅伴.md"
+        card.write_text("旅伴设定", encoding="utf-8")
+        for pasted in (f'"{card}"', f"  {card} ", f'  "{card}"   '):
+            self.assertTrue(persona.preflight(pasted)["loaded"])
+            self.assertTrue(persona.configure(self.exchange, pasted)["loaded"])
+            self.assertEqual(persona.enrich({}, self.exchange)["master_card"]["text"], "旅伴设定")
+        self.assertEqual(persona.pasted_card_path('"/tmp/quoted"'), '"/tmp/quoted"')
+        self.assertEqual(persona.pasted_card_path("  relative.md "), "  relative.md ")
+
     def test_single_tool_real_stdio_source_and_zipapp_and_revocation(self):
         def message(i, method, **params):
             return (

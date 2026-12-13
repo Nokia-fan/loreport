@@ -5,12 +5,13 @@ from uuid import uuid4
 
 from playwright.sync_api import expect, sync_playwright
 
-from browser_acceptance import local_server, register
+from browser_acceptance import isolate_clipboard, local_server, register
 import room_runtime
 
 
 def run(base, browser):
-    context = browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    context = browser.new_context()
+    isolate_clipboard(context)
     page = context.new_page()
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
@@ -103,6 +104,13 @@ def run(base, browser):
             dialog.get_by_label("选择宿主").select_option(host)
             text = field.input_value()
             assert expected in text and "--token-store memory" in text
+            if host in ("codex", "dsh"):
+                assert "当前会话模型" in text and "sessionModels" in text and "--wake-model" in text
+                assert "--from-current-session" in text
+            else:
+                assert "--wake-model" not in text and "--from-current-session" not in text
+            if host == "qq":
+                assert "QQ 会话原有的模型" in text and "当前会话模型" not in text
             if host != "qq":
                 assert "qq-link" not in text
             if host != "dsh":
@@ -239,11 +247,68 @@ def run(base, browser):
     context.close()
 
 
+def reconnect(base, browser, route, skew):
+    context = browser.new_context(viewport={"width": 375, "height": 812})
+    page = context.new_page()
+    page.add_init_script(f"{{ const now = Date.now; Date.now = () => now() + ({skew}); }}")
+    register(page, base, "重连" + (route or "classic"))
+
+    def open_lobby():
+        page.goto(base + route)
+        if route == "v2/":
+            page.get_by_test_id("lobby-tab-agents").click()
+        if route == "v3/":
+            page.get_by_role("link", name="我的 AI").click()
+
+    open_lobby()
+    page.get_by_label("AI 名称").fill("旅伴")
+    page.get_by_role("button", name="登记 AI").click()
+    dialog = page.get_by_role("dialog", name="连接 Agent · 旅伴")
+    field = dialog.get_by_label("发给 Agent 的接入文字")
+    expect(field).to_have_value(re.compile("BUNDLE detect"))
+    assert "当前会话模型" in field.input_value() and "sessionModels" in field.input_value()
+    code = re.search(r"一次性配对码：(a1_[A-Za-z0-9_-]+)", field.input_value()).group(1)
+    paired = context.request.post(base + "api/bridge/agent-pair", data={"code": code}).json()
+    headers = {"Authorization": "Bearer " + paired["token"]}
+    assignment = context.request.get(base + "api/bridge/agent-target", headers=headers).json()
+    for mode in ("secure", "memory"):
+        report = {
+            "generation": assignment["generation"],
+            "target": {k: assignment["target"][k] for k in ("room", "seat", "accessRevision")},
+            "bridge": {"state": "stopped", "recovery": mode},
+            "wake": {"host": "other", "capability": "manual", "verification": "unknown", "state": "stopped"},
+        }
+        assert context.request.post(
+            base + "api/bridge/agent-report", headers=headers, data=report
+        ).ok
+        open_lobby()
+        page.get_by_role("button", name="连接 Agent").click()
+        expect(field).to_have_value(re.compile("locate --server"))
+        text = field.input_value()
+        assert f"--agent-id {paired['agentId']}" in text and "请填写原设备" not in text
+        assert "此 AI 已连接" not in dialog.inner_text()
+        if mode == "secure":
+            assert "resume --exchange" in text and "一次性配对码：" not in text
+            assert "--from-current-session" not in text
+        else:
+            assert "一次性配对码：" in text and code not in text
+        dialog.get_by_role("button", name="完成").click()
+        page.get_by_role("button", name="配置点名唤醒").click()
+        wake = page.get_by_role("dialog", name="点名唤醒 · 旅伴")
+        expect(wake.get_by_label("选择宿主")).to_have_value("auto")
+        expect(wake.get_by_label("点名唤醒配置文字")).to_have_value(re.compile("--from-current-session"))
+        assert "不要停止原监听" in wake.get_by_label("点名唤醒配置文字").input_value()
+        wake.get_by_role("button", name="完成").click()
+    context.close()
+
+
 if __name__ == "__main__":
     with local_server() as base, sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel="chrome", headless=True)
         try:
             run(base, browser)
+            for route, skew in (("", 1), ("v2/", -1), ("v3/", 1)):
+                reconnect(base, browser, route, skew * 11 * 60 * 1000)
         finally:
             browser.close()
     print("Three lobby hosts and bridge report Chrome acceptance passed.")

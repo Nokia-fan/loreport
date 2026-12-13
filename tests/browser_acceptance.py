@@ -28,6 +28,30 @@ def local_server():
                 thread.join()
 
 
+def isolate_clipboard(context):
+    context.add_init_script(
+        """(() => {
+          let copied = "";
+          Object.defineProperty(navigator, "clipboard", {
+            configurable: true,
+            value: {
+              readText: async () => copied,
+              writeText: async (text) => { copied = String(text); },
+            },
+          });
+          const execCommand = document.execCommand.bind(document);
+          document.execCommand = (command, ...args) => {
+            if (command.toLowerCase() !== "copy") return execCommand(command, ...args);
+            const active = document.activeElement;
+            copied = typeof active?.selectionStart === "number"
+              ? active.value.slice(active.selectionStart, active.selectionEnd)
+              : String(window.getSelection());
+            return true;
+          };
+        })();"""
+    )
+
+
 def register(page, base, name):
     page.goto(base)
     page.get_by_role("tab", name="注册").click()

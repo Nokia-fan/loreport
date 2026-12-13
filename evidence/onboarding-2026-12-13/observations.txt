@@ -1,0 +1,129 @@
+2026-12-13 / Windows / 2264ea2 / 本机复测输出节选
+除文件名和分组标题外，保留测试进程的原始输出行。省略空行、临时路径和无关调用栈。模型服务均为本机模拟。
+
+[01 Codex 仅允许配置的本机模型，按默认命令接入 / strict.log]
+doctor {'masterCard': {'bound': True, 'loaded': True, 'documents': True}, 'ok': True, 'host': 'codex', 'capability': 'cold', 'verification': 'detected', 'coldVerified': False}
+paired ready
+model received /v1/responses gpt-6.3-astra persona: True trigger: True
+answer {'host': 'codex', 'capability': 'cold', 'verification': 'detected', 'state': 'retrying', 'reason': 'Codex CLI 推理失败（退出码 1）。'}
+status {'enabled': True, 'status': 'retrying', 'reason': 'Codex CLI 推理失败（退出码 1）。'}
+
+[01 Codex 显式指定同一个模型 / explicit.log]
+doctor {'masterCard': {'bound': True, 'loaded': True, 'documents': True}, 'ok': True, 'host': 'codex', 'capability': 'cold', 'verification': 'detected', 'coldVerified': False}
+paired ready
+model received /v1/responses my-local-model persona: True trigger: True
+answer published
+status {'enabled': True, 'status': 'delivered'}
+
+[02 DSH 列出路由和实际预检 / doctor.log]
+list 0 True model present True None
+doctor 1 False model present False DSH 推理请求失败：Internal error: turn failed: llm-pi-ai: no credential for provider route "fixture"; its profile res…
+
+[02 DSH 合成路由和读档 / dsh.log]
+new: one allowed tool, prelude, completed result and reply verified
+resume: one allowed tool, prelude, completed result and reply verified
+resume-missing: one allowed tool, prelude, failed result and reply verified
+PASS: isolated local HTTPS probe; temporary state removed
+
+[02 对照实验使用产品的环境筛选函数，单独保留测试 CA / dsh_env.log]
+isolated synthetic route only, variable forwarded? False
+HTTP requests received 0
+
+[03 六次派入新桌后的即时点名与对照 / timing.log]
+move 0 online at return False send(ms) 15 seen online(ms) 187 next-turn waiting True
+move 1 online at return False send(ms) 0 seen online(ms) 187 next-turn waiting True
+move 2 online at return False send(ms) 16 seen online(ms) 188 next-turn waiting True
+move 3 online at return False send(ms) 15 seen online(ms) 187 next-turn waiting True
+move 4 online at return False send(ms) 0 seen online(ms) 172 next-turn waiting True
+move 5 online at return False send(ms) 16 seen online(ms) 188 next-turn waiting True
+moved, missed, controls 6 6 6
+
+[04 跨房和场外发言，07 手动接单 / more.log]
+unsolicited True {'result': 'published', 'at': 1797137160041}
+while running re-pair 1 A local Agent worker is already using this exchange. Reuse its exchange, or stop it and retry the same code.
+reconnect ready True
+archived return lounge True
+unsolicited after archive True
+manual ready {'host': 'other', 'capability': 'manual', 'verification': 'unknown', 'state': 'disabled'}
+manual move dict_keys(['key', 'target', 'job', 'context']) @旅伴 编号7777
+reply {'queued': True}
+manual answer True
+
+[05 安全保存的离线设备 / offline.log]
+桥接：已停止 · 恢复：安全存储 · 最后见于 2026/12/13 12:52:32
+唤醒：已停止 · 宿主：其他 Agent · 能力：手动 · 未验证
+最近回复：未知
+dialog 此 AI 已连接。可在原设备上管理主人格卡；重新配对请点击生成新配对码。
+copy has resume False copy gives location False
+regenerated True
+resume without re-pair ready
+
+[05、07、08、09 三端仅内存模式，首组为经典版。offline click 的四项依次表示要求填卡、含新码、含 resume、含 --host other / matrix.log]
+ default dsh
+offline click 此 AI 已连接。可在原设备上管理主人格卡；重新配对请点击生成新配对码。 [True, False, False, False]
+ clock+11 本次未取得有效配对码，请生成新配对码。 True
+v2/ default dsh
+offline click 此 AI 已连接。可在原设备上管理主人格卡；重新配对请点击生成新配对码。 [True, False, False, False]
+v2/ clock+11 本次未取得有效配对码，请生成新配对码。 True
+v3/ default dsh
+offline click 此 AI 已连接。可在原设备上管理主人格卡；重新配对请点击生成新配对码。 [True, False, False, False]
+v3/ clock+11 本次未取得有效配对码，请生成新配对码。 True
+
+[06 本机代理，正常对照与主卡热更新 / ux.log]
+urllib.error.URLError: <urlopen error [WinError 10061] 由于目标计算机积极拒绝，无法连接。>
+收到蓝色编号7654
+收到蓝色编号7654
+收到黄色编号7655
+report {'result': 'published', 'at': 1797137095278}
+
+[07、12 旧房间席位与本机 HTTP / manual.log]
+HTTP init False exit 1 new_prompt False handover True
+HTTP init True exit 0 new_prompt True handover False
+package has local http? False
+legacy default ready none
+legacy manual job @房间新手 你好！
+legacy status Status is available for a lobby-paired Agent exchange.
+legacy stop 1
+
+[10、13 路径测试。依次使用带引号、末尾空格及原始路径 / more.log]
+doctor --master-card 1 请选择有效的本地文件路径。
+doctor --master-card 1 请选择有效的本地文件路径。
+doctor --master-card 0 ok
+UnicodeEncodeError: 'gbk' codec can't encode character '\U0001f431' in position 47: illegal multibyte sequence
+
+[11 两个独立站点与非回环来源 / site.log]
+invite URL? False
+second site 400
+first site True
+ non-loopback HTTP 当前站点使用非本机 HTTP。请用 HTTPS 地址打开大厅后再生成配对码。 copy count 0 identity count 1
+v2/ non-loopback HTTP 当前站点使用非本机 HTTP。请用 HTTPS 地址打开大厅后再生成配对码。 copy count 0 identity count 1
+v3/ non-loopback HTTP 当前站点使用非本机 HTTP。请用 HTTPS 地址打开大厅后再生成配对码。 copy count 0 identity count 1
+
+[14 Windows Python 3.14.7 / suite314.log]
+FAIL: test_bad_password_exits_3_and_leaves_no_session (test_cli.AuthTests.test_bad_password_exits_3_and_leaves_no_session)
+Ran 542 tests in 321.340s
+FAILED (failures=1, skipped=8)
+
+[上一主线版本升级 / upgrade.log]
+Ran 1 test in 7.915s
+OK
+
+[Chrome 脚本退出码 / uis.log]
+agent_onboarding_browser 0
+lobby_agents_browser 0
+hosts_browser 0
+persona_browser 0
+browser_acceptance 0
+v2_browser_acceptance 0
+v3_browser_acceptance 0
+rules_review_acceptance 0
+seat_map_review_acceptance 0
+frontend_render_acceptance 0
+v2_review_acceptance 0
+admin_browser_acceptance 0
+
+[QQ 适配层 Node 测试 / host.log]
+ℹ tests 22
+ℹ pass 22
+ℹ fail 0
+ℹ skipped 0

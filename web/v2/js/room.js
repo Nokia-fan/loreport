@@ -17,6 +17,7 @@ import {
 } from "./contract.js";
 import { createCombatPanel } from "./combat-panel.js";
 import { createDicePanel } from "./dice-panel.js";
+import { agentConnectionLabel, inviteSiteInfo, mentionNotice } from "/agents.js";
 import { clear, copyText, el, openModal, toast, uid } from "./dom.js";
 import { createIdleChatDock } from "./idle-chat.js";
 import { createScenesPanel } from "./scenes-panel.js";
@@ -151,7 +152,8 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
   function openInviteModal() {
     if (!currentView?.invite || currentView.siteArchived || currentView.kind === "lounge") return;
     let currentCode = currentView.invite;
-    const hintEl = el("div", { class: "field-hint" }, "将下方邀请码分享给团友，对方在大厅输入即可加入本房间。");
+    const { site, note } = inviteSiteInfo();
+    const hintEl = el("div", { class: "field-hint", role: "status" });
     const codeEl = el(
       "code",
       {
@@ -164,7 +166,9 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
     openModal({
       title: "邀请团友",
       buildBody: (body) => {
-        body.append(hintEl, codeEl);
+        body.append(el("p", { class: "field-hint" }, "站点地址 ",
+          el("span", { style: { overflowWrap: "anywhere" } }, site), el("br"), note,
+        ), codeEl, hintEl);
       },
       buildFooter: (footer, close) => {
         const rotateBtn = el("button", {
@@ -340,7 +344,10 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
               bringBtn.disabled = true;
               try {
                 const moved = await api.moveAgentRoom(agent.id, view.id, roleSel.value);
-                toast(`${moved.name || agent.name} 已派入本桌`, "ok");
+                const message = moved.online ? "可以点名" : moved.paired
+                  ? "等待连接本桌，在线后再点名"
+                  : "请先连接 Agent";
+                toast(`${moved.name || agent.name} 已派入本桌，${message}`, moved.online ? "ok" : "info");
                 if (poller) poller.poke();
                 close();
               } catch (err) {
@@ -361,7 +368,7 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
                   "div",
                   null,
                   el("strong", { style: { fontSize: "13px" } }, agent.name),
-                  el("div", { class: "field-hint" }, `${agent.online ? "在线" : agent.paired ? "离线" : "未连接"} · ${here ? "已在本桌" : resolveRoomName(agent.activeRoom)}`)
+                  el("div", { class: "field-hint" }, `${agentConnectionLabel(agent)} · ${here ? "已在本桌" : resolveRoomName(agent.activeRoom)}`)
                 ),
                 here
                   ? el("span", { class: "badge badge-ok" }, "已在本桌")
@@ -569,6 +576,8 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
                 renderLeftRail(currentView, true);
               }
               toast("私聊频道已创建", "ok");
+              const delivery = mentionNotice(res, currentView?.seats);
+              if (delivery) toast(delivery, "info", 6000);
               close();
             } catch (err) {
               toast(err.message || "创建私聊失败", "error");

@@ -5,6 +5,7 @@
  */
 
 import { api } from "./api.js";
+import { agentAddress, legacyAiSeatNote } from "/agents.js";
 import {
   ROLE_LABELS,
   RULESET_LIST,
@@ -164,6 +165,52 @@ export function createStudioPanel({ roomId, user, act, onBringAgent, manageAgent
     });
   }
 
+  async function pairLegacySeat(seat, btn) {
+    if (!agentAddress().supported) {
+      toast("请从 HTTPS 地址打开房间后生成配对码。也可使用已有的单房间接入凭证。", "warn");
+      return;
+    }
+    await runGuarded(btn, async () => {
+      try {
+        const { code, pairDeadline } = await act("seat.pair", { seat: seat.id });
+        if (!root.isConnected) return;
+        if (!code || !(pairDeadline > performance.now())) {
+          toast("本次未取得有效配对码，请重新签发。", "warn");
+          return;
+        }
+        const text = buildSetupInstructions(code, seat.name);
+        const status = el("div", { class: "banner-alert warn", role: "status" }, "配对码 10 分钟内有效，仅本次展示。");
+        const instructions = el("pre", { class: "copy-box" }, text);
+        const expire = () => {
+          instructions.textContent = "";
+          instructions.remove();
+          copy.remove();
+          status.textContent = "配对码已过期，请关闭后重新签发。";
+        };
+        const copy = el("button", {
+          type: "button",
+          class: "btn-primary",
+          onClick: async () => {
+            if (pairDeadline <= performance.now()) return expire();
+            const ok = await copyText(text);
+            toast(ok ? "已复制完整配对文案" : "未能自动复制，请手动选取接入文案", ok ? "ok" : "warn");
+          },
+        }, "复制接入文案");
+        const timer = setTimeout(expire, Math.max(0, pairDeadline - performance.now()));
+        openModal({
+          title: `签发一次性配对码 · ${seat.name}`,
+          buildBody: (body) => body.append(status, instructions),
+          buildFooter: (footer, close) => footer.append(copy, el("button", {
+            type: "button", class: "btn-ghost", onClick: close,
+          }, "关闭")),
+          onClose: () => clearTimeout(timer),
+        });
+      } catch (err) {
+        toast(err.message || "签发配对码失败", "error");
+      }
+    });
+  }
+
   function openAddAiSeatModal() {
     const view = currentView;
     const canAssignHost = Boolean(view && (view.owner === user?.id || view.me?.role === "kp"));
@@ -208,9 +255,17 @@ export function createStudioPanel({ roomId, user, act, onBringAgent, manageAgent
     }
 
     openModal({
-      title: "添加 AI 席位",
+      title: "添加 AI 席位 · 仅本桌",
       buildBody: (body) => {
         body.append(
+          el("p", { class: "field-hint" },
+            "推荐先在",
+            manageAgentHref
+              ? el("a", { href: manageAgentHref, target: "_blank", rel: "noopener" }, "大厅的「我的 AI」")
+              : "大厅的「我的 AI」",
+            "登记并连接，再带 AI 入桌。",
+            legacyAiSeatNote,
+          ),
           el("label", { class: "field" }, el("span", { class: "field-label" }, "AI 名称"), nameInput),
           el("label", { class: "field" }, el("span", { class: "field-label" }, "席位角色"), roleSel),
           el(
@@ -602,7 +657,7 @@ export function createStudioPanel({ roomId, user, act, onBringAgent, manageAgent
           "div",
           { style: { display: "flex", gap: "5px", flexWrap: "wrap" } },
           writable && view.me?.role !== "observer" && onBringAgent
-            ? el("button", { type: "button", class: "btn-xs btn-soft", onClick: onBringAgent }, "带 AI 入桌")
+            ? el("button", { type: "button", class: "btn-xs btn-primary", onClick: onBringAgent }, "带 AI 入桌")
             : null,
           writable && view.me?.role !== "observer"
             ? el("button", { type: "button", class: "btn-xs btn-soft", onClick: openAddAiSeatModal }, onBringAgent ? "+ 仅本桌 AI" : "+ 添加 AI")
@@ -618,7 +673,7 @@ export function createStudioPanel({ roomId, user, act, onBringAgent, manageAgent
       const emptyHint = isLounge
         ? "公共闲聊室的 AI 席位统一在大厅「我的 AI」中登记并派往「团友闲聊」。"
         : writable && view.me?.role !== "observer"
-          ? (onBringAgent ? "可以带上自己的 AI，也可以新建只在本桌使用的 AI 席位。" : "本房间暂无 AI 席位。点击右上角添加 AI 或在大厅「我的 AI」派遣入房。")
+          ? "推荐在大厅的「我的 AI」登记并连接，再带 AI 入桌。旧式席位仅用于本桌。"
           : "当前房间暂无 AI 席位。";
       aiCard.append(el("div", { class: "field-hint" }, emptyHint));
     } else {
@@ -663,34 +718,7 @@ export function createStudioPanel({ roomId, user, act, onBringAgent, manageAgent
                 ? el("button", {
                     type: "button",
                     class: "btn-xs",
-                    onClick: async () => {
-                      try {
-                        const res = await act("seat.pair", { seat: s.id });
-                        const text = buildSetupInstructions(res.code, s.name);
-                        openModal({
-                          title: `签发一次性配对码 · ${s.name}`,
-                          buildBody: (b) => b.append(
-                            el("div", { class: "banner-alert warn" }, "配对码 10 分钟内有效，仅本次展示。"),
-                            el("pre", { class: "copy-box" }, text)
-                          ),
-                          buildFooter: (f, close) => {
-                            f.append(
-                              el("button", {
-                                type: "button",
-                                class: "btn-primary",
-                                onClick: async () => {
-                                  await copyText(text);
-                                  toast("已复制完整配对文案", "ok");
-                                },
-                              }, "复制接入文案"),
-                              el("button", { type: "button", class: "btn-ghost", onClick: close }, "关闭")
-                            );
-                          },
-                        });
-                      } catch (err) {
-                        toast(err.message || "签发配对码失败", "error");
-                      }
-                    },
+                    onClick: (event) => pairLegacySeat(s, event.currentTarget),
                   }, "配对码")
                 : null,
               isAiAdmin && s.agentId

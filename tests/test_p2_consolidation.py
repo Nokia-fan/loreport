@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 from test_room import Player
 
-from bridge import client, device, portable, wake
+from bridge import client, device, dsh, portable, wake
 from server import make_server
 from storage import uid
 
@@ -187,6 +187,246 @@ class P2UnitTests(unittest.TestCase):
         self.assertIsNone(worker.wake_config)
         self.assertIsNone(worker.wake_host.status())
         self.assertFalse(wake.status(self.exchange)["enabled"])
+
+    def test_managed_model_switch_serializes_with_dispatch_and_secure_profile(self):
+        worker = self._make_worker()
+        worker.recovery = "secure"
+        host = worker.wake_host = portable.WakeHost(worker)
+        control = device.Control(worker)
+        cfg = dict(agent="codex", model="first", provider="openai", home=str(self.home))
+        with patch.object(worker, "schedule_report"):
+            self.addCleanup(host.stop)
+            control("wake-start", {"config": cfg})
+            state = wake.running(self.exchange)
+            args = dict(expected=state["config"], run=state["run"], model="second", needs_environment=False)
+            listener = host._listener
+            self.assertTrue(state["report"]["managed"])
+            for status in ("dispatching", "queued", "retrying"):
+                listener.publish(status)
+                with self.assertRaisesRegex(client.BridgeError, "处理任务"):
+                    control("wake-model", args)
+            listener.publish("delivered")
+            with patch.object(device, "save_profile", side_effect=OSError("disk full")):
+                with self.assertRaisesRegex(client.BridgeError, "无法保存"):
+                    control("wake-model", args)
+            with patch.object(listener, "publish", side_effect=OSError("status unavailable")):
+                with self.assertRaisesRegex(client.BridgeError, "已保留原监听"):
+                    control("wake-model", args)
+                self.assertEqual(client.load_json(self.agent_root / device.PROFILE)["metadata"]["wake"], cfg)
+                with patch.object(device, "save_profile", side_effect=(None, OSError("disk full"))):
+                    with self.assertRaisesRegex(client.BridgeError, "恢复配置未能回滚"):
+                        control("wake-model", args)
+            self.assertEqual(worker.wake_config, cfg)
+            self.assertEqual(wake.status(self.exchange)["model"], "first")
+            with self.assertRaisesRegex(client.BridgeError, "状态已变化"):
+                control("wake-model", dict(args, run="stale"))
+            report = control("wake-model", args)
+            self.assertEqual(report["model"], "second")
+            self.assertIs(host._listener, listener)
+            self.assertEqual(wake.running(self.exchange)["run"], state["run"])
+            self.assertEqual(listener.config, dict(cfg, model="second"))
+            self.assertEqual(worker.wake_config, listener.config)
+            stored = client.load_json(self.agent_root / device.PROFILE)["metadata"]
+            self.assertEqual(stored["wake"], listener.config)
+            self.assertNotIn("model", device.wake_summary(worker))
+            with self.assertRaisesRegex(client.BridgeError, "状态已变化"):
+                control("wake-model", dict(args, model="stale"))
+            self.assertEqual(host.start(worker.wake_config)["model"], "second")
+            host.stop()
+
+    def test_managed_dsh_checks_worker_environment_and_retains_its_game_scope(self):
+        worker = self._make_worker()
+        host = worker.wake_host = portable.WakeHost(worker)
+        control = device.Control(worker)
+        cfg = dict(agent="dsh", node=str(self.root / "node"), entry=str(self.root / "bin.js"),
+                   home=str(self.home), workspace=str(self.root), profile="acp",
+                   session=None, model="fixture/first")
+        reference = "BYOH_SYNTHETIC_ROUTE_API_KEY"
+        providers = {"fixture": {"apiKeyEnv": reference}}
+        overlay = [{"id": "llm-pi-ai", "config": {"providers": providers}}]
+        with (patch.object(worker, "schedule_report"),
+              patch.object(dsh, "listen", side_effect=lambda listener: listener.stop_event.wait(15)),
+              patch.object(dsh, "settings", return_value=(overlay, {"provider": "fixture"}, None)),
+              patch.dict(os.environ, {reference: ""})):
+            self.addCleanup(host.stop)
+            control("wake-start", {"config": cfg})
+            state = wake.running(self.exchange)
+            args = dict(expected=state["config"], run=state["run"], model="fixture/new", needs_environment=True)
+            with self.assertRaisesRegex(client.BridgeError, "环境变量"):
+                control("wake-model", args)
+            self.assertEqual(worker.wake_config, cfg)
+            os.environ[reference] = "synthetic-value"
+            with self.assertRaisesRegex(client.BridgeError, "同一设备"):
+                control("wake-model", dict(args, model="another/new"))
+            result = control("wake-model", args)
+            self.assertEqual(result["model"], "fixture/new")
+            self.assertEqual(worker.wake_config, dict(cfg, model="fixture/new"))
+            self.assertNotIn("synthetic-value", str(result))
+            host.stop()
+
+    def test_managed_model_switch_rejects_live_wake_work_hidden_by_waiting(self):
+        for agent, status in (("codex", "retrying"), ("dsh", "dispatching"), ("dsh", "queued")):
+            with self.subTest(agent=agent, status=status):
+                worker = self._make_worker()
+                host = worker.wake_host = portable.WakeHost(worker)
+                control = device.Control(worker)
+                config = (
+                    dict(agent="codex", model="first", provider="openai", home=str(self.home))
+                    if agent == "codex"
+                    else dict(
+                        agent="dsh", model="fixture/first", node=str(self.root / "node"),
+                        entry=str(self.root / "bin.js"), workspace=str(self.root),
+                        home=str(self.home), profile="acp", session=None,
+                    )
+                )
+                model = "second" if agent == "codex" else "fixture/second"
+                task = {
+                    "key": "a" * 64,
+                    "target": worker.status()["target"],
+                    "job": {"id": "job-1", "seat": "seat-1", "expires": time.time() + 60},
+                }
+
+                def idle(listener):
+                    listener.stop_event.wait(5)
+
+                with (patch.object(worker, "schedule_report"),
+                      patch.object(wake.Listener, "run", autospec=True, side_effect=idle),
+                      patch.object(dsh, "listen", side_effect=idle)):
+                    try:
+                        control("wake-start", {"config": config})
+                        listener = host._listener
+                        listener.mark(task, status, 1, next_at=time.time() + 3)
+                        listener.publish("waiting", reason="Could not verify the active turn.")
+                        args = dict(expected=listener.signature, run=listener.run_id,
+                                    model=model, needs_environment=False)
+                        with self.assertRaisesRegex(client.BridgeError, "处理任务"):
+                            control("wake-model", args)
+                        self.assertEqual(worker.wake_config, config)
+                        self.assertEqual(listener.config, config)
+
+                        host.stop()
+                        if status == "retrying":
+                            # Old listeners recorded failed jobs without an expiry.
+                            record = listener.records[task["key"]]
+                            record["status"] = "failed"
+                            del record["expires"]
+                            client.atomic_json(listener.directory / "jobs.json", listener.records)
+                        control("wake-start", {"config": config})
+                        listener = host._listener
+                        args.update(expected=listener.signature, run=listener.run_id)
+                        self.assertEqual(listener.published["status"], "waiting")
+                        self.assertEqual(listener.records[task["key"]]["status"], status)
+                        with self.assertRaisesRegex(client.BridgeError, "处理任务"):
+                            control("wake-model", args)
+                        self.assertEqual(worker.wake_config, config)
+                    finally:
+                        host.stop()
+
+    def test_managed_dsh_restart_only_retries_an_unsubmitted_active_dispatch(self):
+        for status in ("dispatching", "queued"):
+            with self.subTest(status=status):
+                worker = self._make_worker()
+                adapter = client.FileAdapter(self.root / ("room-" + status), strict_access=True)
+                worker.route, worker.ready, worker.needs_refresh = (None, adapter), True, False
+                worker.access_revision = adapter.access_revision = 0
+                job = {"id": "job-1", "seat": "seat-1", "channel": "ic", "wakeReason": "mention",
+                       "wakeBy": "human", "expires": time.time() + 60}
+                context = {"snapshot": {"id": "room-1", "accessRevision": 0}}
+                key = adapter.exchange_key(job)
+                adapter.sync_active([job])
+                client.atomic_json(adapter.root / (key + ".request.json"), {"job": job, "context": context})
+                task = dict(key=key, target=worker.status()["target"], job=job, context=context)
+                cfg = {"agent": "dsh", "model": "p/first"}
+                path = self.root / status
+                path.mkdir()
+                exchange = portable.LocalExchange(worker)
+                original = wake.Listener(exchange, cfg, path, on_publish=lambda _: None)
+                if status == "queued":
+                    task["job"] = dict(job, expires=time.time() - 1)
+                    adapter.pending_replies[key] = (job, {"text": "queued"})
+                    client.atomic_json(adapter.root / (key + ".response.json"), {"text": "queued"})
+                original.mark(task, status, 1)
+                stop = threading.Event()
+                listener = wake.Listener(exchange, cfg, path, on_publish=lambda _: None, stop_event=stop)
+                listener.retry_previous_failures()
+                listener.publish("waiting")
+                with (patch.object(worker, "verify_exchange", return_value=True),
+                      patch.object(dsh, "_wait", side_effect=lambda *args, **kw: stop.set()),
+                      patch.object(dsh, "play", return_value="published") as play):
+                    dsh.listen(listener)
+                if status == "dispatching":
+                    play.assert_called_once()
+                    self.assertEqual(listener.records[key]["attempts"], 2)
+                    self.assertEqual(listener.records[key]["status"], "published")
+                    self.assertFalse(listener.model_work_pending())
+                else:
+                    play.assert_not_called()
+                    self.assertTrue(listener.model_work_pending())
+                    adapter.receipts[key] = {"result": "published", "eventId": 33}
+                    listener.reconcile_model_work()
+                    self.assertFalse(listener.model_work_pending())
+
+    def test_managed_model_switch_recovers_after_retry_withdrawal_or_expiry(self):
+        worker = self._make_worker()
+        host = worker.wake_host = portable.WakeHost(worker)
+        control = device.Control(worker)
+        config = dict(agent="codex", model="first", provider="openai", home=str(self.home))
+        adapter = client.FileAdapter(self.root / "wake-room", strict_access=True)
+        adapter.access_revision = 0
+        job = {"id": "job-1", "seat": "seat-1", "channel": "ic", "wakeReason": "mention",
+               "wakeBy": "human", "expires": time.time() + 60}
+        context = {"snapshot": {"id": "room-1", "accessRevision": 0}}
+        old_key = "a" * 64
+        key = adapter.exchange_key(job)
+        adapter.sync_active([job])
+        client.atomic_json(adapter.root / (key + ".request.json"), {"job": job, "context": context})
+        worker.route = (None, adapter)
+        worker.ready = True
+        worker.access_revision = 0
+        worker.needs_refresh = False
+
+        def idle(listener):
+            listener.stop_event.wait(5)
+
+        # Stop the listener before restoring the report callback; otherwise its
+        # shutdown report can recreate the lock file during temporary cleanup.
+        self.enterContext(patch.object(worker, "schedule_report"))
+        self.addCleanup(host.stop)
+        with (patch.object(worker, "verify_exchange", return_value=True),
+              patch.object(wake.Listener, "run", autospec=True, side_effect=idle)):
+            control("wake-start", {"config": config})
+            listener = host._listener
+            args = dict(expected=listener.signature, run=listener.run_id,
+                        model="second", needs_environment=False)
+            task = dict(key=old_key, target=worker.status()["target"], job=job, context=context)
+            journal = listener.directory / "jobs.json"
+            with patch.object(client, "atomic_json", wraps=client.atomic_json) as write:
+                listener.fail(task, 1, "Invalid JSON")
+            self.assertEqual(sum(call.args[0] == journal for call in write.call_args_list), 1)
+            self.assertIn("hint", client.load_json(journal)[old_key])
+            listener.reconcile_model_work()
+            self.assertNotEqual(old_key, key)
+            self.assertEqual(listener.records[old_key]["status"], "retrying")
+            with self.assertRaisesRegex(client.BridgeError, "处理任务"):
+                control("wake-model", args)
+
+            # A fresh active manifest confirms the rotated job was withdrawn.
+            adapter.sync_active([])
+            listener.reconcile_model_work()
+            self.assertEqual(listener.records[old_key]["status"], "cancelled")
+            self.assertEqual(listener.published["status"], "waiting")
+
+            # Uncertain authority cannot retire an unexpired job; expiry can.
+            worker.ready = False
+            task = dict(task, job=dict(job, expires=time.time() + 1))
+            listener.fail(task, 1, "Synthetic inference failure")
+            listener.reconcile_model_work()
+            self.assertEqual(listener.records[old_key]["status"], "retrying")
+            with patch.object(wake.time, "time", return_value=task["job"]["expires"] + 1):
+                listener.reconcile_model_work()
+            self.assertEqual(listener.records[old_key]["status"], "cancelled")
+            self.assertEqual(listener.published["status"], "waiting")
+            self.assertEqual(control("wake-model", args)["model"], "second")
 
     def test_local_exchange_wait_change_wakes_immediately_on_notify_and_stop(self):
         worker = self._make_worker()

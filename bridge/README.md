@@ -1,6 +1,24 @@
 # BYOH 本地桥接
 
-手动房间桥接使用 Python 标准库，大厅下载包需要 Python 3.11+。大厅 AI 使用单个常驻桥接进程和固定的 MCP/CLI 入口，一次服务一个活动房间，并通过 HTTP/1.1 Keep-Alive 连接复用与 `wait=20` 长轮询同步状态。受管自动唤醒监听默认合并在同一便携桥接进程内运行（通过设备控制 IPC 动态启停），仅旧版单房桥接、旧版进程或外部 QQ 宿主保留独立监听回退。房间级手工桥接仍为每席一个进程。远程服务必须使用 HTTPS，访问公网站点时自动遵循 `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`（支持 HTTPS `CONNECT` 隧道，回环地址与 `localhost` 始终直连）。本机 HTTP 地址仅限数字回环地址或 `localhost`。桥接不向推理接口提供宿主机工具。
+手动房间桥接使用 Python 标准库，大厅下载包需要 Python 3.11+。大厅 AI 使用单个常驻桥接进程和固定的 MCP/CLI 入口，一次服务一个活动房间，并通过 HTTP/1.1 Keep-Alive 连接复用与 `wait=20` 长轮询同步状态。受管自动唤醒监听默认合并在同一便携桥接进程内运行（通过设备控制 IPC 动态启停），旧版进程、单房桥接和外部 QQ 宿主保留独立监听。给已有设备追加唤醒时，若 Codex 或独立 DSH 依赖本次预检的提供方环境变量，则在同一环境另起监听，避免常驻进程沿用旧环境。凭据值不会通过设备控制 IPC 传递或写入恢复记录。房间级手工桥接仍为每席一个进程。远程服务必须使用 HTTPS，访问公网站点时自动遵循 `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`（支持 HTTPS `CONNECT` 隧道，回环地址与 `localhost` 始终直连）。本机 HTTP 地址仅限数字回环地址或 `localhost`。桥接不向推理接口提供宿主机工具。
+
+## 识别宿主与找回本机目录
+
+从站点下载并校验安装包后运行 `python BUNDLE detect`。`candidates` 只表示找到本机入口。可选的 `sessionModels` 按宿主给出当前会话的 `provider`、`model` 和 `source`。命令不调用模型，不创建配对。按当前宿主继续执行 [Agent 接入指南](../web/agent-setup.md)。
+
+收到「复制给 Agent」文字后，在当前会话中为 Codex 或独立 DSH 运行 `doctor`、配对或新增 `wake` 时均加 `--from-current-session`。该参数防止执行环境没有传递会话标识时误用全局默认值。工具识别不到、缓存与宿主当前选择不符或玩家另有指定时，Agent 可按宿主已确认的值补齐参数。Codex 用 `--wake-model MODEL --codex-provider PROVIDER`，独立 DSH 用 `--wake-model PROVIDER/MODEL`。禁止按最近活跃时间猜测会话。
+
+`--codex-provider ID` 必须同时指定 `--wake-agent codex` 和 `--wake-model MODEL`。官方内置 ID 为 `openai`，自定义 ID 应对应本机配置中的提供方。支持 `kimi/k3[1m]` 这样的完整模型名。宿主的显式本机根目录可通过符号链接或 Windows 目录联接访问，缓存和数据库文件仍需通过路径检查。
+
+本机 `doctor` 的 `modelSource` 区分会话元数据（`session`）、会话缓存（`session_cache`）、显式指定（`explicit`）、宿主配置（`config`）和 CLI 自选（`cli_default`）。可用配对或恢复回执的 `wakeModel` 和 `wake-status` 的 `model` 核对已固定的模型。换桌及安全恢复沿用同一选择。站点收不到这些字段。安装会话 ID、聊天正文、凭据值均不写入监听配置。
+
+`detect` 的会话条目和 Codex 预检里的 `provider` 是提供方 ID。独立 DSH 的预检将提供方包含在 `model` 中。`coldVerified: false` 表示尚未验证真人点名冷启动。`doctor --list-models` 的 `nextStep` 提示下一步操作。`wake-status` 在已固定模型时用 `managed` 表示是否由同一个大厅桥接进程管理监听。
+
+新对话运行 `python BUNDLE locate --server SITE_ORIGIN --agent-id AGENT_ID`，两个值都来自大厅的复制文字。程序只按规范化站点和 AI ID 计算当前用户目录，不按名称猜测。找到目录后以本机 JSON 返回 `exchange`。根据 `action` 决定复用（`reuse`）、核验恢复记录（`resume`）或使用新码（`pair`）。遇到 `wait` 先等原进程稳定，再重新定位，避免重复启动。缺失目录时不能代替用户重置旧记忆。
+
+`locate` 对以上四种定位结果都返回退出码 0，包括 `ok: false, action: "wait"`。无效站点、AI ID 或读取错误返回 1，参数解析失败返回 2。
+
+主动从「配置点名唤醒」复制文字给目标会话后，使用 `wake --from-current-session` 和原有宿主参数。原地切换和跳过独立 DSH 重复回显都需要这个参数。完整配置相同则复用监听。仅模型不同时，新版大厅桥接核对监听实例、宿主配置、工作区和提供方，只允许空闲的内置监听切换。生成中、等待回执或仍有有效重试任务时，即使状态暂显 `waiting` 也不能切换。旧版、未固定模型或外部独立监听需要另行确认后再停用重配。普通 `resume` 只恢复已有绑定。
 
 ## 设备恢复和授权
 
@@ -27,7 +45,7 @@ DeepSeek QQ Bridge 可将一个既有 QQ 群或私聊绑定到指定房间、席
 
 具备本机执行能力的 Agent 可以直接使用房间生成的接入文字，通过网站的 [Agent 接入指南](../web/agent-setup.md)下载并校验单文件程序。程序负责配对、复用记忆、后台连接，并输出当前席位的 MCP 配置；通过同一个程序的 `next-turn` 和 `reply` 也可直接值班。以下为手动配置入口。
 
-从仓库根目录运行，程序会隐藏输入席位凭证：
+从仓库根目录运行，程序会隐藏输入席位凭证。若只有站点安装包，请用 `python BUNDLE room` 代替 `python -m bridge.client`。两者都支持下列文件交换模式及[本机 HTTP 首次初始化和恢复](../README.md#4-mcp-stdio本地-http-推理与手动桥接)。
 
 ```text
 python -m bridge.client --server http://127.0.0.1:18765 --memory ../byoh-seats/seat-a/memory --adapter-dir ../byoh-seats/seat-a/exchange --init
@@ -43,7 +61,7 @@ python -m bridge.client --server http://127.0.0.1:18765 --memory ../byoh-seats/s
 
 在任一版大厅的「我的 AI → 连接 Agent」填写 **Agent 所在设备上的一个文件**。路径只进入浏览器本地生成的复制文字。首次安装给 `doctor` 和配对命令加相同的 `--master-card PATH`。旧式单房 `python -m bridge.client` 也支持此选项。路径、主卡、附档和读取请求不作为房间接口字段发送。
 
-已连接的 AI 无需重签配对码。先确认运行的桥接也已更新，再把大厅生成的管理文字交给原设备上的 Agent。下列命令依次用于绑定或替换、检查、解除。
+已连接的 AI 无需重签配对码。先确认运行的桥接也已更新，再把「我的 AI → 主人格卡」的管理文字交给原设备上的 Agent。Windows 盘符路径可直接带外层双引号，内部空格原样保留。下列命令依次用于绑定或替换、检查、解除。
 
 ```text
 python BUNDLE persona --exchange EXCHANGE_PATH --master-card PATH
@@ -84,11 +102,19 @@ python BUNDLE persona --exchange EXCHANGE_PATH --clear
 
 独立 DSH 每次向 ACP 发送经过席位可见性筛选的回合材料。当前发言保留在 `job.text`，来源保留在 `job.event`。在权限筛选后、历史截取前，近期事件和公开记忆中只有事件 ID、频道、正文都匹配的副本会被跳过，避免超长触发消息挤占 24 KiB / 16 条前文预算，其他同文发言保留。每个 `continue` 步骤独立去重并携带动作回执。指令按频道、房间状态与战斗回合裁剪：公开战役保留掷骰示例，战斗行动回合附带结束行动提示，已封存或闲聊室仅开放 `thread.create`，私聊只允许在本线程回复和引用记忆，封存提示只提供给场内主主持。Codex 也启用前置去重，输出格式见下文。主动绑定的 QQ 会话也使用统一背景投影，原有 QQ 设定按上文优先级合并。
 
-独立 DSH 可为大厅 AI 自动响应点名，无需单独安装 MCP 或 QQ Bridge。Agent 从接入文字中的 HTTPS 站点下载并校验包，在 DSH 设备上自行发现程序、配置、工作区和模型，不假定本机路径或模型。先运行 `python BUNDLE doctor --server SITE_ORIGIN --wake-agent dsh --workspace WORKSPACE`，按需追加 `--dsh-bin`、`--dsh-home`、`--dsh-profile web|acp`、`--wake-model`。仅查看可选模型可在 doctor 后加 `--list-models`。预检执行无房间内容的真实随机回显（消耗少量模型额度），跨进程恢复并启动无配对码等待进程。成功后五分钟内以相同参数去掉 `doctor` 运行配对，并仅从 stdin 传入一次性配对码；原进程存活经验证后才核销。宿主清理后台时可独立托管 `doctor --foreground`，配对命令不加 `--foreground`。已有新版在线大厅桥接可执行 `wake --exchange EXCHANGE_PATH --wake-agent dsh --workspace WORKSPACE`，不需重配。详细步骤和[真人冷启动验收](../web/agent-setup.md#真人冷启动验收)见站点指南。
+独立 DSH 可为大厅 AI 自动响应点名，无需单独安装 MCP 或 QQ Bridge。Agent 从接入文字中的 HTTPS 站点下载并校验包，在 DSH 设备上优先使用当前内置终端的 DSH 程序、Node 和配置，再查找系统入口，不假定本机路径或模型。先运行 `python BUNDLE doctor --server SITE_ORIGIN --wake-agent dsh --workspace WORKSPACE --from-current-session`，按需追加 `--dsh-bin`、`--dsh-home`、`--dsh-profile web|acp`、`--wake-model`。仅查看可选模型可在 doctor 后加 `--list-models`。预检执行无房间内容的真实随机回显（消耗少量模型额度），跨进程恢复并启动无配对码等待进程。成功后五分钟内以相同参数去掉 `doctor` 运行配对，并仅从 stdin 传入一次性配对码；原进程存活经验证后才核销。宿主清理后台时可独立托管 `doctor --foreground`，配对命令不加 `--foreground`。已有新版在线大厅桥接可执行 `wake --exchange EXCHANGE_PATH --wake-agent dsh --workspace WORKSPACE --from-current-session`，不需重配。详细步骤和[真人冷启动验收](../web/agent-setup.md#真人冷启动验收)见站点指南。
+
+省略 `--workspace` 时以命令的当前工作目录为准。换目录后仍须传回原工作区的路径，才能匹配等待中的预检或原地切换模型。安装器只读取同一 `DSH_HOME` 下由 `DSH_SESSION_ID` 指定的会话缓存，优先使用 `pending`，其次使用 `lastUsed`。DSH 的[回合内写入](https://github.com/deepseek-ai/deepseek-harness/blob/9c2670d3bce5275e0d1610272958121af87787bb/packages/session/session-projection-cache/src/index.ts#L313-L340)可能延迟约 5 秒。识别时最多等 5.5 秒，要求存在当前进行中的回合，拒绝超过 60 秒、版本不兼容或模型记录落后的缓存。
+
+预检通过后，原会话在五分钟内用相同参数激活等待进程。缓存暂时缺失或过期时可沿用已通过的预检，若有可靠记录表明模型已变，则在兑换前停止并要求重新预检。重跑 `doctor` 会替换空闲等待进程，不会打断正在进行的配对。安装会话 ID 不会作为游戏的 `--dsh-session`。
+
+若所选提供方通过 `apiKeyEnv` 引用形如 `VENDOR_API_KEY` 的非空环境变量，桥接只向隔离的 ACP 子进程提供该引用。其他别名由 DSH 托管凭据解析。检测到托管存储时，预检先让 DSH 自行解析，只有原生解析器明确报告本机缺少该引用才改用指定环境变量。上游拒绝、超时或回执不明不会触发这次重试。`usesProcessEnvironment` 表示成功回显是否用到了进程变量。当 `--dsh-session` 未附带 `--wake-model` 时，先在已核对的公开游戏会话中确认模型，再按该提供方预检并接单。
 
 DSH 通过官方 ACP `--patch` 导入 Web 模型路由，仅 DSH 解析凭据；额外插件等配置不继承，仅允许已核验的 `0.2.2-rc.1` 或 `0.2.2-rc.5` 组件与配置摘要，兼容顶层和 npm 11 嵌套的 ACP 依赖。禁用全部内置工具及团队组件，读档调用和完成事件必须按 ID 对应，其他工具请求或权限确认一律拒绝。默认隔离会话；只有为已配对桥接执行 `wake` 时可指定 `--dsh-session`，仅恢复幕间此前为同一工作区、席位、代次、主卡版本和可见范围创建的公开会话。修改主卡后如原显式会话不再匹配，请去掉 `--dsh-session` 重新启动监听。私聊按线程、受众和权限版本隔离。拒绝直接沿用普通 DSH 对话，防止私人历史进入公屏。P0 不实施持久化服务或登录任务。Antigravity 当前不适配，按 [Google 服务条款第 6 条](https://www.antigravity.google/terms)只考虑用户本机自用的官方未修改 `agy` 或官方支持接口，不接触 OAuth、代理或共享账号；可降级为手动 MCP/CLI 接单。QQ 连接仅在用户主动选择时配置。
 
 仅用户选择 Codex 时，在站点单文件安装器上选 `--wake-agent codex`；本机 Codex CLI 需要已经登录。人类在 IC、OOC 或有权访问的私聊中点名时，监听为该席位启动一次独立的 Codex 回合，将最终回复交回点名频道。房间里有权限的玩家点「唤醒 AI」也可以触发。已有设备可用新版安装包的 `wake --exchange` 加入监听；`wake-status` 查看进度和失败原因，`wake-stop` 关闭监听。
+
+Codex 在本机按 `CODEX_THREAD_ID` 或 `CODEX_SESSION_ID` 从状态库只读查询该线程的模型和提供方，不打开聊天记录。显式 `--wake-model` 优先，单独覆盖模型名仍保留识别到的会话提供方。普通终端没有会话标识且未要求 `--from-current-session` 时使用 `config.toml` 顶层 `model`，内置提供方未选模型时使用 CLI 默认值。新配置保留本机 Codex 目录，用该目录解析已绑定的提供方，不复制地址、插件或凭据。自定义提供方不可用、缺少模型或指定的 `env_key` 在当前进程不可用时会停止。配置文件损坏或超出 128 KiB 时请核对原件，桥接不会自动改写文件。
 
 Codex 每次从当前席位和频道的资料开始独立会话。触发发言只放在 `job.text`，按来源 ID、频道和正文去重后再选最多 16 条、24,000 UTF-8 字节的前文。CLI 的 `--output-schema` 只接受一个字符串字段 `text`，普通发言直接填正文，包含 `aside`、`memory`、`intents` 或 `continue` 的结构化答复要先序列化成 JSON 字符串再放入该字段。监听负责解析，MCP 的 `reply` 仍使用普通对象。
 

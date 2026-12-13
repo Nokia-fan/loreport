@@ -108,6 +108,47 @@ class DeviceTests(unittest.TestCase):
         self.assertEqual(self.action("stop")["status"], "stopped")
         self.assertFalse(self.action("forget")["running"])
 
+    def test_locate_from_fresh_conversation_separates_same_names_and_sites(self):
+        def locate(agent, origin=self.site.origin):
+            return self.cli("locate", "--server", origin, "--agent-id", agent)
+
+        aid = self.agent["id"]
+        other = self.user.api("/api/agents", {"name": "Harbor", "requestId": uid()})
+        self.assertEqual(locate(aid), {"ok": True, "found": False, "action": "pair"})
+        self.assertFalse(self.exchange.exists())
+        self.exchange.mkdir(parents=True)
+        with client.directory_lock(self.exchange.parent):
+            busy = locate(aid)
+            self.assertEqual(busy["action"], "wait")
+            self.assertNotIn("exchange", busy)
+        self.start()
+        active = locate(aid)
+        self.assertEqual(active["action"], "reuse")
+        self.assertEqual(Path(active["exchange"]), self.exchange)
+        self.assertTrue(active["running"])
+        self.assertFalse(locate(other["id"])["found"])
+        self.assertFalse(locate(aid, "https://example.invalid")["found"])
+        for origin, bad_id in ((self.site.origin + "/other", aid), (self.site.origin, "Harbor")):
+            self.cli("locate", "--server", origin, "--agent-id", bad_id, success=False)
+        self.action("stop")
+        inactive = locate(aid)
+        self.assertEqual(inactive["action"], "pair")
+        self.assertFalse(inactive["running"])
+
+    def test_detect_only_lists_local_candidates_without_executing_or_pairing(self):
+        folder = self.site.home / "programs"
+        folder.mkdir()
+        cli = folder / ("codex.exe" if os.name == "nt" else "codex")
+        cli.write_text("not an executable program", encoding="utf-8")
+        cli.chmod(0o700)
+        self.site.env.update(PATH=str(folder), APPDATA=str(folder), LOCALAPPDATA=str(folder),
+                             CODEX_HOME=str(folder), CODEX_THREAD_ID="", CODEX_SESSION_ID="")
+        self.assertEqual(self.cli("detect"), {
+            "ok": True, "candidates": ["codex"], "coldVerified": False,
+        })
+        self.assertFalse(self.exchange.exists())
+        self.assertTrue(self.item()["pairingPending"])
+
     def test_manual_antigravity_probe_no_credentials_and_actual_keyed_reply(self):
         for flag in ("--host", "--wake-agent"):
             info = self.cli("doctor", "--server", self.site.origin, flag, "antigravity")
@@ -174,6 +215,8 @@ class DeviceTests(unittest.TestCase):
         raw = {
             "agent": "dsh",
             "enabled": True,
+            "model": "private/selection",
+            "managed": True,
             "status": "queued",
             "reason": "private",
             "lastReply": {"text": "secret"},
@@ -329,6 +372,10 @@ class DeviceTests(unittest.TestCase):
         client.atomic_json(memories[0], memo)
         proc.kill()
         proc.wait(8)
+        self.assertEqual(
+            self.cli("locate", "--server", self.site.origin, "--agent-id", self.agent["id"])["action"],
+            "resume",
+        )
         token = vault.Store(self.exchange.parent).load()
         self.assertTrue(token and token.startswith("at1_"))
         profile = client.load_json(self.exchange.parent / device.PROFILE)

@@ -1,4 +1,5 @@
 import { getRulesetMeta, getSeatStatusMeta, hasPerm, ROLE_LABELS } from "/v2/js/contract.js";
+import { inviteSiteInfo } from "/agents.js";
 import { el, glyph, action, sheet, copyText, model, toast } from "./ui.js";
 import { bringAgent } from "./companions.js";
 
@@ -6,12 +7,14 @@ function invitation(code, { act, onRotated } = {}) {
   let currentCode = code;
   const { dialog, area } = sheet("邀请团友");
   const value = el("code", { class: "invite-value" }, currentCode);
-  const note = el("p", { role: "status" }, "让团友在大厅点「凭码加入」，输入下方邀请码。");
+  const { site, note } = inviteSiteInfo();
+  const status = el("p", { role: "status", hidden: true });
   const copyBtn = action(
     "复制邀请码",
     async () => {
       const ok = await copyText(currentCode);
-      note.textContent = ok ? "已复制，请把邀请码发给团友。" : "未能自动复制，选中上方邀请码即可手动复制。";
+      status.hidden = false;
+      status.textContent = ok ? "已复制邀请码。" : "未能自动复制，选中上方邀请码即可手动复制。";
     },
     "solid",
     "copy",
@@ -31,7 +34,8 @@ function invitation(code, { act, onRotated } = {}) {
             value.textContent = currentCode;
             onRotated?.(currentCode);
           }
-          note.textContent = "邀请码已重置，旧邀请码已立即失效。";
+          status.hidden = false;
+          status.textContent = "邀请码已重置，旧邀请码已立即失效。";
           toast("邀请码已重置", "ok");
         } catch (err) {
           toast(err.message || "重置邀请码失败", "error");
@@ -44,7 +48,7 @@ function invitation(code, { act, onRotated } = {}) {
     );
     controls.push(rotateBtn);
   }
-  area.append(note, value, ...controls);
+  area.append(el("p", null, `站点地址 ${site}`, el("br"), note), value, status, ...controls);
   dialog.showModal();
 }
 

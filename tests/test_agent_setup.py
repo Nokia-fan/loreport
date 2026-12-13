@@ -198,6 +198,34 @@ class AgentSetupTests(unittest.TestCase):
             )
         )
 
+    def test_zipapp_room_http_first_install_and_restart(self):
+        from http.server import ThreadingHTTPServer
+        from test_bridge_live import ModelHandler
+
+        memory = self.home / "http seat" / "memory"
+        credential = self.action("seat.key", {"seat": self.seat})["credential"]
+        with ThreadingHTTPServer(("127.0.0.1", 0), ModelHandler) as model:
+            thread = threading.Thread(target=model.serve_forever, daemon=True)
+            thread.start()
+            try:
+                args = [
+                    "room", "--server", self.origin, "--memory", str(memory),
+                    "--http-endpoint", f"http://127.0.0.1:{model.server_port}/v1/chat/completions",
+                    "--model", "test", "--credential-stdin", "--once",
+                ]
+                created = self.cli(*args, "--init", stdin=credential + "\nNEW\nNEW\n")
+                self.assertEqual(created.returncode, 0, created.stderr)
+                self.assertIn("Type NEW again", created.stdout)
+                self.action("chat.send", {"text": "test", "mentions": [self.seat]})
+                resumed = self.cli(*args, stdin=credential + "\n")
+                self.assertEqual(resumed.returncode, 0, resumed.stderr)
+                self.assertNotIn("Type NEW", resumed.stdout)
+                events = self.player.api(self.room_path)["events"]
+                self.assertEqual([e["text"] for e in events if e.get("seat") == self.seat], ["本机模型的回复"])
+            finally:
+                model.shutdown()
+                thread.join(5)
+
     def test_migrate_existing_manual_seat_with_a_shared_persona(self):
         memory = self.home / "old memory"
         shared = self.home / "original shared persona"
