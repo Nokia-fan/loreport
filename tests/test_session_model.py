@@ -6,9 +6,11 @@ import io
 import json
 import os
 from pathlib import Path
+import queue
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -160,13 +162,101 @@ class SessionModelTests(unittest.TestCase):
         os.environ.update(DSH_SHELL="1", DSH_SESSION_ID=THREAD, DSH_PROFILE="acp", DSH_BIN=str(entry))
         self.enterContext(patch.object(dsh.shutil, "which", return_value=sys.executable))
         self.path = self.home / "storages" / "session_projcache" / "sessions" / (THREAD + ".json")
-        self.path.parent.mkdir(parents=True)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         self.selection = {"pending": {"provider": "first", "model": "org/selected"},
                           "lastUsed": {"provider": "second", "model": "previous"}}
         self.rows = {"modelSelection": {"ver": 3, "seq": 12, "val": self.selection},
+                     "turnBoundary": {"ver": 2, "seq": 12, "val": {"openTurnStartSeq": 8}},
                      "title": {"seq": 12, "val": "private installation note"}}
         self.checkpoint = {"version": 7, "record": {"rows": self.rows}}
         client.atomic_json(self.path, self.checkpoint)
+
+    def test_dsh_alias_resolves_only_the_trusted_home(self):
+        self.setup_dsh()
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        alias = parent / "home-alias"
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(self.home), str(alias))
+            self.addCleanup(alias.rmdir)
+        else:
+            alias.symlink_to(self.home, target_is_directory=True)
+        with patch.dict(os.environ, DSH_HOME=str(alias)):
+            self.assertEqual(self.select("dsh", "--from-current-session")["model"], "first/org/selected")
+            self.assertIsNone(dsh.session_model(parent))
+            # A linked subdirectory is outside the explicitly trusted root.
+            cache = self.home / "storages"
+            outside = self.home / "saved-storage"
+            cache.rename(outside)
+            if os.name == "nt":
+                _winapi.CreateJunction(str(outside), str(cache))
+                self.addCleanup(cache.rmdir)
+            else:
+                cache.symlink_to(outside, target_is_directory=True)
+            self.assertIsNone(dsh.session_model(alias))
+
+    def test_dsh_home_tilde_and_node_alias_use_the_same_route(self):
+        self.setup_dsh()
+        other = self.home / "profiles" / "web"
+        other.mkdir(parents=True)
+        (other / "cordis.patch.yml").touch()
+        node = self.home / ("node.exe" if os.name == "nt" else "node")
+        node.touch()
+        with patch.dict(os.environ, HOME=str(self.home.parent), USERPROFILE=str(self.home.parent),
+                        DSH_HOME="~/" + self.home.name,
+                        DSH_NODE_EXECUTABLE=str(other / ".." / ".." / node.name)):
+            config = self.select("dsh", "--from-current-session")
+            self.assertEqual(config["profile"], "acp")
+            self.assertEqual(config["node"], str(node))
+            with patch.dict(os.environ, DSH_NODE_EXECUTABLE="", DSH_HOME=str(self.home)):
+                with patch.object(dsh.shutil, "which", return_value=str(other / ".." / ".." / node.name)):
+                    self.assertEqual(self.select("dsh"), config)
+
+    def test_dsh_context_suffix_in_session_cli_and_acp_catalog(self):
+        self.setup_dsh()
+        selected = "kimi/k3[1m]"
+        self.selection["pending"]["model"] = selected
+        client.atomic_json(self.path, self.checkpoint)
+        config = self.select("dsh", "--from-current-session")
+        self.assertEqual(config["model"], "first/" + selected)
+        self.assertEqual(self.select("dsh", "--wake-model", config["model"]), config)
+        value = json.dumps(["first", selected])
+        options = {"category": "model", "currentValue": value, "options": [{"value": value}]}
+        self.assertEqual(dsh.model_options({"configOptions": [options]})[0], config["model"])
+        options["currentValue"] = json.dumps(["first/kimi", "k3[1m]"])
+        with self.assertRaises(dsh.Error):
+            dsh.model_options({"configOptions": [options]})
+        for bad in ("first/k3[1m", "first/k3[?]", "first/../path", "first/bad model", "first/k3[*]"):
+            with self.subTest(bad=bad), self.assertRaises(dsh.Error):
+                self.select("dsh", "--wake-model", bad)
+
+    def test_dsh_waits_for_live_turn_after_empty_stale_or_recent_finished_turn(self):
+        self.setup_dsh()
+        for mode in ("new", "stale", "finished", "partial", "incomplete-json"):
+            with self.subTest(mode=mode):
+                prior = json.loads(json.dumps(self.checkpoint))
+                row = prior["record"]["rows"]
+                row["turnBoundary"]["val"]["openTurnStartSeq"] = None
+                row["modelSelection"]["val"]["pending"] = None
+                if mode == "new":
+                    row["modelSelection"]["seq"] = -1
+                if mode == "partial":
+                    row.clear()
+                client.atomic_json(self.path, prior)
+                if mode == "incomplete-json":
+                    self.path.write_text("{", encoding="utf-8")
+                if mode == "stale":
+                    os.utime(self.path, (1, 1))
+                with patch.object(dsh.time, "sleep", side_effect=lambda _: client.atomic_json(
+                    self.path, self.checkpoint
+                )) as flush:
+                    self.assertEqual(self.select("dsh")["model"], "first/org/selected")
+                flush.assert_called_once()
+        self.rows["turnBoundary"]["val"]["openTurnStartSeq"] = None
+        client.atomic_json(self.path, self.checkpoint)
+        with patch.object(dsh.time, "monotonic", side_effect=[0, 7]):
+            with self.assertRaisesRegex(client.BridgeError, "无法确认"):
+                self.select("dsh", "--from-current-session")
 
     def test_dsh_cache_uses_current_choice_not_source_session_or_codex(self):
         self.setup_dsh()
@@ -286,6 +376,94 @@ class SessionModelTests(unittest.TestCase):
             self.assertEqual(activate.call_args.args[:2], (stage[0], "activate"))
             read.assert_called_once()
 
+    @contextlib.contextmanager
+    def live_doctor(self):
+        self.setup_dsh()
+        flags = ["--server", "http://127.0.0.1:1", "--wake-agent", "dsh", "--from-current-session"]
+        reports, workers, paired = queue.Queue(), [], []
+
+        def start():
+            thread = threading.Thread(
+                target=agent_setup.main, args=(["doctor", "--foreground", *flags],), daemon=True
+            )
+            thread.start()
+            workers.append(thread)
+            return reports.get(timeout=5)
+
+        def bridge(_server, _code, _memory, _persona, ready, config, **_kwargs):
+            paired.append(config["model"])
+            ready({"ok": True})
+            return 0
+
+        def probe(config):
+            return {"model": config["model"], "verification": "probed"}
+
+        with (
+            patch.object(Path, "home", return_value=self.home),
+            patch.object(agent_setup.signal, "signal"),
+            patch.object(dsh, "settings", return_value={}),
+            patch.object(dsh, "preflight", side_effect=probe),
+            patch.object(agent_setup, "emit", side_effect=reports.put),
+            patch.object(agent_setup, "run_bridge", side_effect=bridge),
+            patch.object(agent_setup, "read_code", return_value="a1_" + "x" * 43),
+        ):
+            try:
+                self.assertEqual(start()["status"], "awaiting_pair")
+                yield start, flags, paired, reports
+            finally:
+                for route in (self.home / ".byoh-agents").glob("probe-*/portable.json"):
+                    with contextlib.suppress(ValueError):
+                        agent_setup.portable.ipc_connection(route.parent, "activate", {"code": "a1_" + "x" * 43},
+                                                            reply_timeout=3)
+                for thread in workers:
+                    thread.join(4)
+                    self.assertFalse(thread.is_alive())
+
+    def test_same_shell_can_rerun_doctor_and_replace_the_waiting_model(self):
+        with self.live_doctor() as (start, flags, paired, _):
+            self.assertEqual(start().get("model"), "first/org/selected")
+            self.selection["pending"] = {"provider": "second", "model": "updated"}
+            client.atomic_json(self.path, self.checkpoint)
+            self.assertEqual(start().get("model"), "second/updated")
+            self.assertEqual(agent_setup.main(flags), 0)
+            self.assertEqual(paired, ["second/updated"])
+
+    def test_pair_never_redeems_against_a_detectably_changed_selection(self):
+        for opened in (True, False):
+            with self.subTest(opened=opened), self.live_doctor() as (_, flags, paired, reports):
+                self.selection["pending"] = {"provider": "second", "model": "updated"}
+                for row in self.rows.values():
+                    row["seq"] = 31
+                if not opened:
+                    self.rows["turnBoundary"]["val"]["openTurnStartSeq"] = None
+                client.atomic_json(self.path, self.checkpoint)
+                with patch.object(dsh, "CHECKPOINT_WAIT", 0):
+                    self.assertEqual(agent_setup.main(flags), 1)
+                self.assertIn("重新预检", reports.get(timeout=3)["error"])
+                self.assertEqual(paired, [])
+
+    def test_repeated_doctor_never_replaces_an_active_redemption(self):
+        with self.live_doctor() as (_, flags, _, reports):
+            entered, release = threading.Event(), threading.Event()
+
+            def bridge(_server, _code, _memory, _persona, ready, _config, **_kwargs):
+                entered.set()
+                release.wait(5)
+                ready({"ok": True})
+                return 0
+
+            with patch.object(agent_setup, "run_bridge", side_effect=bridge):
+                activation = threading.Thread(target=agent_setup.main, args=(flags,), daemon=True)
+                activation.start()
+                try:
+                    self.assertTrue(entered.wait(3))
+                    self.assertEqual(agent_setup.main(["doctor", "--foreground", *flags]), 1)
+                    self.assertIn("已有配对正在进行", reports.get(timeout=3)["error"])
+                finally:
+                    release.set()
+                    activation.join(5)
+                self.assertTrue(reports.get(timeout=3)["ok"])
+
     def test_dsh_skips_unrelated_stale_or_partial_checkpoints(self):
         self.setup_dsh()
         self.assertIsNone(dsh.session_model(self.home.parent))
@@ -303,7 +481,8 @@ class SessionModelTests(unittest.TestCase):
         client.atomic_json(self.path, self.checkpoint)
         self.assertIsNone(dsh.session_model(self.home))
         self.path.write_text("not valid JSON", encoding="utf-8")
-        self.assertIn("--wake-model", self.doctor("--wake-agent", "dsh", expected=1)["error"])
+        with patch.object(dsh, "CHECKPOINT_WAIT", 0):
+            self.assertIn("--wake-model", self.doctor("--wake-agent", "dsh", expected=1)["error"])
         with patch.dict(os.environ, DSH_SHELL=""):
             self.assertIsNone(self.select("dsh")["model"])
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import queue
 import secrets
@@ -37,6 +38,11 @@ TERMINAL = {
 }
 # A queued DSH reply is still waiting for the server's acknowledgement.
 MODEL_CHANGE_STATES = (TERMINAL - {"queued"}) | {"waiting"}
+MODEL_WORK_STATES = {"dispatching", "retrying", "queued"}
+MODEL_CHANGE_BUSY = "监听正在处理任务，请等回帖完成后重试。已保留原模型。"
+# Old journals omitted the job expiry. Give them at most one job lifetime
+# to synchronize when the local bridge cannot yet report its active jobs.
+LEGACY_JOB_LIFETIME = 600
 
 
 class BridgeStopped(client.BridgeError):
@@ -443,7 +449,7 @@ def check_model_change(config, previous, report):
             ))):
         raise client.BridgeError("只能在同一设备、宿主配置和提供方内切换模型。已保留原监听。")
     if report.get("status") not in MODEL_CHANGE_STATES:
-        raise client.BridgeError("监听正在处理任务，请等回帖完成后重试。已保留原模型。")
+        raise client.BridgeError(MODEL_CHANGE_BUSY)
 
 
 class Listener:
@@ -496,42 +502,105 @@ class Listener:
         return public
 
     def mark(
-        self, turn, status, attempts, *, next_at=0, supersede=(), recoveries=None
+        self, turn, status, attempts, *, next_at=0, supersede=(), recoveries=None, hint=None
     ):
-        key = turn["key"]
-        existing = self.records.get(key)
-        if recoveries is None:
-            recoveries = existing.get("recoveries", 0) if existing else 0
-        for old_key in supersede:
-            if old_key in self.records and old_key != key:
-                self.records[old_key]["status"] = "superseded"
-                self.records[old_key]["next_at"] = 0
-        self.records.pop(key, None)
-        self.records[key] = {
-            "scope": scope(turn),
-            "job": job_identity(turn),
-            "status": status,
-            "attempts": attempts,
-            "next_at": next_at,
-            "session": _session_id(self.exchange),
-            "recoveries": recoveries,
-        }
-        if len(self.records) > MAX_RECORDS:
-            del self.records[next(iter(self.records))]
-        self._marks += 1
-        client.atomic_json(self.directory / "jobs.json", self.records)
+        with self.model_lock:
+            key = turn["key"]
+            existing = self.records.get(key)
+            if recoveries is None:
+                recoveries = existing.get("recoveries", 0) if existing else 0
+            for old_key in supersede:
+                if old_key in self.records and old_key != key:
+                    self.records[old_key]["status"] = "superseded"
+                    self.records[old_key]["next_at"] = 0
+            self.records.pop(key, None)
+            self.records[key] = {
+                "scope": scope(turn),
+                "job": job_identity(turn),
+                "status": status,
+                "attempts": attempts,
+                "next_at": next_at,
+                "session": _session_id(self.exchange),
+                "recoveries": recoveries,
+            }
+            expires = turn["job"].get("expires")
+            if type(expires) in (int, float) and -math.inf < expires < math.inf:
+                self.records[key]["expires"] = expires
+            if hint:
+                self.records[key]["hint"] = hint
+            if len(self.records) > MAX_RECORDS:
+                del self.records[next(iter(self.records))]
+            self._marks += 1
+            client.atomic_json(self.directory / "jobs.json", self.records)
 
     def retry_previous_failures(self):
-        limit = len(RETRY_DELAYS) + 1
-        failed = [
-            record
-            for record in self.records.values()
-            if record["status"] == "failed" and record.get("recoveries", 0) <= limit
-        ]
-        if failed:
-            for record in failed:
-                record.update(status="retrying", attempts=0, next_at=0)
-            client.atomic_json(self.directory / "jobs.json", self.records)
+        with self.model_lock:
+            limit = len(RETRY_DELAYS) + 1
+            deadline = time.time() + LEGACY_JOB_LIFETIME
+            changed = False
+            for record in self.records.values():
+                if record["status"] == "failed" and record.get("recoveries", 0) <= limit:
+                    record.update(status="retrying", attempts=0, next_at=0)
+                    changed = True
+                if (self.on_publish is not None and record["status"] in MODEL_WORK_STATES
+                        and "expires" not in record):
+                    record["expires"] = deadline
+                    changed = True
+            if changed:
+                client.atomic_json(self.directory / "jobs.json", self.records)
+
+    def model_work_pending(self):
+        """Include journal transitions between mark and publish."""
+        with self.model_lock:
+            return any(
+                record["status"] in MODEL_WORK_STATES for record in self.records.values()
+            )
+
+    def reconcile_model_work(self):
+        """Retire withdrawn or expired journal entries when the listener is idle."""
+        if self.on_publish is None or not self.config.get("model"):
+            return
+        with self.model_lock:
+            records = {
+                key: record for key, record in self.records.items()
+                if record["status"] in MODEL_WORK_STATES
+            }
+            if not records:
+                return
+            now = time.time()
+            live = self.exchange.live_model_work()
+            updated = {}
+            for key, record in records.items():
+                expired = record.get("expires", math.inf) <= now
+                withdrawn = False
+                if live is not None:
+                    pending, queued = live
+                    # A live outbox still owns the reply even after the
+                    # generation deadline. Never infer it again.
+                    if key in queued:
+                        continue
+                    # Across worker restarts the same scoped job gets a fresh key.
+                    identity = record.get("scope"), record.get("job")
+                    withdrawn = identity not in pending
+                    if (not expired and not withdrawn and self.config["agent"] == "dsh"
+                            and record["status"] == "dispatching"):
+                        # A prior listener stopped before submitting. Reuse the
+                        # bounded attempt count; poll will verify the exact turn.
+                        updated[key] = dict(record, status="retrying", next_at=0)
+                if expired or withdrawn:
+                    updated[key] = dict(record, status="cancelled", next_at=0)
+            if not updated:
+                return
+            records = self.records | updated
+            client.atomic_json(self.directory / "jobs.json", records)
+            self.records = records
+            self._marks += 1
+            if self.published and not self.model_work_pending():
+                retrying_reply = self.last_reply and self.last_reply["result"] == "retrying"
+                if retrying_reply:
+                    self.last_reply = None
+                if retrying_reply or self.published["status"] in MODEL_WORK_STATES:
+                    self.publish("waiting", reason="The previous turn was withdrawn or expired.")
 
     def stopped(self):
         if self.stop_event is not None and self.stop_event.is_set():
@@ -630,17 +699,14 @@ class Listener:
             pass
 
     def fail(self, turn, attempts, reason, *, stage=None):
-        hint = self._retry_hint_for(reason)
         if attempts <= len(RETRY_DELAYS):
             self.mark(
                 turn,
                 "retrying",
                 attempts,
                 next_at=time.time() + RETRY_DELAYS[attempts - 1],
+                hint=self._retry_hint_for(reason),
             )
-            if hint and turn["key"] in self.records:
-                self.records[turn["key"]]["hint"] = hint
-                client.atomic_json(self.directory / "jobs.json", self.records)
             self.publish("retrying", attempts=attempts, reason=reason)
         else:
             self.mark(turn, "failed", attempts)
@@ -723,6 +789,7 @@ class Listener:
         return attempts, recoveries, superseded
 
     def begin(self):
+        self.reconcile_model_work()
         now = time.time()
         skip = [
             key

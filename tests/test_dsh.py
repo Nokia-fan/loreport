@@ -1,6 +1,8 @@
 """Offline ACP protocol and disposable-site integration checks. No user account."""
 
+import contextlib
 import json
+import os
 import secrets
 import subprocess
 import tempfile
@@ -358,6 +360,7 @@ class NativeProtocolTests(unittest.TestCase):
         }
         for provider, reference, expected in (
             ("selected", "SELECTED_API_KEY", {"SELECTED_API_KEY": "selected-key"}),
+            ("selected", "EMPTY_API_KEY", {}),
             (None, "SELECTED_API_KEY", {}),
             ("built-in", "SELECTED_API_KEY", {}),
             ("selected", "MISSING_API_KEY", {}),
@@ -374,6 +377,7 @@ class NativeProtocolTests(unittest.TestCase):
                 patch.object(dsh, "settings") as settings,
                 patch.object(dsh.subprocess, "Popen") as spawn,
             ):
+                os.environ["EMPTY_API_KEY"] = "   "
                 providers = {
                     "selected": {"apiKeyEnv": reference},
                     "unrelated": {"apiKeyEnv": "UNRELATED_API_KEY"},
@@ -435,6 +439,47 @@ class NativeProtocolTests(unittest.TestCase):
             with self.assertRaises(dsh.Error):
                 dsh.preflight(cfg, root)
             cls.assert_not_called()
+
+    def test_explicit_game_session_resolves_its_actual_route_before_preflight_and_play(self):
+        turn = {
+            "key": "a" * 64,
+            "target": {"room": "one", "seat": "s", "generation": 1},
+            "job": {"seat": "s", "channel": "ic", "id": "one", "expires": time.time() + 60,
+                    "event": {"channel": "ic", "knowers": "public"}},
+            "context": {"snapshot": {"id": "one", "accessRevision": 2}},
+        }
+        with tempfile.TemporaryDirectory() as tmp, patch.object(dsh, "ACP") as acp:
+            root = Path(tmp)
+            config = dict(workspace=tmp, home=tmp, session="existing", model=None, profile="acp")
+            binding, _, identity, _ = dsh.bind_session(config, root, turn)
+            client.atomic_json(binding / "session.json", {"id": "existing", "public": True, "scope": identity})
+            chosen = "bound/kimi/k3[1m]"
+            launches = []
+
+            def peer(cfg, *_args, **kwargs):
+                launches.append((cfg["model"], kwargs))
+                session = Mock()
+                session.open.return_value = (chosen, [chosen])
+                session.sid = "existing"
+                session.credential_provider = "bound" if cfg["model"] == chosen else None
+                session.prompt.side_effect = lambda text, *a, **kw: (
+                    text.split()[-1] if text.startswith("Reply with exactly") else '{"text":"ok"}'
+                )
+                return contextlib.nullcontext(session)
+
+            acp.side_effect = peer
+            result = dsh.preflight(config, root)
+            self.assertEqual([item[0] for item in launches], [None, chosen, chosen])
+            self.assertTrue(result["usesProcessEnvironment"])
+            self.assertEqual(result["model"], chosen)
+            launches.clear()
+            listener = Mock(config=config, directory=root)
+            listener.stopped.return_value = False
+            listener.exchange.poll.return_value = turn
+            listener.exchange.receipt.return_value = {"result": "published", "eventId": 1}
+            self.assertEqual(dsh.play(listener, turn), "published")
+            self.assertEqual([item[0] for item in launches], [None, chosen])
+            self.assertIsNone(config["model"])
 
     def test_lost_commit_reconciles_same_identity_and_never_guesses_publication(self):
         with tempfile.TemporaryDirectory() as tmp:

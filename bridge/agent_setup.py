@@ -389,7 +389,7 @@ def get_wake_config(args, *, activating=False):
                 # Activation locates the exact, still-live preflight. Its
                 # selected model survives delayed or expired checkpoints.
                 return config
-            current = dsh.session_model(config["home"])
+            current = dsh.session_model(config["home"], wait=True)
             if current:
                 config["model"] = current["provider"] + "/" + current["model"]
             elif not getattr(args, "list_models", False):
@@ -734,6 +734,15 @@ def dsh_stage(server, config, args, doctor, argv):
             ) from None
         emit(result)
         return 0 if result.get("ok") else 1
+    if doctor == "doctor" and (stage / portable.ROUTE).is_file():
+        # A rerun may replace an idle five-minute probe, never a pairing that
+        # is already redeeming a code. Never kill a process by its reported PID.
+        try:
+            portable.ipc_connection(stage, "cancel", {}, reply_timeout=3)
+        except portable.ExchangeOffline:
+            pass  # A stale descriptor is harmless. The directory lock is authoritative.
+        except ValueError as exc:
+            raise client.BridgeError("已有配对正在进行或旧预检无法撤销，请先检查连接状态。") from exc
     source = ("explicit" if getattr(args, "wake_model", None) is not None else
               "session_cache" if config.get("model") else "config")
     if doctor == "doctor" and not args.foreground:
@@ -760,7 +769,15 @@ def dsh_stage(server, config, args, doctor, argv):
     sent = threading.Event()
 
     def receive(name, data):
-        nonlocal active
+        nonlocal active, closed
+        if name == "cancel" and data == {}:
+            with state_lock:
+                if active or closed:
+                    raise ValueError("已有配对正在进行或预检已结束。")
+                closed = True
+                sent.clear()
+                incoming.put((None, None, None))
+            return {"ok": True, "status": "cancelled"}
         if (
             name != "activate"
             or not isinstance(data, dict)
@@ -786,7 +803,7 @@ def dsh_stage(server, config, args, doctor, argv):
             raise ValueError("配对结果未知，请先检查大厅。") from None
 
     with contextlib.ExitStack() as stack:
-        stack.enter_context(client.directory_lock(stage))
+        stack.enter_context(client.directory_lock(stage, wait=3))
         fingerprint = client.archive_hash(dsh.settings(config))
         report = dsh.preflight(config)
         if args.master_card is not None:
@@ -823,6 +840,9 @@ def dsh_stage(server, config, args, doctor, argv):
                                 closed = True
                                 return 0
 
+                if code is None:
+                    sent.wait(2)
+                    return 0
                 paired_ok = [False]
                 replied = [False]
 
@@ -842,7 +862,15 @@ def dsh_stage(server, config, args, doctor, argv):
                     reply_once(result)
 
                 try:
-                    if not Path(
+                    current = None
+                    if caller:
+                        current = dsh.session_model(config["home"], wait=True)
+                        # A finished, fresh turn cannot choose a new model, but
+                        # it can contradict the route a prior doctor selected.
+                        if current is None:
+                            current = dsh.session_model(config["home"])
+                    changed = current and current["provider"] + "/" + current["model"] != config["model"]
+                    if changed or not Path(
                         config["workspace"]
                     ).is_dir() or fingerprint != client.archive_hash(dsh.settings(config)):
                         with state_lock:
@@ -851,7 +879,7 @@ def dsh_stage(server, config, args, doctor, argv):
                         reply_once(
                             {
                                 "ok": False,
-                                "error": "DSH 工作区或模型配置已变化，请重新预检。",
+                                "error": "DSH 当前会话模型、工作区或配置已变化，请重新预检。未使用配对码。",
                             }
                         )
                         if not timed_out.is_set():
@@ -990,7 +1018,7 @@ def local_info(command, argv):
             pass
         else:
             candidates.append("dsh")
-            if current := dsh.session_model(config["home"]):
+            if current := dsh.session_model(config["home"], wait=True):
                 models["dsh"] = dict(current, source="session_cache")
         report = {"ok": True, "candidates": candidates, "coldVerified": False}
         if models:

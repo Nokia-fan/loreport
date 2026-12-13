@@ -138,6 +138,18 @@ CHILD_ENV = frozenset(
         "NO_PROXY",
     }
 )
+RESERVED_CREDENTIAL_ENV = frozenset(
+    {
+        "BASHOPTS", "CLASSPATH", "COMSPEC", "DOTNET_STARTUP_HOOKS", "ENV", "GCONV_PATH", "IFS",
+        "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "KSH_ENV", "LIBPATH", "LOCPATH",
+        "NODE_EXTRA_CA_CERTS", "NODE_OPTIONS", "NODE_PATH", "OPENSSL_CONF", "OPENSSL_MODULES",
+        "PATHEXT", "PERL5LIB", "PERL5OPT", "PROMPT_COMMAND", "PSMODULEPATH",
+        "PYTHONBREAKPOINT", "PYTHONEXECUTABLE", "PYTHONHOME", "PYTHONINSPECT",
+        "PYTHONPATH", "PYTHONPLATLIBDIR", "PYTHONSTARTUP", "PYTHONUSERBASE", "PYTHONWARNINGS",
+        "RUBYLIB", "RUBYOPT", "SHELLOPTS", "SHLIB_PATH", "SSLKEYLOGFILE", "ZDOTDIR", "_JAVA_OPTIONS",
+        "CODEX_SQLITE_HOME", "CODEX_THREAD_ID", "CODEX_SESSION_ID",
+    }
+)
 PRIVATE_KEYS = frozenset(
     {
         "authorization",
@@ -241,8 +253,7 @@ def validate_config(config):
         raise WakeTransportError("Codex 会话提供方无效。")
     home = config.get("home")
     if "home" in config and (
-        not isinstance(home, str) or "\0" in home or not Path(home).is_absolute()
-        or Path(home).drive.startswith("\\")
+        not isinstance(home, str) or "\0" in home or not _absolute_local_codex_path(Path(home))
     ):
         raise WakeTransportError("Codex 配置目录须为本机绝对路径。")
 
@@ -1006,9 +1017,26 @@ def _prompt(turn, *, omit_trigger=False, public_only=False, detail=False):
     return _encode(prompt)
 
 
+def _valid_codex_credential_key(key):
+    if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", key):
+        return False
+    upper = key.upper()
+    return (
+        upper not in CHILD_ENV
+        and upper not in RESERVED_CREDENTIAL_ENV
+        and not upper.startswith(("BASH_", "LD_", "DYLD_"))
+    )
+
+
 def _child_env(extra_keys=()):
-    allowed = CHILD_ENV | {k.upper() for k in extra_keys if isinstance(k, str) and k}
-    return {key: value for key, value in os.environ.items() if key.upper() in allowed}
+    credentials = {
+        key.upper() if os.name == "nt" else key
+        for key in extra_keys if _valid_codex_credential_key(key)
+    }
+    return {
+        key: value for key, value in os.environ.items()
+        if key.upper() in CHILD_ENV or key in credentials
+    }
 
 
 def _find_node_exe(hint_dir):
@@ -1083,8 +1111,13 @@ def _codex_argv(path):
 
 
 def _valid_codex_model(model):
-    return isinstance(model, str) and bool(
-        re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}", model)
+    return (
+        isinstance(model, str)
+        and len(model) <= 128
+        and bool(re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_.:/-]*(?:\[[A-Za-z0-9][A-Za-z0-9_-]*\])?", model
+        ))
+        and all(part not in ("", ".", "..") for part in model.partition("[")[0].split("/"))
     )
 
 
@@ -1092,8 +1125,29 @@ def _valid_codex_provider(provider):
     return isinstance(provider, str) and bool(re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", provider))
 
 
+def _absolute_local_codex_path(path):
+    return path.is_absolute() and not path.anchor.startswith(("\\", "//"))
+
+
+def _resolve_codex_root(path):
+    invalid = "Codex 配置和会话目录须为本机绝对路径。"
+    if not _absolute_local_codex_path(path):
+        raise WakeTransportError(invalid)
+    try:
+        root = path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        raise WakeTransportError(invalid) from None
+    if not _absolute_local_codex_path(root):
+        raise WakeTransportError(invalid)
+    return root
+
+
 def codex_home():
-    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().absolute()
+    try:
+        home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().absolute()
+    except RuntimeError:
+        raise WakeTransportError("无法展开 Codex 配置目录。") from None
+    return _resolve_codex_root(home)
 
 
 def codex_session_model():
@@ -1109,13 +1163,22 @@ def codex_session_model():
         return None
     try:
         home = codex_home()
-        settings = _read_codex_config()
-        location = settings.get("sqlite_home") or os.environ.get("CODEX_SQLITE_HOME") or home
-        directory = Path(location).expanduser()
-        if settings.get("sqlite_home") and not directory.is_absolute():
-            directory = home / directory
-        if not directory.is_absolute() or directory.drive.startswith("\\"):
+        settings = _read_codex_config(home)
+        configured = settings.get("sqlite_home")
+        location = configured or os.environ.get("CODEX_SQLITE_HOME") or home
+        try:
+            directory = Path(location).expanduser()
+        except RuntimeError:
             return None
+        if configured and not directory.is_absolute():
+            # A relative setting is a child of the trusted home. Keep its
+            # components intact so the ordinary link checks can inspect them.
+            if directory.anchor or ".." in directory.parts:
+                return None
+            directory = home / directory
+            client.check_path(directory)
+        else:
+            directory = _resolve_codex_root(directory)
         # Versioned state DB is optional. Don't open transcripts, search by
         # workspace or resume a thread to discover its model.
         databases = [
@@ -1126,6 +1189,8 @@ def codex_session_model():
             return None
         database = max(databases)[1]
         client.check_path(database, file=True)
+        for suffix in ("-wal", "-shm", "-journal"):
+            client.check_path(database.with_name(database.name + suffix), file=True)
         with contextlib.closing(sqlite3.connect(
             database.as_uri() + "?mode=ro", uri=True, timeout=0.2,
         )) as db:
@@ -1144,10 +1209,13 @@ def codex_session_model():
 
 
 def _read_codex_config(home=None):
-    config_path = (Path(home) if home else codex_home()) / "config.toml"
+    from . import client
+
+    config_path = (_resolve_codex_root(Path(home)) if home else codex_home()) / "config.toml"
     limit = 128 * 1024
     invalid = "无法读取 Codex config.toml，请确认文件有效且不超过 128 KiB。"
     try:
+        client.check_path(config_path, file=True)
         info = config_path.stat()
         if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
             raise WakeTransportError(invalid)
@@ -1158,7 +1226,7 @@ def _read_codex_config(home=None):
         return tomllib.loads(raw.decode("utf-8"))
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError):
+    except (client.BridgeError, OSError, ValueError):
         raise WakeTransportError(invalid) from None
 
 
@@ -1206,9 +1274,7 @@ def _codex_custom_provider(data=None):
         ):
             raise WakeTransportError(invalid)
     env_key = entry.get("env_key")
-    if env_key is not None and (
-        not isinstance(env_key, str) or not re.fullmatch(r"[A-Za-z_]\w{0,127}", env_key)
-    ):
+    if env_key is not None and not _valid_codex_credential_key(env_key):
         raise WakeTransportError(invalid)
     wire_api = entry.get("wire_api")
     if wire_api is not None and (
@@ -1432,6 +1498,8 @@ def preflight(config):
     validate_config(config)
     if config["agent"] != "codex":
         return dict(config)
+    if config.get("home"):
+        config = dict(config, home=str(_resolve_codex_root(Path(config["home"]))))
     with tempfile.TemporaryDirectory(prefix="byoh-codex-check-") as workdir:
         path = _find_codex(config.get("executable"), workdir, None)
         custom, model = _codex_route(config)

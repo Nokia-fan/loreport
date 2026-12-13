@@ -16,6 +16,7 @@ This is an explicit acceptance probe and is not run by unittest discovery.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -27,12 +28,11 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from bridge import agent_setup, dsh, persona  # noqa: E402
+from bridge import agent_setup, client, dsh, persona  # noqa: E402
 
 TOOL = "mcp__byoh__read_document"
 DOCUMENT = "SYNTHETIC DOCUMENT CONTENT FOR OFFLINE ACCEPTANCE"
@@ -46,8 +46,8 @@ PREFLIGHT_TEXT = re.compile(
 )
 
 
-def verify_session_route(peer, config, provider):
-    """Use a real checkpoint, with simulated shell markers and a conflicting default."""
+def read_live_route(peer, config):
+    """Read a real in-progress turn, with the shell markers DSH would supply."""
     home = Path(peer.temp.name) / "profile"
     options = argparse.ArgumentParser()
     agent_setup.add_wake_args(options)
@@ -59,23 +59,24 @@ def verify_session_route(peer, config, provider):
         "DSH_INSTALL_DIR": str(Path(config["entry"]).parents[1]),
         "DSH_NODE_EXECUTABLE": config["node"], "DSH_PROFILE": "acp",
     }):
-        deadline = time.monotonic() + 6
-        while not dsh.session_model(home) and time.monotonic() < deadline:
-            time.sleep(0.1)
         active = agent_setup.get_wake_config(args)
         if active["model"] != config["model"] or active["session"] is not None:
             raise RuntimeError("Wrong model selected or installation dialog reused")
-        route = config["model"].partition("/")[0]
-        settings = [
-            {"id": "llm-pi-ai", "config": {"providers": {route: dict(provider, apiKeyEnv=KEY_ENV)}}},
-            {"id": "acp", "config": {"provider": "unused", "model": "wrong-default"}},
-        ]
-        profile = home / "profiles" / "acp" / "cordis.patch.yml"
-        profile.parent.mkdir(parents=True, exist_ok=True)
-        profile.write_text(json.dumps(settings), encoding="utf-8")
-        result = dsh.preflight(active)
-        if result["model"] != config["model"] or result["verification"] != "probed":
-            raise RuntimeError("DSH did not honor the current session model")
+        return active
+
+
+def verify_session_route(active, config, provider):
+    route = config["model"].partition("/")[0]
+    settings = [
+        {"id": "llm-pi-ai", "config": {"providers": {route: dict(provider, apiKeyEnv=KEY_ENV)}}},
+        {"id": "acp", "config": {"provider": "unused", "model": "wrong-default"}},
+    ]
+    profile = Path(active["home"]) / "profiles" / "acp" / "cordis.patch.yml"
+    profile.parent.mkdir(parents=True, exist_ok=True)
+    profile.write_text(json.dumps(settings), encoding="utf-8")
+    result = dsh.preflight(active)
+    if result["model"] != config["model"] or result["verification"] != "probed":
+        raise RuntimeError("DSH did not honor the current session model")
     print("session: native checkpoint, independent game conversation and model override verified")
 
 
@@ -111,6 +112,7 @@ def main():
     model_id = "test-" + secrets.token_hex(4)
     requests = []
     errors = []
+    in_turn, release = threading.Event(), threading.Event()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -149,6 +151,10 @@ def main():
                     if item.get("role") == "tool"
                 ]
                 requests.append("preflight" if nonce else last_role)
+                if names and last_role == "user" and not in_turn.is_set():
+                    in_turn.set()
+                    if not release.wait(15):
+                        raise ValueError("Timed out waiting for the active checkpoint")
                 if nonce and last_role == "user":
                     delta = {"role": "assistant", "content": nonce.group(1)}
                     finish = "stop"
@@ -348,11 +354,12 @@ def main():
                     or requests
                 ):
                     raise RuntimeError("Catalog should find the selected model without claiming inference")
-                with patch.dict(os.environ, {KEY_ENV: ""}):
+                with patch.dict(os.environ, {KEY_ENV: "   "}):
                     verify_missing_key(unpinned, "所选 DSH 模型缺少凭据")
                 for selection in (unpinned, cfg):
                     doctor = dsh.preflight(selection)
-                    if doctor["model"] != cfg["model"] or doctor["verification"] != "probed":
+                    if (doctor["model"] != cfg["model"] or doctor["verification"] != "probed"
+                            or not doctor["usesProcessEnvironment"]):
                         raise RuntimeError("Preflight used the wrong model or returned no proof")
                 print("preflight: listed without inference, rejected missing key, verified default and explicit model")
                 provider["apiKeyEnv"] = MANAGED_KEY_REF
@@ -394,6 +401,8 @@ def main():
                         },
                     }
                 )
+                binding = root / "wake" / "dsh" / "scope"
+                binding.mkdir(parents=True)
                 sid = None
                 for mode, requested_path, expected_status, expected_reply in (
                     ("new", "notes.md", "completed", "Acknowledged."),
@@ -402,7 +411,7 @@ def main():
                 ):
                     events = []
                     prelude = []
-                    with dsh.ACP(cfg, root / "sessions") as peer:
+                    with dsh.ACP(cfg, binding / "sessions") as peer:
                         actual, _ = peer.open(sid, document_server=spec)
                         if actual != cfg["model"]:
                             raise RuntimeError("Wrong model selected")
@@ -426,9 +435,19 @@ def main():
                             return frame
 
                         peer.frames.get = tracked_get
-                        answer = dsh._answer(peer, material, peer.document_material)
                         if mode == "new":
-                            verify_session_route(peer, cfg, provider)
+                            with ThreadPoolExecutor(max_workers=1) as pool:
+                                task = pool.submit(dsh._answer, peer, material, peer.document_material)
+                                try:
+                                    if not in_turn.wait(12):
+                                        raise RuntimeError("The first request did not reach the fixture")
+                                    active = read_live_route(peer, cfg)
+                                finally:
+                                    release.set()
+                                answer = task.result(timeout=30)
+                            verify_session_route(active, cfg, provider)
+                        else:
+                            answer = dsh._answer(peer, material, peer.document_material)
                         expected_material = (
                             [DOCUMENT] if expected_status == "completed" else []
                         )
@@ -453,7 +472,23 @@ def main():
                     print(
                         f"{mode}: one allowed tool, prelude, {expected_status} result and reply verified"
                     )
-            if errors or requests != ["preflight"] * 2 + ["user", "tool", "preflight"] + ["user", "tool"] * 2:
+                # No default ACP route. Only the bound session can identify the
+                # provider. The managed store currently has an unrelated ref.
+                client.atomic_json(binding / "session.json", {"id": sid, "public": True, "scope": "scope"})
+                provider["apiKeyEnv"] = KEY_ENV
+                profile_patch.write_text(json.dumps(rows[:1]), encoding="utf8")
+                saved = dict(cfg, session=sid, model=None)
+                selected = dsh.preflight(saved, root / "wake")
+                if selected["model"] != cfg["model"] or not selected["usesProcessEnvironment"]:
+                    raise RuntimeError("Bound session did not select its own provider environment")
+                store.write_text(json.dumps({"version": 1, "refs": {KEY_ENV: KEY_VALUE}}), encoding="utf8")
+                with patch.dict(os.environ, {KEY_ENV: "unused-ambient-value"}):
+                    mixed = dsh.preflight(saved, root / "wake")
+                if mixed["model"] != cfg["model"] or mixed["usesProcessEnvironment"]:
+                    raise RuntimeError("A managed credential was misclassified as process-only")
+                print("bound session: no default, selected env only, managed precedence verified")
+            expected = ["preflight"] * 2 + ["user", "tool", "preflight"] + ["user", "tool"] * 2
+            if errors or requests != expected + ["preflight"] * 2:
                 raise RuntimeError("Unexpected mock-provider request sequence")
             print("managed reference: unsupported env alias rejected and native store authenticated document requests")
         finally:

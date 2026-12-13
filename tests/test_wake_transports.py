@@ -217,6 +217,7 @@ class WakeTransportTests(unittest.TestCase):
         self.assertEqual(len(requests), 1)
 
     def test_codex_starts_clean_process_and_preserves_structured_reply(self):
+        model = "kimi/k3[1m]"
         response = {
             "text": "我仔细听。",
             "intents": [{"op": "game.roll", "data": {"expression": "1d100"}}],
@@ -255,7 +256,7 @@ print(json.dumps({'type': 'turn.completed', 'usage': {}}))
             self.assertIn("read-only", command)
             self.assertIn("mcp_servers={}", command)
             self.assertIn('web_search="disabled"', command)
-            self.assertEqual(command[command.index("--model") + 1], "example-model")
+            self.assertEqual(command[command.index("--model") + 1], model)
             self.assertIn("shell_tool", command)
             self.assertIn("hooks", command)
             self.assertIn("plugins", command)
@@ -275,10 +276,12 @@ print(json.dumps({'type': 'turn.completed', 'usage': {}}))
             )
 
         with (
+            tempfile.TemporaryDirectory() as home,
             patch.dict(
                 os.environ,
                 {
                     "OPENAI_API_KEY": "API_SECRET",
+                    "CODEX_HOME": home,
                     "CODEX_THREAD_ID": "THREAD_SECRET",
                     "UNRELATED_SECRET": "1",
                 },
@@ -286,7 +289,7 @@ print(json.dumps({'type': 'turn.completed', 'usage': {}}))
             patch.object(wake, "_find_codex", return_value=sys.executable),
             patch.object(wake, "_run_process", side_effect=run_fake),
         ):
-            result = wake.dispatch({"agent": "codex", "model": "example-model"}, TURN)
+            result = wake.dispatch({"agent": "codex", "model": model}, TURN)
         self.assertEqual(result, response)
         self.assertFalse(workspace_paths[0].exists())
 

@@ -974,6 +974,45 @@ class LocalExchange:
         self.session = getattr(worker, "wake_session", None)
         self.last_target = None
 
+    def live_model_work(self):
+        """Snapshot locally attested work under the worker lock, without remote I/O."""
+        from . import wake
+
+        worker = self.worker
+        if not worker.lock.acquire(blocking=False):
+            return None
+        try:
+            target = worker.status()["target"]
+            if target is None and not worker.needs_refresh:
+                return set(), set()
+            if not worker.ready or not worker.route or target is None:
+                return None
+            adapter = worker.route[1]
+            active = mcp_stdio.active(adapter.root, require_live=True)
+            # The outbox may still be awaiting a receipt after the turn stops
+            # appearing in the pending list.
+            queued = set(adapter.pending_replies) - adapter.receipts.keys()
+            queued.update(
+                key for key in active
+                if key not in adapter.receipts
+                and mcp_stdio.regular(adapter.root / (key + ".response.json"))
+            )
+            pending = set()
+            for turn in mcp_stdio.pending_turns(adapter.root, require_live=True):
+                if turn["key"] in queued or turn["key"] in adapter.receipts:
+                    continue
+                snapshot = turn["context"].get("snapshot", {})
+                if (snapshot.get("accessRevision") == worker.access_revision
+                        and snapshot.get("id") == target["room"]
+                        and turn["job"].get("seat") == target["seat"]
+                        and mcp_stdio.eligible_wake(turn)):
+                    pending.add((wake.scope(dict(turn, target=target)), wake.job_identity(turn)))
+            return pending, queued
+        except (OSError, ValueError, KeyError, TypeError, client.BridgeError):
+            return None
+        finally:
+            worker.lock.release()
+
     def poll(
         self, *, key=None, skip=(), target=None, require_verified=False, verify=None
     ):
@@ -1286,7 +1325,7 @@ class WakeHost:
 
                     overlay, route, _ = dsh.settings(config)
                     reference = dsh._selected_credential_reference(overlay, route)
-                    if not (reference and dsh.API_KEY_ENV.fullmatch(reference) and os.environ.get(reference)):
+                    if not (reference and dsh.API_KEY_ENV.fullmatch(reference) and os.environ.get(reference, "").strip()):
                         raise client.BridgeError("原监听无法使用当前 DSH 提供方的环境变量。已保留原模型。")
             except wake_transports.WakeTransportError as exc:
                 raise client.BridgeError(str(exc)) from None
@@ -1297,6 +1336,8 @@ class WakeHost:
                         or listener.inflight is not None or not listener.published):
                     raise client.BridgeError(changed)
                 prior, prior_probed = worker.wake_config, worker.probed
+                if listener.model_work_pending():
+                    raise client.BridgeError(wake.MODEL_CHANGE_BUSY)
                 wake.check_model_change(config, expected, listener.published)
                 previous = listener.published
                 worker.wake_config = config
