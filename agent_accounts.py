@@ -110,20 +110,28 @@ def _assignment(con, account):
     return None, None
 
 
+def _lease_online(con, state, seat):
+    return bool(
+        seat
+        and seat["status"] not in ("standby", "offline")
+        and rooms.recently_seen(con, state["id"], seat["id"])
+        and con.execute(
+            "SELECT 1 FROM keys WHERE room=? AND seat=? AND type='agent_lease' AND expires>?",
+            (state["id"], seat["id"], time.time()),
+        ).fetchone()
+    )
+
+
 def public_agent(con, account):
     state, seat = _assignment(con, account)
     key = _runtime_key(account, state, seat) if account["token_hash"] else None
     runtime = getattr(con, "runtime", None)
     report = runtime.agent_report(key) if runtime and key else None
     reply = runtime.agent_reply(key) if runtime and key else None
-    online = False
-    if seat and seat["status"] not in ("standby", "offline"):
-        online = rooms.recently_seen(con, state["id"], seat["id"]) and bool(
-            con.execute(
-                "SELECT 1 FROM keys WHERE room=? AND seat=? AND type='agent_lease' AND expires>?",
-                (state["id"], seat["id"], time.time()),
-            ).fetchone()
-        )
+    connecting = bool(
+        runtime and key and seat and seat["status"] == "standby"
+        and runtime.agent_move(rooms.agent_move_key(state, seat))[0]
+    )
     return {
         "id": account["id"],
         "name": account["name"],
@@ -131,7 +139,8 @@ def public_agent(con, account):
         "activeRoom": state["id"] if state else None,
         "activeSeat": seat["id"] if seat else None,
         "role": seat["role"] if seat else None,
-        "online": online,
+        "online": _lease_online(con, state, seat),
+        "connecting": connecting,
         "paired": bool(account["token_hash"]),
         "bridge": report["bridge"] if report else None,
         "wake": report["wake"] if report else None,
@@ -174,6 +183,8 @@ def _drop_room_keys(con, state, seat):
 def _pause_seat(con, state, seat):
     _drop_room_keys(con, state, seat)
     scheduler.cancel(state, seat["id"])
+    if runtime := getattr(con, "runtime", None):
+        runtime.finish_agent_move(rooms.agent_move_key(state, seat))
     seat["status"] = "standby"
     seat["agentEpoch"] = seat.get("agentEpoch", 0) + 1
 
@@ -221,7 +232,7 @@ def _destination(con, account, user, rid, role):
     return state, seat
 
 
-def _assign(con, account, destination, origin=None):
+def _assign(con, account, destination, origin=None, *, track_move=False):
     """Change active assignment, leaving an in-flight command's origin for its caller to save."""
     new_room, new_seat = destination if destination else (None, None)
     old_rid = account["active_room"]
@@ -229,16 +240,30 @@ def _assign(con, account, destination, origin=None):
     if old_rid == new_rid:
         return set()
     changed = set()
+    runtime = getattr(con, "runtime", None)
+    connecting = False
+    move_deadline = None
     if old_rid:
         old_room = origin if origin is not None else load_room(con, old_rid)
         old_seat = _bound_seat(con, old_room, account)
         if old_seat:
+            if track_move and runtime and account["token_hash"]:
+                connecting = scheduler.accepts_jobs(old_seat) and _lease_online(con, old_room, old_seat)
+                if old_seat["status"] == "standby":
+                    move_deadline = runtime.agent_move_deadline(
+                        rooms.agent_move_key(old_room, old_seat), account["generation"]
+                    )
             _pause_seat(con, old_room, old_seat)
             if origin is None:
                 save(con, old_room)
             changed.add(old_rid)
     if new_room:
         _pause_seat(con, new_room, new_seat)
+        if connecting or move_deadline is not None:
+            runtime.start_agent_move(
+                rooms.agent_move_key(new_room, new_seat), account["generation"] + 1,
+                deadline=move_deadline,
+            )
         save(con, new_room)
         changed.add(new_rid)
     con.execute(
@@ -327,7 +352,7 @@ def move(con, account, user, data):
         raise ValueError("职能无效")
     rid = rooms.LOUNGE if data["room"] == "lounge" else _room_id(data["room"])
     destination = _destination(con, account, user, rid, role)
-    changed = _assign(con, account, destination)
+    changed = _assign(con, account, destination, track_move=True)
     return public_agent(con, owned(con, account["id"], user["id"])), changed
 
 
@@ -444,6 +469,10 @@ def reset_seat(con, account, data):
     ):
         raise PermissionError("无权重置该 AI 席位")
     _pause_seat(con, state, seat)
+    if rid != account["active_room"] and (runtime := getattr(con, "runtime", None)):
+        active_room, active_seat = _assignment(con, account)
+        if active_seat:
+            runtime.finish_agent_move(rooms.agent_move_key(active_room, active_seat))
     seat["generation"] = 0
     save(con, state)
     con.execute(
@@ -734,6 +763,8 @@ def enter(con, account, data):
         )
     ):
         raise TargetChanged("AI 活动席位已变化，请重新查询")
+    runtime = getattr(con, "runtime", None)
+    pending = runtime.finish_agent_move(rooms.agent_move_key(state, seat)) if runtime else None
     if reset_memory:
         _drop_room_keys(con, state, seat)
         scheduler.cancel(state, seat["id"])
@@ -745,13 +776,34 @@ def enter(con, account, data):
     seat["status"] = "online"
     lease = rooms.issue_key(con, state, seat, "agent_lease")
     rooms.seen(con, state, seat)
-    runtime = getattr(con, "runtime", None)
+    if pending and not reset_memory and pending[0] == account["generation"]:
+        _resume_move_mention(con, state, seat, *pending[1])
     if runtime:
         runtime.save_seat_health(state["id"], seat["id"], "ok")
     save(con, state)
     return dict(binding, agentId=account["id"], lease=lease, state="ready"), {
         state["id"]
     }
+
+
+def _resume_move_mention(con, state, seat, job, access_revision):
+    if job["channel"].startswith("dm/") and state.get("accessRevision", 0) != access_revision:
+        return
+    original = job["event"]
+    row = con.execute(
+        "SELECT id,body FROM events WHERE room=? AND id=?", (state["id"], original["id"])
+    ).fetchone()
+    if not row:
+        return
+    event = rooms.event_from_row(row)
+    sender = state["seats"].get(original["seat"])
+    if (
+        event["version"] == original["version"]
+        and event["seat"] == original["seat"]
+        and sender and rooms.human(sender)
+        and rooms.channel_access(state, sender, event["channel"], True)
+    ):
+        scheduler.resume_move_mention(state, seat, dict(job, event=event, text=event["text"]))
 
 
 def valid_lease(con, state, seat):

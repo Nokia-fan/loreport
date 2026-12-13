@@ -558,6 +558,10 @@ def _ai_online(con, room_id, seat):
     return runtime is None or recently_seen(con, room_id, seat["id"])
 
 
+def agent_move_key(room, seat):
+    return room["id"], seat["id"], seat.get("agentId"), seat.get("agentEpoch")
+
+
 def project(con, room, seat, since=None, with_events=True):
     import agent_accounts
 
@@ -703,7 +707,9 @@ class Commands:
     def emit(self, text, audience=None):
         return self.record(self.seat, "system", text, audience, "系统")
 
-    def chat(self, seat, channel, text, mentions=(), identity=None, portrayal=None):
+    def chat(
+        self, seat, channel, text, mentions=(), identity=None, portrayal=None, *, mention_results=None
+    ):
         room = self.room
         allow(channel_access(room, seat, channel, True))
         if channel.startswith("terminal/"):
@@ -754,17 +760,34 @@ class Commands:
             portrayal = "npc" if proxy else "host" if host else "character"
         event = self.record(seat, channel, text, audience, identity, portrayal)
         named = named_seats(room, channel, text, mentions)
-        eligible = {}
+        eligible, connecting = {}, {}
+        runtime = getattr(self.con, "runtime", None)
+        access_revision = room.get("accessRevision", 0)
+        from_human = human(seat)
         private = channel.startswith("dm/")
         for candidate in room["seats"].values():
             sid = candidate["id"]
             if (
                 candidate["kind"] != "ai"
                 or sid == seat["id"]
-                or not _ai_online(self.con, room["id"], candidate)
                 or not channel_access(room, candidate, channel, True)
             ):
                 continue
+            if not _ai_online(self.con, room["id"], candidate):
+                if not from_human or sid not in named:
+                    continue
+                remaining, pending = (0, False)
+                if runtime and candidate.get("agentId") and candidate["status"] == "standby":
+                    remaining, pending = runtime.agent_move(
+                        agent_move_key(room, candidate), access_revision=access_revision
+                    )
+                if not remaining or pending:
+                    if mention_results is not None:
+                        mention_results[sid] = {
+                            "status": "not_sent", "reason": "already_waiting" if remaining else "offline"
+                        }
+                    continue
+                connecting[sid] = candidate
             if sid in named:
                 eligible[sid] = "mention"
             elif private and sid in room["threads"][channel[3:]]["members"]:
@@ -779,7 +802,17 @@ class Commands:
                 )
             ):
                 eligible[sid] = "free"
-        scheduler.on_event(room, event, eligible)
+        delivered, deferred = scheduler.on_event(room, event, eligible, connecting=connecting)
+        for sid, job in deferred.items():
+            remaining = runtime.queue_move_mention(
+                agent_move_key(room, connecting[sid]), job, access_revision
+            )
+            if remaining:
+                delivered[sid]["expiresInMs"] = remaining
+            else:
+                delivered[sid] = {"status": "not_sent", "reason": "offline"}
+        if mention_results is not None:
+            mention_results.update(delivered)
         return event
 
     def run(self, op, d):
@@ -934,11 +967,17 @@ class Commands:
                 allow(alias in options, "无权以该单位发言")
                 identity = alias
                 portrayal = "npc"
-            return {
-                "id": self.chat(
-                    s, ch, text, d.get("mentions", []), identity, portrayal
-                )["id"]
-            }
+            mention_results = {}
+            event = self.chat(
+                s, ch, text, d.get("mentions", []), identity, portrayal,
+                mention_results=mention_results,
+            )
+            result = {"id": event["id"]}
+            if mention_results:
+                result["agentMentions"] = [
+                    {"seat": sid, **delivery} for sid, delivery in mention_results.items()
+                ]
+            return result
         if op == "thread.create":
             allow(s["role"] != "observer")
             members = d.get("members")
@@ -1009,6 +1048,8 @@ class Commands:
                 (event["revision"], encode(event), event["id"]),
             )
             scheduler.timeline_changed(room, event)
+            if runtime := getattr(con, "runtime", None):
+                runtime.cancel_move_mentions(room["id"], event_id=event["id"])
             return {}
         if op == "room.settings":
             allow(
@@ -1054,6 +1095,8 @@ class Commands:
             room["settings"].update(updates)
             if d.get("frozen"):
                 scheduler.freeze(room)
+                if runtime := getattr(con, "runtime", None):
+                    runtime.cancel_move_mentions(room["id"])
                 for entry in private_records(con, room["id"]).values():
                     if entry.get("awaiting") is not False:
                         update_private(
@@ -1263,6 +1306,8 @@ class Commands:
         r, con = self.room, self.con
         sid = subject["id"]
         if human(subject):
+            if runtime := getattr(con, "runtime", None):
+                runtime.cancel_move_mentions(r["id"], sender_id=sid)
             con.execute(
                 "DELETE FROM members WHERE room=? AND user=?",
                 (r["id"], subject["owner"]),
