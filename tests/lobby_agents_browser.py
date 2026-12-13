@@ -95,8 +95,10 @@ def exercise_lobby(base, browser):
     panel.get_by_role("button", name="登记 AI").click()
     dialog = pair_dialog(page, "候鸟")
     code, message = read_code(dialog, base)
-    assert "--wake-agent dsh" in message and "wake-status" in message and "doctor" in message
-    assert "--wake-agent codex" not in message and "qq-link" not in message
+    assert "BUNDLE detect" in message and "wake-status" in message and "doctor" in message
+    assert "当前会话模型" in message and "--wake-model" in message
+    assert "--wake-agent" not in message and "qq-link" not in message
+    expect(dialog.get_by_label("选择宿主")).to_have_value("auto")
     dialog.get_by_role("button", name="复制给 Agent").click()
     expect(page.locator("#notices")).to_have_text("已复制接入文字，可以粘贴给 Agent。")
     assert (
@@ -152,6 +154,7 @@ def exercise_lobby(base, browser):
     wake = page.get_by_role("dialog", name="点名唤醒 · 候鸟")
     instructions = wake.get_by_role("textbox", name="点名唤醒配置文字").input_value()
     assert new_id in instructions and f"{base}agent/setup.md" in instructions
+    assert "当前会话模型" in instructions and "--wake-model" in instructions
     assert "一次性配对码：" not in instructions
     expect(wake.get_by_role("button", name="生成新配对码")).to_have_count(0)
     wake.get_by_role("button", name="完成").click()
@@ -319,6 +322,7 @@ def exercise_remote_http(base, browser):
     page = browser.new_page()
     register(page, base.replace("127.0.0.1", "loreport.test"), "非 HTTPS 验收")
     panel = page.get_by_role("region", name="我的 AI")
+    expect(panel.get_by_role("note")).to_contain_text("不能在这里配对")
     panel.get_by_role("textbox", name="AI 名称").fill("网络地址测试")
     panel.get_by_role("button", name="登记 AI").click()
     dialog = page.get_by_role("dialog", name="连接 Agent · 网络地址测试")

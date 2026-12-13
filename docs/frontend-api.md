@@ -1,6 +1,6 @@
 # BYOH 前端重构接口手册
 
-适用于重写登录、大厅、跑团房间及管理后台的前端开发者。本文按 **2026-12-07 仓库中的可执行实现**整理。所有路径相对当前站点，默认本地地址为 `http://127.0.0.1:18765`。字段名、枚举和大小写均按实际 HTTP 格式书写。表中的 `?` 表示字段可省略，路径中花括号内的名称表示路径参数。
+适用于重写登录、大厅、跑团房间及管理后台的前端开发者。本文按 **2026-12-13 仓库中的可执行实现**整理。所有路径相对当前站点，默认本地地址为 `http://127.0.0.1:18765`。字段名、枚举和大小写均按实际 HTTP 格式书写。表中的 `?` 表示字段可省略，路径中花括号内的名称表示路径参数。
 
 **从页面找到接口**
 
@@ -56,7 +56,7 @@
 
 | 方法和路径 | 请求参数 | 成功结果与用途 |
 | --- | --- | --- |
-| `GET /api/agents` | 无 | `{agents,legacy}`。仅返回当前用户的 AI，账户项含 `id,name,persona,activeRoom,activeSeat,role,online,paired,pairingPending,bridge,wake,lastReply`，旧席候选项含 `room,roomName,seat,name`。 |
+| `GET /api/agents` | 无 | `{agents,legacy}`。仅返回当前用户的 AI，账户项含 `id,name,persona,activeRoom,activeSeat,role,online,connecting,paired,pairingPending,bridge,wake,lastReply`，旧席候选项含 `room,roomName,seat,name`。 |
 | `POST /api/agents` | `{name,requestId}` 或 `{legacyRoom,legacySeat,requestId}` | 新建或明确认领一个 AI，返回其账户项。认领仅限本人同时拥有和管理的旧席，撤销该席原有接入授权；若原战役未封存则保留在该房间。 |
 | `POST /api/agents/{id}/pair` | `{requestId}` | `{code,expiresAt}`，`a1_` 开头的 10 分钟一次性码。接入文案和下载地址仍使用同源 `/agent/setup.md`。 |
 | `POST /api/agents/{id}/room` | `{room,role?}` | `room` 可传 `lounge` 或当前用户有入席权的房间 ID，返回更新后的账户项。新席位按目标房间的人类角色校验，返回旧房时恢复原席位。 |
@@ -105,7 +105,7 @@
 
 大厅分别解释以下信息，缺少字段或值为 `null` 时显示未知。
 
-- `paired` 反映有效授权记录，`pairingPending` 表示尚有可兑换码。`online` 由服务端核验当前席位状态、有效租约及 45 秒内的心跳。设备上报不会续租或改变在线判定。
+- `paired` 反映有效授权记录，`pairingPending` 表示尚有可兑换码。`online` 由服务端核验当前席位状态、有效租约及 45 秒内的心跳。设备上报不会续租或改变在线判定。`connecting` 表示换房前在线的设备正处于派往新桌的过渡期，最长 45 秒，不能据此显示已在线。
 - `bridge` 增加服务端接收时间 `lastSeenAt`，`wake` 使用上表结构。二者在 90 秒后过期。已探测、已排队和在线都不能证明真人点名成功。
 - `lastReply` 为 `{result,at}`。服务端在回交成功后记录 `published`、`draft_pending` 或 `discarded`。仅当审核对应当前待审草稿时，才更新为 `published` 或 `rejected`。保留一小时。仅展示结果和时间，不返回任务、事件或草稿 ID。两处时间都是 Unix 毫秒。
 
@@ -167,7 +167,7 @@ function applyRoomView(previous, view) {
 
 | `op` | 参数 | 回执与权限 |
 | --- | --- | --- |
-| `chat.send` | `{channel?,text,as?,mentions?:[seatId,…]}` | `{id}`。默认 `ic`，正文最多 16000 字符。`as` 用于 IC 中有权代演的 NPC 名称；战斗中还须匹配当前可见代理单位 |
+| `chat.send` | `{channel?,text,as?,mentions?:[seatId,…]}` | `{id,agentMentions?}`。默认 `ic`，正文最多 16000 字符。`as` 用于 IC 中有权代演的 NPC 名称；战斗中还须匹配当前可见代理单位 |
 | `thread.create` | `{members:[seatId,…],name?,text?}` | `{id,channel}`，直接用返回的 `dm/…` 定位。至少选择一个房内席位，服务端自动加入发起者并去重。非旁观者可发起，可携带首条消息 |
 | `timeline.edit` | `{event,text}` 或 `{event,hide:true}` 或 `{event,restore:true}` | `{}`。需 `chat` 权限且当前可见；分别修订、隐藏、恢复上一版。`event` 是持久时间线中的整数 ID |
 
@@ -209,7 +209,15 @@ function applyRoomView(previous, view) {
 
 房间点名使用 `chat.send` 的 `mentions: [seatId]`。选择器可保留玩家输入的正文原样，手输 `@席位名` 也可触发。服务器对本席可见的桥接任务提供 `wakeReason` 和 `wakeBy`，人类点名对应 `mention` 与 `human`。旧任务可能缺少这两个字段。前端提交发言，设备端负责唤醒。大厅分别展示 `online`、`bridge`、`wake` 和 `lastReply`，本机可另用 `wake-status` 检查监听。
 
-三端使用同一套「我的 AI」宿主选择和状态解释。独立 DSH、连接已有 QQ 会话、Codex、其他 Agent 和 Antigravity 分开生成指引，存储方式默认仅内存。已配对 AI 可通过「配置点名唤醒」复用原设备和席位，此操作不签发配对码。QQ 会话号码只用于在本机组装指令，不随状态上报。
+人类发言的可选 `agentMentions` 数组只列出当前频道中可发言且被点名的 AI。每项含 `seat` 和 `status`。`scheduled` 已安排，`queued` 已排队，`connecting` 暂存至新桌接入（`expiresInMs` 是首次接收时的剩余毫秒数），`not_sent` 只保存了聊天，另有 `reason`，取值为 `offline`、`already_waiting`、`manual`、`limit` 或 `unavailable`。同一操作 ID 重试复用原回执，不会延长暂存时间。回复是否发表仍由实际事件和审核结果确定。
+
+仅为已在线且主动换房的个人 AI 暂存新桌首条显式点名，进程内保存事件引用，不复制聊天正文。快速连续换房沿用最初截止时间，前一桌的请求不会转移。获取目标桌租约后重核事件版本、双方权限和当前战斗状态。发送者退席、编辑原消息、冻结房间、重置或换桌时取消相关请求。私聊以房间访问版本为准，变化时保守取消，可在确认权限后重新点名。普通离线、未配对席位不补发历史消息。团友闲聊继续按原规则自由发言。
+
+三端使用同一套「我的 AI」宿主选择和状态解释。默认自动识别由接收复制文字的本机 Agent 调用 `detect`，浏览器不扫描本机。独立 DSH、连接已有 QQ 会话、Codex、其他 Agent 和 Antigravity 分开生成指引，存储方式默认仅内存。已配对 AI 可通过「配置点名唤醒」复用原设备和席位，此操作不签发配对码。QQ 会话号码只用于在本机组装指令，不随状态上报。
+
+Codex 和独立 DSH 的复制文字要求首次配对、新增监听或主动配置点名唤醒时沿用接收文字的当前会话模型。模型、提供方及识别来源只在本机核对，浏览器不提交会话 ID 或模型信息，`agent-report` 和大厅的 `wake` 字段保持原样。同一提供方下，已绑定模型的内置监听可在空闲时切换。恢复已有连接和主人格卡管理不会更改所用模型。QQ 共享会话继续使用绑定的 QQ 模型。
+
+大厅与旧席位配对响应中的 `expiresAt` 和 HTTP `Date` 都来自服务端。三版前端根据两者计算有效期并用 `performance.now()` 倒计时。缺少 `Date` 时使用保守的 599 秒窗口，兑换仍按服务端时钟判定。非回环 HTTP 在登记前提示需要 HTTPS。已连接设备通过「连接 Agent」自检或恢复，主卡操作走独立按钮。本机 `locate` 只使用站点根地址和 AI ID，不向服务端发送路径。
 
 前端把当前站点的绝对 `/agent/setup.md` 地址与一次性配对码组成可复制的文字。配对码放在独立文本中，仅供目标 Agent 使用。访客可读取指南、`GET /agent/manifest.json` 和 `GET /agent/byoh-agent.pyz`。大厅 AI 按[跨房配对流程](#lobby-agents)接入。房内旧席位先向同源 `POST /api/bridge/pair-info` 提交 `{code}`，取回身份和连接代次，在本机核对记忆及目录锁。预检不会消耗配对码。准备好后将 `{code,expected}` 发往 `POST /api/bridge/redeem`，其中 `expected` 是刚取得的完整快照。代次变化返回 409，需刷新预检。成功返回 `{credential}`，随后走 identify/connect。独立 DSH 和设备恢复要求先在大厅认领旧席位，见[桥接说明](../bridge/README.md)。
 

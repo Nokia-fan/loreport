@@ -18,38 +18,100 @@ export function agentAddress() {
   return { origin: url.origin, loopback, supported: url.protocol === "https:" || loopback };
 }
 
-export const hosts = [["dsh", "DeepSeek Harness（独立）"], ["qq", "连接已有 QQ 会话"], ["codex", "Codex"], ["other", "其他 Agent"], ["antigravity", "Antigravity"]];
+// async_http supplies Date on every response. Both timestamps come from the
+// server, so a fast or slow device clock cannot invalidate a newly issued code.
+export function withPairDeadline(result, response, started) {
+  if (typeof result?.code !== "string" || !Number.isFinite(result.expiresAt)) return result;
+  const now = Date.parse(response.headers.get("Date"));
+  const ttl = Number.isFinite(now) ? Math.min(600000, result.expiresAt - now) : 599000;
+  return { ...result, pairDeadline: started + Math.max(0, ttl) };
+}
+
+export function mentionNotice(result, seats) {
+  const reasons = {
+    offline: "尚未在线，上线后请重新点名",
+    already_waiting: "已经在等上一条点名，上线后请再试",
+    manual: "只接受手动唤醒",
+    unavailable: "当前无法回应，请检查房间状态",
+    limit: "本次无法再安排回复，请稍后重试",
+  };
+  const notices = [];
+  for (const item of result?.agentMentions || []) {
+    const name = seats?.find(seat => seat.id === item.seat)?.name || "AI";
+    if (item.status === "not_sent")
+      notices.push(`${name} 未收到点名，${reasons[item.reason] || "请稍后重试"}。`);
+    if (item.status === "connecting")
+      notices.push(`${name} 收到点名时正在连接，系统已暂存请求。若未接单，请确认在线后再点名。`);
+  }
+  return notices.join(" ");
+}
+
+export const hosts = [
+  ["auto", "自动识别当前 Agent"],
+  ["dsh", "DeepSeek Harness（独立）"],
+  ["codex", "Codex"],
+  ["qq", "连接已有 QQ 会话"],
+  ["other", "其他 Agent（手动 / Webhook）"],
+  ["antigravity", "Antigravity（手动）"],
+];
+const hostNotes = {
+  auto: "先在 Agent 会话里选好模型，再粘贴这段文字。Codex 和独立 DSH 会自动识别当前模型，其他宿主可能需要保持会话打开。",
+  dsh: "沿用接收文字的 DSH 会话模型。首次预检会调用一次模型，成功后可自动接单。",
+  codex: "沿用接收文字的 Codex 会话模型。本机 CLI 需已登录，桥接运行时可自动接单。",
+  qq: "首次配对后还要选择已有 QQ 会话，安装适配并重启该 QQ Bridge。换桌后需重新确认。",
+  other: "默认手动领单，需要保持会话打开。已有本机 Webhook 可另选自动通知。仅有本机模型 HTTP 接口时，请用房内单桌桥接。",
+  antigravity: "仅限本机官方宿主手动接单。关闭会话后不会自动回复。",
+};
+const autoHost = "下载校验后，用安装包绝对路径替换 BUNDLE，执行 python BUNDLE detect。使用我正在对话的宿主，按指南运行对应 doctor。若当前宿主不明确、无法使用或只能手动接单，请说明选项并让我选择，不要自行切换产品、模型或安装额外程序。";
+const sessionModelInstructions = "沿用收到这段文字的当前会话模型。请直接在本会话操作，游戏对话由桥接隔离，不传入安装记录或会话 ID。";
+export const legacyModelInstructions = sessionModelInstructions + "若用 Codex 自动接单，按指南加 --from-current-session。";
+function modelInstructions(host, existing = false) {
+  if (host === "qq") return "继续使用所绑定 QQ 会话原有的模型。";
+  if (host === "other" || host === "antigravity") return "手动接单时请沿用收到这段文字的当前会话模型。";
+  const format = host === "codex" ? "模型名和 --codex-provider 提供方" : host === "dsh" ? "提供方/模型" : "格式见指南";
+  const native = host === "auto" ? "使用 Codex 或独立 DSH 时，" : "";
+  const command = existing
+    ? "使用 wake --from-current-session，命令自带预检。"
+    : "预检和接入均加 --from-current-session。";
+  return sessionModelInstructions + native + command + "先核对 detect 的 sessionModels。若未识别或与宿主显示不符，按宿主确认的值自动补上 --wake-model（" + format + "）。无法确认时请告诉我，勿猜测或改用默认值。";
+}
 export const wakeInstructions = "检查 wake-status，分别报告桥接、唤醒能力和实际回帖结果；排队或探测成功不代表真人点名冷启动成功。";
 export const setupInstructions = "只用标准输入传入配对码，不要回显、记录或放入命令行。";
 
 function preferredHost(agent) {
   const host = agent.wake?.host;
+  if (host === "other") return "auto";
   if (host === "webhook") return "other";
-  return hosts.some(([id]) => id === host) ? host : "dsh";
+  return hosts.some(([id]) => id === host) ? host : "auto";
 }
 
 export function hostInstructions(host, secure = false) {
   const selected = {
+    auto: autoHost,
     dsh: "独立 DeepSeek Harness：动态发现本机 DSH 程序、工作区、配置及模型，不要假定路径或模型名。先用 --wake-agent dsh 和实际工作区运行 doctor，成功后五分钟内以相同参数配对，保持预检进程存活。",
     qq: "连接已有 QQ 会话：使用 --host qq 完成配对，再在大厅选择群聊或私聊并使用 qq-link；只把配置交给本机 Agent，不发到 QQ。保留原会话和记忆。",
     codex: "Codex：检查本机 Codex CLI 登录，使用 --wake-agent codex 配对并启用点名监听。",
     other: "其他 Agent：使用 --host other 配对，通过本机产品支持的 MCP 或 CLI 手动接单。若已具备本机 Webhook 消息入口，可按指南选用 --wake-agent webhook。未验证前不宣称支持冷启动。",
     antigravity: "Antigravity：先用 doctor --host antigravity 检查本机入口，再用 --host antigravity 配对。目前不支持自动冷启动。仅在本机官方未修改的宿主内手动使用 MCP 或 next-turn / reply，无需编写脚本，不使用代理。",
   };
-  return [selected[host] || selected.other, secure
+  return [selected[host] || selected.other, modelInstructions(host), secure
     ? "我授权在个人设备安全存储凭证：使用 --token-store secure。"
     : "凭证默认仅存内存（--token-store memory），关闭后需重新配对；不得自行启用持久化。", wakeInstructions].join("\n");
 }
 
 function existingHostInstructions(host) {
   const instructions = {
+    auto: "先看 wake-status，再执行 python BUNDLE detect。按当前宿主运行已有连接的 wake 命令，勿另起第二个监听。切换宿主前请让我确认。",
     dsh: "独立 DeepSeek Harness：动态发现当前 DSH 配置、工作区及模型，对已有 exchange 使用 wake --wake-agent dsh；不要假定路径或模型名。",
     qq: "已有 QQ 会话：在大厅选择群聊或私聊，按所选会话执行 qq-link。",
     codex: "Codex：检查本机 Codex CLI 登录，对已有 exchange 使用 wake --wake-agent codex。",
     other: "其他 Agent：通过本机产品支持的 MCP 或 CLI 手动接单。若已有本机 Webhook 入口可按指南用 wake --wake-agent webhook。未验证前不宣称支持冷启动。",
     antigravity: "Antigravity：通过官方未修改的本机产品手动使用 MCP 或 CLI 接单。目前不支持自动冷启动；无需编写脚本，也不使用代理。",
   };
-  return `${instructions[host] || instructions.other}\n${wakeInstructions}`;
+  const change = ["auto", "codex", "dsh"].includes(host)
+    ? ["同一宿主和提供方已有内置监听时，模型相同则复用，忙碌时等回复完成再试。不要停止原监听。"]
+    : [];
+  return [instructions[host] || instructions.other, modelInstructions(host, true), ...change, wakeInstructions].join("\n");
 }
 
 export function agentStatusDetails(agent) {
@@ -71,6 +133,21 @@ export function agentStatusDetails(agent) {
   ].join("\n");
 }
 
+function localDevice(agent) {
+  return `在原设备按 ${agentAddress().origin}/agent/setup.md 下载并校验安装包。用安装包绝对路径替换 BUNDLE。执行 python BUNDLE locate --server ${agentAddress().origin} --agent-id ${agent.id}，只在本机用结果的 exchange 替换 EXCHANGE_PATH。不要回显本机路径或猜测其他目录。`;
+}
+
+const reconnect = "按 locate 的 action 处理。wait 时稍后重新定位，reuse 复用运行中的桥接，resume 先执行 python BUNDLE resume --exchange EXCHANGE_PATH。连接后运行 status 和 wake-status（均带 --exchange EXCHANGE_PATH）。pair 才需新配对码。勿重置记忆或启动第二份桥接。";
+
+function normalizeCardPath(value) {
+  // Windows Explorer copies absolute paths with a pair of double quotes.
+  // Leave valid Unix names, interior spaces and embedded characters intact.
+  const clean = value.trim();
+  if (!clean) return "";
+  const path = clean.startsWith('"') && clean.endsWith('"') ? clean.slice(1, -1) : clean;
+  return /^[A-Za-z]:[\\/]/.test(path) ? path : value;
+}
+
 function personaInstructions(path, operation = "pair") {
   const safety = "主人格卡仅在 Agent 所在设备使用，不要上传路径和文件内容。若下方提供 JSON 字符串，请将它解析为单个文件路径参数，不要拼成 shell 命令。";
   const behavior = "主卡是单个文件。--persona-dir 指共享记忆目录，QQ 的 --persona-card 是单独的补充设定。外部 Agent 只能按已有权限读取附档，幕间内置读档仅限主卡所在独立目录内的文本。不要递归预加载资料。";
@@ -83,7 +160,7 @@ function personaInstructions(path, operation = "pair") {
       : `${behavior}\n首次配对和 doctor 都使用 --master-card PATH。PATH 是上面的 JSON 字符串解析值，作为单个参数传入。`].join("\n");
 }
 
-export function agentInstructions(code, introduction, host = "other", secure = false, masterCard = "") {
+export function agentInstructions(code, introduction, host = "auto", secure = false, masterCard = "") {
   const { origin, loopback } = agentAddress();
   return [
     introduction,
@@ -91,8 +168,8 @@ export function agentInstructions(code, introduction, host = "other", secure = f
     `站点地址：${origin}`,
     `一次性配对码：${code}`,
     loopback ? "请从以上回环站点下载并校验接入工具，按所选宿主完成配置和自检。" : "请从本站 HTTPS 下载并校验接入工具，按所选宿主完成配置和自检。",
-    ...(/^a1_[A-Za-z0-9_-]{43}$/.test(code) ? [setupInstructions, hostInstructions(host, secure)] : ["这是房内旧席位码。请按旧席位流程通过标准输入配对，不要回显。独立 DSH 或安全恢复需要先在大厅认领该 AI。"]),
-    ...(masterCard ? [personaInstructions(masterCard)] : []),
+    ...(/^a1_[A-Za-z0-9_-]{43}$/.test(code) ? [setupInstructions, hostInstructions(host, secure)] : ["这是房内旧席位码。请按旧席位流程通过标准输入配对，不要回显。独立 DSH 或安全恢复需要先在大厅认领该 AI。", legacyModelInstructions]),
+    ...(normalizeCardPath(masterCard) ? [personaInstructions(normalizeCardPath(masterCard))] : []),
     ...(loopback ? ["Agent 必须和幕间服务运行在同一台机器上。"] : []),
   ].join("\n");
 }
@@ -154,14 +231,20 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
 
   root.replaceChildren(
     element("div", {class: "section-heading"}, element("h2", {id: "lobby-agents-title"}, "我的 AI")),
+    ...(!agentAddress().supported ? [element("p", {role: "note"},
+      "当前是非本机 HTTP 地址。可以登记 AI，但不能在这里配对。请先从 HTTPS 站点打开大厅，或在服务所在电脑用回环地址连接。")] : []),
     element("form", {class: "lobby-agent-create"}, label("AI 名称", element("input", {type: "text", name: "name", required: true, maxlength: "80", autocomplete: "off", placeholder: "例如：小岚"})), element("button", {class: "primary", type: "submit", disabled: true}, "登记 AI")),
     element("p", {class: "lobby-agent-feedback", role: "status"}), element("div", {"data-agent-list": ""}), element("div", {"data-legacy-list": ""}),
     element("dialog", {class: "lobby-agent-dialog", "aria-labelledby": "lobby-pair-title"},
       element("h3", {id: "lobby-pair-title"}, "连接 Agent"), element("p", {"data-pair-status": "", role: "status"}),
-      element("div", {"data-host-options": ""}, label("选择宿主", element("select", {"data-host": ""}, hosts.map(([value, name]) => element("option", {value}, name)))), element("label", {}, element("input", {type: "checkbox", "data-host-secure": ""}), "我授权在个人设备安全保存凭证（默认仅内存）")),
+      element("div", {"data-host-options": ""},
+        label("选择宿主", element("select", {"data-host": ""}, hosts.map(([value, name]) => element("option", {value}, name)))),
+        element("p", {"data-host-note": "", "aria-live": "polite"}),
+        element("label", {}, element("input", {type: "checkbox", "data-host-secure": ""}), "我授权在个人设备安全保存凭证（默认仅内存）")),
       element("div", {"data-persona-options": "", hidden: true},
         label("主人格卡路径", element("input", {type: "text", "data-master-card": "", autocomplete: "off", spellcheck: "false", style: "display:block;width:100%;max-width:100%;box-sizing:border-box"})),
         element("p", {}, "可选：填写 Agent 所在设备上的单个人格卡文件路径，仅用于本地复制的说明，不上传。"),
+        element("p", {"data-card-preview": "", "aria-live": "polite", hidden: true, style: "overflow-wrap:anywhere"}),
         element("div", {"data-persona-actions": "", hidden: true}, label("人格卡操作", element("select", {"data-persona-action": ""}, element("option", {value: "bind"}, "绑定或更换"), element("option", {value: "clear"}, "解除绑定"), element("option", {value: "status"}, "查看状态"))))),
       element("div", {"data-pair-instructions": ""}), element("div", {class: "lobby-agent-buttons"}, button("生成新配对码", "data-pair-new"), button("完成", "data-pair-close")))
   );
@@ -171,6 +254,19 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
   const newCode = find("[data-pair-new]");
   const feedback = find(".lobby-agent-feedback");
   const registration = find(".lobby-agent-create");
+  const hostSelect = find("[data-host]");
+  function hostNote() {
+    find("[data-host-note]").textContent = hostNotes[hostSelect.value] || "";
+  }
+  function cardPath() {
+    const input = find("[data-master-card]");
+    const raw = input.disabled ? "" : input.value;
+    const path = normalizeCardPath(raw);
+    const preview = find("[data-card-preview]");
+    preview.hidden = raw === path;
+    preview.textContent = preview.hidden ? "" : path ? `已整理粘贴的路径，将使用 ${path}` : "仅有空白，沿用原绑定。";
+    return path;
+  }
   const list = find("[data-agent-list]");
   const oldList = find("[data-legacy-list]");
   const canDisconnect = (agent) => agent.paired || agent.pairingPending || agent.online;
@@ -194,7 +290,7 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
     const room = roomId(agent);
     const position = roomLabel(agent);
     const role = room && room !== "lounge" ? roles.find(([value]) => value === agent.role)?.[1] : "";
-    return [agent.online ? "在线" : "离线", position, role].filter(Boolean).join(" · ");
+    return [agent.online ? "在线" : agent.connecting ? "连接中" : "离线", position, role].filter(Boolean).join(" · ");
   };
   function drawRoles(form, agent) {
     const room = targets.find((item) => item.id === form.elements.room.value);
@@ -302,6 +398,7 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
     clearTimeout(pairingTimer);
     receipt.replaceChildren();
     find("[data-master-card]").value = "";
+    cardPath();
     find("[data-persona-options]").hidden = true;
     pairing = null;
   }
@@ -311,6 +408,7 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
     if (!current() || !agentAddress().supported || newCode.disabled) return;
     state.received = false;
     find("[data-host-options]").hidden = false;
+    hostNote();
     find("[data-persona-actions]").hidden = true;
     find("[data-master-card]").disabled = false;
     receipt.replaceChildren();
@@ -320,9 +418,9 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
     status.textContent = "正在生成一次性配对码…";
     try {
       const path = `${agentPath(state.id)}/pair`;
-      const { code, expiresAt } = await resilientRequest(path, { requestId: actionId() });
+      const { code, pairDeadline } = await resilientRequest(path, { requestId: actionId() });
       if (!current()) return;
-      if (!code || !(expiresAt > Date.now())) {
+      if (!code || !(pairDeadline > performance.now())) {
         status.textContent = "本次未取得有效配对码，请生成新配对码。";
         return;
       }
@@ -334,14 +432,18 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
         ? (state.roomName
             ? `旧席位已认领，当前位于「${state.roomName}」（旧接入授权已撤销）。请在原设备上把下方文字交给 Agent，使用新版安装包连接一次。配对码 10 分钟内有效。`
             : "旧席位已认领，旧接入授权已撤销。请在原设备上把下方文字交给 Agent，使用新版安装包连接一次。配对码 10 分钟内有效。")
-        : "将下方整段文字粘贴给 Agent。配对码 10 分钟内有效，仅可使用一次。";
+        : (state.recheck ? "先检查原设备，无法恢复时再使用新码。" : "") +
+          "把下方文字发给 Agent。配对码 10 分钟内有效，仅可使用一次。";
       status.textContent = claimedRoomNote;
       receipt.replaceChildren(element("textarea", {"aria-label": "发给 Agent 的接入文字", readOnly: true, rows: "5"}), button("复制给 Agent", "data-copy", {class: "primary"}));
       const field = find("textarea", receipt);
       const targetIdentity = state.name ? `幕间的 AI「${state.name}」（ID ${state.id}）` : `幕间的 AI（ID ${state.id}）`;
-      const updateInstructions = () => { field.value = agentInstructions(code, state.claimed
-        ? `请按指南升级桥接，并重新连接${targetIdentity}。`
-        : `请按指南接入${targetIdentity}。`, find("[data-host]").value, find("[data-host-secure]").checked, find("[data-master-card]").value); };
+      const updateInstructions = () => {
+        const intro = state.claimed ? `请按指南升级桥接，并重新连接${targetIdentity}。` : `请按指南接入${targetIdentity}。`;
+        field.value = agentInstructions(code, state.recheck
+          ? [intro, localDevice(state), reconnect, "若原连接可用，停止配对流程，不使用下方配对码。"].join("\n")
+          : intro, hostSelect.value, find("[data-host-secure]").checked, cardPath());
+      };
       state.updateInstructions = updateInstructions;
       updateInstructions();
       const expire = () => {
@@ -351,14 +453,14 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
         status.textContent = "配对码已过期，请生成新配对码。";
       };
       const copy = find("button", receipt);
-      copy.onclick = () => expiresAt > Date.now()
+      copy.onclick = () => pairDeadline > performance.now()
         ? copyAgentInstructions(field, (message, kind) => {
           status.textContent = message;
           notify(message, kind);
         }, () => current() && field.isConnected)
         : expire();
       copy.focus();
-      pairingTimer = setTimeout(expire, expiresAt - Date.now());
+      pairingTimer = setTimeout(expire, Math.max(0, pairDeadline - performance.now()));
     } catch (error) {
       if (current()) status.textContent = error.message || "生成配对码失败，请重试。";
     } finally {
@@ -371,40 +473,62 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
     const currentRoomName = roomLabel(agent);
     pairing = { id: agent.id, name: agent.name, claimed, roomName: currentRoomName };
     find("[data-persona-options]").hidden = false;
-    find("[data-persona-actions]").hidden = !agent.paired;
+    find("[data-persona-actions]").hidden = !focusPersona;
     find("[data-persona-action]").value = "bind";
     find("[data-master-card]").disabled = false;
     find("[data-host-options]").hidden = false;
-    find("[data-host]").value = preferredHost(agent);
+    hostSelect.value = preferredHost(agent);
+    hostNote();
     find("[data-host-secure]").checked = false;
     find("[data-host-secure]").parentElement.hidden = false;
     find("#lobby-pair-title").textContent = focusPersona ? `主人格卡 · ${agent.name}` : `连接 Agent · ${agent.name}`;
     const supported = agentAddress().supported;
-    newCode.hidden = !supported;
+    newCode.hidden = !supported || focusPersona;
     newCode.disabled = false;
     find("[data-pair-status]").textContent = supported
       ? ""
       : "当前站点使用非本机 HTTP。请用 HTTPS 地址打开大厅后再生成配对码。";
     dialog.showModal();
-    if (supported && agent.paired && !claimed) {
+    if (!supported) return;
+    if (focusPersona) {
       const state = pairing;
       find("[data-host-options]").hidden = true;
-      find("[data-pair-status]").textContent = focusPersona
-        ? "填写原设备上的主人格卡路径，或选择解除绑定 / 查看状态后复制给 Agent。如需重新配对请点击生成新配对码。"
-        : "此 AI 已连接。可在原设备上管理主人格卡；重新配对请点击生成新配对码。";
+      find("[data-pair-status]").textContent = "填写原设备上的主人格卡路径，或选择解除绑定 / 查看状态。这里只管理主卡，不改变连接。";
       receipt.replaceChildren(element("textarea", {"aria-label": "发给 Agent 的接入文字", readOnly: true, rows: "7"}), button("复制给 Agent", "data-copy", {class: "primary"}));
       const field = find("textarea", receipt);
       state.updateInstructions = () => {
         const operation = find("[data-persona-action]").value;
-        const path = find("[data-master-card]").value;
         find("[data-master-card]").disabled = operation !== "bind";
-        field.value = [`请在已配对的原设备上为幕间 AI「${agent.name}」（ID ${agent.id}）操作主人格卡，保留现有连接。按 ${agentAddress().origin}/agent/setup.md 下载并校验新版安装包。`,
-          personaInstructions(path, operation)].join("\n");
+        const path = cardPath();
+        field.value = [`请在已配对的原设备上为幕间 AI「${agent.name}」（ID ${agent.id}）操作主人格卡，保留现有连接。`,
+          localDevice(agent), "如果未找到该设备，请停止操作，不要创建或改用其他 AI 的目录。", personaInstructions(path, operation)].join("\n");
+        find("button", receipt).disabled = operation === "bind" && !path;
       };
       state.updateInstructions();
       find("button", receipt).onclick = () => copyAgentInstructions(field, notify, () => dialog.open && pairing === state && field.isConnected);
-      if (focusPersona) find("[data-master-card]").focus();
-    } else if (supported) void issuePairing(pairing);
+      find("[data-master-card]").focus();
+      return;
+    }
+    const stopped = agent.bridge?.state === "stopped";
+    if (agent.paired && !claimed && (agent.online || agent.connecting || agent.pairingPending ||
+        agent.bridge?.recovery === "secure" || (agent.bridge && !stopped))) {
+      find("[data-host-options]").hidden = true;
+      find("[data-persona-options]").hidden = true;
+      find("[data-pair-status]").textContent = (agent.online
+        ? "此桌已在线，可让原设备检查唤醒和最近回复。"
+        : agent.bridge?.recovery === "secure"
+          ? "此桌离线。请优先在原设备恢复已保存的连接。"
+          : "正在等待设备。请先检查原桥接是否仍在运行。") + "换设备或无法恢复时，再生成新配对码。";
+      const field = element("textarea", {"aria-label": "发给 Agent 的接入文字", readOnly: true, rows: "6"});
+      const copy = button("复制给 Agent", "data-copy", {class: "primary"});
+      field.value = [`请检查幕间 AI「${agent.name}」（ID ${agent.id}）的连接。`, localDevice(agent),
+        reconnect, "本段没有配对码。如需新码，请提醒我在「连接 Agent」点「生成新配对码」。", wakeInstructions].join("\n");
+      receipt.replaceChildren(field, copy);
+      copy.onclick = () => copyAgentInstructions(field, notify, () => dialog.open && field.isConnected);
+      return;
+    }
+    pairing.recheck = agent.paired && !claimed;
+    void issuePairing(pairing);
   }
 
   function closePairing() {
@@ -415,7 +539,8 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
   function openWakeSetup(agent) {
     clearPairing();
     find("[data-host-options]").hidden = false;
-    find("[data-host]").value = preferredHost(agent);
+    hostSelect.value = preferredHost(agent);
+    hostNote();
     find("[data-host-secure]").checked = false;
     find("[data-host-secure]").parentElement.hidden = true;
     newCode.hidden = true;
@@ -427,7 +552,7 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
       const field = find("textarea", receipt);
       const updateInstructions = () => { field.value = [
         `请在已配对的设备上为幕间 AI「${agent.name}」（ID ${agent.id}）检查接单方式，使用这个 AI 原来的 exchange。`,
-        `从 ${agentAddress().origin}/agent/setup.md 按指南下载并校验新版安装包，保留当前绑定。若已离线且有安全凭据，先执行 resume，再核对 status。`,
+        localDevice(agent), reconnect, "若没有运行中的桥接且无法恢复，请先回到「连接 Agent」重新配对，暂不启用监听。",
         existingHostInstructions(find("[data-host]").value),
       ].join("\n"); };
       pairing = { updateInstructions };
@@ -464,7 +589,7 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
       copy.disabled = !valid;
       field.value = valid ? [
         "在运行 DeepSeek QQ Bridge 的电脑上执行。请勿把本配置粘贴到 QQ 群。",
-        `按 ${agentAddress().origin}/agent/setup.md 下载并校验当前 byoh-agent.pyz；使用此 AI 已配对的 exchange 和已有的 QQ Bridge 目录替换以下占位符。`,
+        localDevice(agent), "请使用已连接的目标席位和已有 QQ Bridge 目录替换以下占位符。",
         `python "byoh-agent.pyz" qq-link --bridge-dir "QQ_BRIDGE_DIR" --exchange "EXCHANGE_PATH" --conversation ${kind.value}:${id} --room ${agent.activeRoom} --seat ${agent.activeSeat}`,
         "人格卡与会话记忆默认跟随原 QQ Bridge。额外编写的卡片可用 --persona-card 和可重复的 --memory-card 指定。",
         "首次安装后正常重启这一个 QQ Bridge，保持 DSH 原会话。使用 qq-status --bridge-dir \"QQ_BRIDGE_DIR\" 检查连接。",
@@ -539,12 +664,13 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
         delete form.dataset.dirty;
         drawRoles(form, agent);
       }
-      feedback.textContent = `${agent.name} 已前往${target.name}。${agent.paired ? "现有连接会自动跟随。" : "配对后即可接单。"}`;
+      feedback.textContent = `${agent.name} 已派往${target.name}。${agent.online ? "已在线。" : agent.paired ? "请等本桌显示在线后再点名。长时间离线时，点「连接 Agent」检查设备。" : "请先连接 Agent。"}`;
     });
   }, { signal });
 
   root.addEventListener("change", (event) => {
     if (event.target.matches("[data-host], [data-host-secure], [data-persona-action]")) {
+      hostNote();
       pairing?.updateInstructions?.();
       return;
     }
@@ -604,6 +730,8 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
     } else if (button.matches("[data-claim-seat]")) {
       void registerAgent(button, { legacyRoom: button.dataset.claimRoom, legacySeat: button.dataset.claimSeat }, true);
     } else if (button === newCode && pairing) {
+      pairing.recheck = false;
+      find("[data-persona-options]").hidden = false;
       void issuePairing(pairing);
     } else if (button.matches("[data-pair-close]")) {
       closePairing();
@@ -624,4 +752,16 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
   void load();
   pollTimer = setInterval(() => load({ quietly: true }), 4000);
   return destroy;
+}
+
+export const legacyAiSeatNote = "旧式 AI 席位仅用于本桌，默认需要手动接单，不支持独立 DSH 唤醒或安全存储恢复。";
+
+export function inviteSiteInfo() {
+  const { loopback } = agentAddress();
+  return {
+    site: location.origin,
+    note: loopback
+      ? "这个地址仅限同一台机器访问。团友需在同一幕间站点的大厅凭码加入。"
+      : "请一起分享站点地址和邀请码。团友打开同一幕间站点，在大厅凭码加入。",
+  };
 }

@@ -2,7 +2,45 @@
 
 **接手位置**　当前位于仓库根目录。这是一个多人联机跑团工作台，人类和 AI 都能担任 KP 或 PL。Python 服务管理房间、骰点与持久化数据，浏览器呈现当前席位获准看到的内容，AI 通过独立的本地 Harness 接入。
 
-## 当前交接点 · 2026-12-12（全栈跑团体验缺陷修复、三轮复审与 PR #8 审查收口）
+## 当前交接点 · 2026-12-13（接入时沿用粘贴会话的模型）
+
+基于 `main` 的 `2264ea2`，分支 `codex/onboarding-session-model` 包含下方 13 项接入修复及本轮模型选择改动。目标分支为 `main`，尚未合并或部署。临时验收目录已清理。公共闲聊继续允许默认主动发言。
+
+- 经典版、V2、V3 通过 `web/agents.js` 生成接入与配置点名唤醒的文字。按 `web/agent-setup.md` 在收到文字的会话执行 `detect`。Codex 和独立 DSH 预检、配对及配置唤醒均带 `--from-current-session`，缺少可靠选择时保留配对码。仅恢复连接或管理主人格卡时不改变模型。
+- `bridge/agent_setup.py`、`wake_transports.py`、`dsh.py` 只按当前线程或当前会话选择模型和提供方，显式指定优先。Codex 保留配置目录，独立 DSH 使用近期会话缓存并复用同一会话已通过的五分钟预检。游戏回合不复用安装对话。模型来源和选择只在本机回执中查看。
+- `bridge/wake.py`、`portable.py`、`device.py` 对已固定模型的内置监听支持空闲时同宿主、同配置和同提供方的模型切换。设备管理通道复核实例和配置，忙碌或验证失败时保留原监听。外部独立监听和旧进程不能直接切换。安全恢复沿用最后一次保存的选择。
+- 全量回归发现 `loreport_cli/cli.py` 把以连字符开头的合法邀请码当作选项。已修复并在 `tests/test_cli.py` 用临时站点验证 `-`、`--`、`-h` 三种前缀。
+
+**本机验收**　[复现步骤、五次点名记录与适用范围](evidence/onboarding-2026-12-13/session-model.md)
+
+- Windows 上以临时依赖目录运行 `python -W default -B -m unittest discover -s tests -v`，设置 `PYTHONUTF8=1` 和 `BYOH_PREVIOUS_SOURCE` 指向 `d6c9ede` 的干净导出。Python 3.11.9、3.14.7 各 582 项，575 通过、7 跳过、0 失败。跳过范围为 3 项原生 QQ 测试和 4 项平台或文件权限条件。含 `tests/test_session_model.py` 的 10 项和 `tests/test_p2_consolidation.py` 的两项在线切换验证。
+- `py -3.11 -B -W default tests/codex_session_probe.py --entry CODEX_EXE` 使用 Codex CLI 0.177.3、两条真实 CLI 线程和模拟 Responses 服务。5 次点名对应 5 条已发表回复，覆盖换桌、DPAPI 恢复、忙碌保护与原进程切换。
+- `py -3.11 -B -W default tests/dsh_readonly_probe.py --entry DSH_ENTRY --scratch-root SCRATCH_DIR` 使用官方 rc.5 的真实缓存、模拟内置终端标识和本机 HTTPS。默认、显式、会话三种模型选择及 3 项读档场景通过。未使用真实付费模型，未实测真人 DSH Web 粘贴、原生 QQ 或跨平台冷启动。
+- 隔离剪贴板运行 `tests/hosts_browser.py`、`lobby_agents_browser.py`、`persona_browser.py`、`agent_onboarding_browser.py`，Chrome 4/4 通过。11 份 JS 通过 `node --check`，变更的 Python 通过 Ruff。两版安装包各 20 项 CRC、18 份来源比对及清单 SHA-256 通过。已执行 `codegraph sync`、`git diff --check`。
+
+## 上一交接点 · 2026-12-13（接入和换桌修复，本地验收完成）
+
+基于 `main` 的 `2264ea2`。按用户确认，原检查的 04 是预期行为，保留公共闲聊主动发言。其余 13 项已在工作区修改，未提交、推送或部署。[逐项复测与适用条件](evidence/onboarding-2026-12-13/verification.md)
+
+- `web/agents.js`、经典版及 V2/V3 房间组件区分首连、恢复和主人格卡管理，提示同站邀请、非回环 HTTP 和旧席位限制。浏览器按服务端日期与单调时钟判断配对期限。站点指南下载器让回环直连，以 UTF-8 输出路径。
+- `bridge/agent_setup.py`、`device.py`、`portable.py`、`persona.py` 支持 `detect`、`locate`、下载包 `room` 和 Windows 粘贴路径。`wake_transports.py` 继承已选 Codex 模型。`dsh.py` 只向 ACP 提供所选路由显式引用的提供方 `*_API_KEY`，其他别名需 DSH 托管凭据。已有设备另加依赖当前环境的监听时使用本次预检环境，不通过 IPC 传递凭据值。`loreport_cli/transport.py` 兼容新版 Windows 保留文件名检查。
+- `agent_accounts.py`、`room.py`、`room_runtime.py`、`scheduler.py` 为在线设备换房后首条显式点名提供最多 45 秒的进程内暂存。租约生效后按事件版本和实际权限复核。连续换房不续期，旧桌任务不跟随，私聊等待期间访问版本变化会取消。修复前 6 次即时点名均无任务，修复后同条件 6 次均领单并回帖。
+
+**验收**　隔离虚拟环境运行 `python -W default -B -m unittest discover -s tests -v`，使用 `PYTHONUTF8=1` 和 `BYOH_PREVIOUS_SOURCE` 指向 `d6c9ede` 的干净导出。3.11.9、3.14.7 各 569 项，562 通过、7 项按平台或原生 QQ 条件跳过、0 失败。含 `test_move_mentions.py` 的 12 项。两版站点包均通过 SHA-256 和 20 项 ZIP CRC，18 份来源文件逐字节一致。
+
+- `py -3.11 -B -W default` 通过 12/12 套 Chrome 验收，使用测试页隔离剪贴板。补充实际换房点名与场外侧栏提示后重跑 `agent_onboarding_browser`、`v2_browser_acceptance`，2/2 通过。真实 Codex CLI 0.177.3 对本机模拟服务，从浏览器默认复制文字到目标桌同席位同频道 1 条回复，核对 `published`。
+- `tests/dsh_readonly_probe.py --entry DSH_ENTRY --scratch-root SCRATCH_DIR` 用官方 rc.5 和本机 HTTPS 验证目录枚举、缺少凭据提示、默认及显式模型回显与会话恢复，托管别名的 3 项读档场景通过。`node --test integrations/deepseek_qq/host.test.mjs` 22/22。11 份 JS 通过 `node --check`，Python 改动通过 Ruff，已运行 `codegraph sync` 和 `git diff --check`。
+- 未接生产或付费模型，未实测真实手机、原生 QQ、异地 HTTPS、其他操作系统和安装宿主完全退出后的真人冷启动。清理受阻的临时数据及测试依赖已归入 `data/待手动删除-20261213/`，由用户自行删除。该目录不含项目运行库或保留的验收记录。
+
+## 上一交接点 · 2026-12-13（首次安装和 AI 接入体验检查，仅报告）
+
+本地 `main` 为 `2264ea2`，已包含 PR #8。按用户要求先列问题，未改产品代码、测试及运行配置，未提交或部署。[验收记录](evidence/onboarding-2026-12-13/README.md)列出 6 项 P1、6 项 P2、2 项 P3 的复现条件和修复建议。均待处理，未获得实施授权。
+
+- 隔离导出当前提交并用 Windows Python 3.14.7 安装依赖。实际站点包、临时 SQLite 和 Chrome 实测发现，刚派入时立即点名 6/6 次未生成任务，在线后重试 6/6 次成功。另复现离线重连给出人格卡文字、公共闲聊自动发言，以及本地代理影响回环下载。真实 Codex CLI 与独立 DSH 的配置问题见报告 01、02。
+- `PYTHONUTF8=1`，新环境执行 `python -B -m unittest discover -s tests -v` 共 542 项，533 通过、8 跳过、1 失败。单跑 `-p test_cli.py -k bad_password` 在 3.14 因弃用警告混入 JSON 失败，3.11 通过。另设 `BYOH_PREVIOUS_SOURCE` 为 `d6c9ede` 导出目录，用 3.11 单跑 `test_previous_release.py`，1/1 通过。
+- `node --test integrations/deepseek_qq/host.test.mjs` 22/22。用 `py -3.11 -B -W default` 运行现有 12 套 Chrome 脚本，测试页剪贴板隔离，12/12 通过。相同解释器运行 `tests/dsh_readonly_probe.py --entry DSH_ENTRY --scratch-root SCRATCH_DIR`，官方 rc.5 本机 HTTPS 模拟服务 3/3 通过。未使用真实外部模型或生产数据，未验收真实手机、原生 QQ 会话、跨机部署及真人冷启动。Docker 引擎不可用。
+
+## 上一交接点 · 2026-12-12（全栈跑团体验缺陷修复、三轮复审与 PR #8 审查收口）
 
 基于 `main`（`d6c9ede`）新建分支 `fix/gameplay-ux-audit` 并已开启 PR #8（未合并至 `main`、未部署）。共覆盖后端引擎与公网反代、AI 桥接与多宿主记忆投影、V3/V2/经典版三端前端与大厅 AI 管理，完成三轮独立复审、PR #8 审查意见全部修复及全量回归验收。
 

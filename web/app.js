@@ -1,5 +1,5 @@
 import { mergeEvents } from "./lobby-events.js";
-import { mountLobbyAgents } from "./agents.js";
+import { mountLobbyAgents, withPairDeadline } from "./agents.js";
 
 const app = document.querySelector("#app");
 const notices = document.querySelector("#notices");
@@ -185,6 +185,7 @@ class ApiError extends Error {
 }
 
 async function api(path, options = {}) {
+  const started = performance.now();
   const response = await fetch(path, {
     credentials: "same-origin",
     ...options,
@@ -206,7 +207,7 @@ async function api(path, options = {}) {
         : result.message || `请求失败（${response.status}）`,
       response.status,
     );
-  return result;
+  return withPairDeadline(result, response, started);
 }
 
 const post = (path, data) =>
@@ -409,6 +410,11 @@ function renderLobby() {
     </section></div><aside class="lobby-actions"><section class="action-block"><p class="section-note">开启一场故事</p><h2>创建房间</h2><p>开团前先确认规则，桌面功能会按所选规则精简。</p><form id="create-form"><label>房间名称<input name="name" required maxlength="80" placeholder="例如：雾中的旅人"></label><label>规则系统<select name="ruleset" required><option value="coc">CoC（克苏鲁的呼唤）</option><option value="dnd">D&amp;D（龙与地下城）</option><option value="custom" selected>自定义（完整功能）</option></select></label><p class="ruleset-preview" data-ruleset-hint>${escapeHTML(RULESET_META.custom.hint)}</p><label>规则名称 <span>选填</span><input name="rule" maxlength="48" placeholder="${escapeHTML(RULESET_META.custom.placeholder)}"></label><button class="primary" type="submit">创建房间 <span aria-hidden="true">↗</span></button></form></section>
       <section class="join-block"><h2>收到邀请了？</h2><p>输入邀请信息，加入同伴的房间。</p><form id="join-form"><label class="sr-only" for="invite">邀请信息</label><input id="invite" name="invite" required placeholder="输入邀请信息"><button type="submit">加入房间 <span aria-hidden="true">↗</span></button></form></section></aside></div></main><footer class="lobby-footer"><span>${name} · BYOH</span></footer></div>`;
   mountAgents();
+  if (location.hash === "#agents") {
+    const panel = app.querySelector(".lobby-agents");
+    panel.scrollIntoView({ block: "start" });
+    panel.querySelector('input[name="name"]')?.focus({ preventScroll: true });
+  }
   function mountAgents() {
     destroyLobbyAgents = mountLobbyAgents(app.querySelector(".lobby-agents"), {
       api, actionId, rooms, esc: escapeHTML, notify,

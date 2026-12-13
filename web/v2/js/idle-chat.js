@@ -5,6 +5,7 @@
  */
 
 import { isSeatThinking } from "./contract.js";
+import { mentionNotice } from "/agents.js";
 import { createImeGuard, el, formatShortTime, toast, uid } from "./dom.js";
 
 export function createIdleChatDock({ act, onOpenFullOoc }) {
@@ -135,7 +136,9 @@ export function createIdleChatDock({ act, onOpenFullOoc }) {
     const sentId = pendingActionId;
 
     try {
-      await act("chat.send", { channel: "ooc", text }, sentId);
+      const response = await act("chat.send", { channel: "ooc", text }, sentId);
+      const delivery = mentionNotice(response, currentView?.seats);
+      if (delivery && input.isConnected) toast(delivery, "info", 6000);
       if (pendingActionId === sentId) {
         pendingActionId = null;
         input.value = "";

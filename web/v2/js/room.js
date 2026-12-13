@@ -17,6 +17,7 @@ import {
 } from "./contract.js";
 import { createCombatPanel } from "./combat-panel.js";
 import { createDicePanel } from "./dice-panel.js";
+import { inviteSiteInfo } from "/agents.js";
 import { clear, copyText, el, openModal, toast, uid } from "./dom.js";
 import { createIdleChatDock } from "./idle-chat.js";
 import { createScenesPanel } from "./scenes-panel.js";
@@ -151,7 +152,8 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
   function openInviteModal() {
     if (!currentView?.invite || currentView.siteArchived || currentView.kind === "lounge") return;
     let currentCode = currentView.invite;
-    const hintEl = el("div", { class: "field-hint" }, "将下方邀请码分享给团友，对方在大厅输入即可加入本房间。");
+    const { site, note } = inviteSiteInfo();
+    const hintEl = el("div", { class: "field-hint", role: "status" });
     const codeEl = el(
       "code",
       {
@@ -164,7 +166,9 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
     openModal({
       title: "邀请团友",
       buildBody: (body) => {
-        body.append(hintEl, codeEl);
+        body.append(el("p", { class: "field-hint" }, "站点地址 ",
+          el("span", { style: { overflowWrap: "anywhere" } }, site), el("br"), note,
+        ), codeEl, hintEl);
       },
       buildFooter: (footer, close) => {
         const rotateBtn = el("button", {
@@ -340,7 +344,7 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
               bringBtn.disabled = true;
               try {
                 const moved = await api.moveAgentRoom(agent.id, view.id, roleSel.value);
-                toast(`${moved.name || agent.name} 已派入本桌`, "ok");
+                toast(`${moved.name || agent.name} 已派入本桌${moved.online ? "，可以点名" : "，等待连接本桌，在线后再点名"}`, moved.online ? "ok" : "info");
                 if (poller) poller.poke();
                 close();
               } catch (err) {

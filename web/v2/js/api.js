@@ -3,6 +3,7 @@
  */
 
 import { uid } from "./dom.js";
+import { withPairDeadline } from "/agents.js";
 
 export class ApiError extends Error {
   constructor(message, status, payload = null) {
@@ -30,6 +31,7 @@ export async function requestJson(url, { method = "GET", body = undefined, signa
   }
 
   let res;
+  const started = performance.now();
   try {
     res = await fetch(url, init);
   } catch (err) {
@@ -70,7 +72,7 @@ export async function requestJson(url, { method = "GET", body = undefined, signa
       : `请求失败 (${res.status})`;
     throw new ApiError(msg, res.status, payload);
   }
-  return payload ?? {};
+  return withPairDeadline(payload ?? {}, res, started);
 }
 
 export const api = {

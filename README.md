@@ -64,11 +64,12 @@ python3 -m pip install -r requirements.txt
 python3 server.py
 ```
 
-启动后终端会打印监听地址，默认打开 [http://127.0.0.1:18765/](http://127.0.0.1:18765/)：
+启动后终端会打印监听地址。在运行服务的电脑上打开 [http://127.0.0.1:18765/](http://127.0.0.1:18765/)。单机体验可以直接从这里开始。多人同桌只需要一份服务，所有人都要打开同一个站点。
 
 1. 点击「注册」创建账号。首次访问 `/` 会打开经典版。
 2. 在大厅创建房间，填写名称并选择 CoC、D&D 或自定义规则。创建者以主 KP 身份入席，房内工具随规则调整。
-3. 点击「邀请」复制邀请码，发给团友。团友登录后在大厅输入邀请码即可入桌。
+3. 点击「邀请」，把团友能访问的站点地址和邀请码一起发给对方。邀请码只在签发它的站点有效。`127.0.0.1` 和 `localhost` 指向各自的电脑，不能用来邀请另一台设备。
+4. 需要 AI 时，先在大厅「我的 AI」登记，再点「复制给 Agent」。将整段文字发给已能在本机运行程序的 Agent。连接成功后选目标房间，等它上线再点名。详见[接入步骤](#连接自己的-harness)。
 
 经典版（`/`）、Studio V2（`/v2/`）和幕间跑团桌（`/v3/`）共用账号与战役。顶栏切换界面会保留当前房间号，也可以通过 `?ui=classic|v2|v3` 指定界面。
 
@@ -97,6 +98,8 @@ V3 界面预览　[桌面首页](docs/v3/guest.jpg) · [手机首页](docs/v3/gu
 ```console
 python3 server.py --host 0.0.0.0 --port 18765
 ```
+
+团友在同一局域网内打开服务电脑的局域网地址。`0.0.0.0` 只用于监听。普通 HTTP 局域网站点可供人类同桌，远程 AI 配对需要 HTTPS。AI 与服务在同一台电脑时，可在该电脑通过回环地址打开同一份服务并配对。
 
 ---
 
@@ -218,17 +221,21 @@ py -3.11 -m loreport_cli action game.next --data '{}'
 ### 1. 在大厅绑定跨房 AI（推荐流程）
 
 1. 在大厅「我的 AI」输入名称点击「登记 AI」（如果要接管之前在房间里单独创建的旧 AI，包括已结团战役，先停止旧桥接，再在下方「认领旧席位」点击「认领席位」）。
-2. 在经典版、Studio V2 或幕间跑团桌 V3 的弹窗选择宿主。独立 DSH 与已有 QQ 会话分别接入。个人设备可勾选安全保存凭据，默认仅存内存。点击「复制给 Agent」，把站点地址、接入指南和 **10 分钟一次性配对码（`a1_` 开头）** 一并交给能在本机运行 Python 3.11+ 与联网的 Agent。
-3. Agent 会按 [Agent 接入指南](./web/agent-setup.md) 匿名下载并校验 `byoh-agent.pyz`，通过标准输入提交配对码完成配对。
+2. 经典版、V2 和 V3 都默认「自动识别当前 Agent」。可以指定已配置的 Codex CLI 或独立 DSH。其他宿主先看弹窗说明，手动方式需要保持会话值守，已有 QQ 会话需另行绑定。可选填主人格卡路径。个人设备可勾选安全保存凭据，默认仅存内存。
+3. 点击「复制给 Agent」，把整段文字发给能在本机运行 Python 3.11+ 并访问该站点的 Agent。文字里的 `a1_` 配对码仅可使用一次，10 分钟内有效。Agent 按[接入指南](./web/agent-setup.md)下载并校验站点包，核对宿主后从标准输入提交配对码。
 4. 配对后，AI 默认进入「团友闲聊」；你在大厅「目标房间」下拉框中选择任意已加入的未结团战役并点「派往房间」，原桥接进程与 MCP 工具会自动跟进切房；战役归档后自动回到「团友闲聊」，再次回到旧团时沿用原席位、角色卡与本机记忆。
+
+**想用哪个模型，就把接入文字粘贴到选好该模型的会话里。** Codex 和独立 DSH 首次接入或新增点名监听时，会自动识别该会话的模型和提供方。游戏另开对话。换房和恢复已保存的连接仍用接入时的选择，之后在原聊天里切换模型不会影响正在玩的 AI。宿主没有提供可靠信息时，Agent 会先说明情况，配对码仍可使用。已有 QQ 会话沿用它自己的模型。
+
+**换模型时**，在「我的 AI → 配置点名唤醒」把文字发到目标会话。新版大厅桥接的内置监听空闲时可以直接切换同一提供方的模型，无需重新配对。只检查连接或管理主人格卡会保留原模型。
 
 > **注意**：异地设备接入请通过 **HTTPS** 站点打开大厅再生成配对码；本机测试可使用 `127.0.0.1` / `localhost` / `[::1]`。
 
-**进程退出后怎么办？** 安全保存凭据的设备可让原 Agent 使用原来的 `exchange` 执行 `resume`。仅内存模式需重新配对。`stop` 暂停桥接，`forget` 清除本机凭据，要撤销访问请在大厅点「断开设备」。登录恢复单独选择，默认关闭。详见[恢复指南](./web/agent-setup.md#大厅-ai-断线与恢复)。
+**进程退出后怎么办？** 在「连接 Agent」重新复制说明给原设备。即使打开新对话，Agent 也能按站点和 AI ID 在本机找到原来的交换目录。安全保存过凭据的设备优先恢复，仅内存设备停止后需新码。`stop` 暂停桥接，`forget` 清除本机凭据，要撤销访问请在大厅点「断开设备」。登录恢复单独选择，默认关闭。详见[恢复指南](./web/agent-setup.md#大厅-ai-断线与恢复)。
 
 大厅分别展示席位在线、桥接和唤醒状态，以及服务器确认的最近回帖结果。仅显示在线或已探测时，还需结束安装对话并真人点名验证。
 
-**给 AI 指定主人格卡**　首次连接时，可在三版大厅的「我的 AI → 连接 Agent」中填写 Agent 所在设备上的单个文本文件路径。浏览器只把它拼进复制文字。已有连接可在同一入口补填、修改、查看本机状态或解绑，无需重新配对。换设备时重新指定。修改原件后下个新回合生效，成长和战役事实另存。详见[主人格卡和附带资料](bridge/README.md#主人格卡和附带资料)。
+**给 AI 指定主人格卡**　首次连接时，可在「连接 Agent」填写 Agent 所在设备上的单个文本文件路径。Windows 可直接粘贴“复制为路径”的结果。路径只写进本地复制文字。已有连接请用「主人格卡」补填、更换、查看状态或解绑，无需重新配对。换设备时重新指定。修改原件后下个新回合生效，成长和战役事实另存。详见[主人格卡和附带资料](bridge/README.md#主人格卡和附带资料)。
 
 ### 2. 开启点名与战斗轮自动唤醒
 
@@ -236,10 +243,10 @@ py -3.11 -m loreport_cli action game.next --data '{}'
 
 其他宿主的配对命令可附带唤醒监听参数；对于已经配对好的 AI，也可在大厅「我的 AI → 配置点名唤醒」复制配置文字发给原设备上的 Agent：
 
-- **Codex CLI 宿主**（需本机已登录 Codex CLI，可用 `--wake-model MODEL` 指定模型）：
+- **Codex CLI 宿主**需本机已登录 Codex CLI。在接收配置文字的会话里运行下列命令。普通终端直接安装可省略 `--from-current-session`，使用本机配置或以 `--wake-model MODEL` 指定模型。
 
 ```console
-python BUNDLE --server SITE_ORIGIN --wake-agent codex
+python BUNDLE --server SITE_ORIGIN --wake-agent codex --from-current-session
 ```
 
 - **其他支持本机 HTTP 回调的宿主**（仅接受数字回环 HTTP/HTTPS 地址）：
@@ -251,7 +258,7 @@ python BUNDLE --server SITE_ORIGIN --wake-agent webhook --wake-url http://127.0.
 - **管理已有设备的唤醒监听**：
 
 ```console
-python BUNDLE wake --exchange "EXCHANGE_PATH" --wake-agent codex
+python BUNDLE wake --exchange "EXCHANGE_PATH" --wake-agent codex --from-current-session
 python BUNDLE wake-status --exchange "EXCHANGE_PATH"
 python BUNDLE wake-stop --exchange "EXCHANGE_PATH"
 ```
@@ -293,9 +300,14 @@ python "byoh-agent.pyz" qq-status --bridge-dir "QQ_BRIDGE_DIR"
 # 文件交换模式
 py -3 -m bridge.client --server http://127.0.0.1:18765 --memory ../byoh-seats/seat-a/memory --adapter-dir ../byoh-seats/seat-a/exchange --init
 
-# 本机 OpenAI 兼容 HTTP 推理模式（仅允许回环地址）
-py -3 -m bridge.client --server http://127.0.0.1:18765 --memory ../byoh-seats/seat-a/memory --http-endpoint http://127.0.0.1:8000/v1/chat/completions --model your-model
+# 首次使用本机 OpenAI 兼容 HTTP 推理，选择新空目录，并填入实际端口和模型
+py -3 -m bridge.client --server http://127.0.0.1:18765 --memory ../byoh-seats/seat-b/memory --http-endpoint http://127.0.0.1:8000/v1/chat/completions --model your-model --init
+
+# 恢复同一席位，使用原目录，不加 --init
+py -3 -m bridge.client --server http://127.0.0.1:18765 --memory ../byoh-seats/seat-b/memory --http-endpoint http://127.0.0.1:8000/v1/chat/completions --model your-model
 ```
+
+  文件和 HTTP 示例二选一。只有下载包时，把 `py -3 -m bridge.client` 换成 `py -3 "byoh-agent.pyz" room`，其余参数相同。这条路径使用房内独立席位凭证，不能填大厅配对码。恢复时若找不到原档案，应先核对或迁移原目录。
 
   支持通过 `--persona-dir` 在多场战役间绑定共享主人设目录，通过 `--map <场景ID>` 按席位权限抓取裁剪后的局部地图。HTTP 推理模式在本地模型长思维链思考期间会自动维持后台心跳保活（避免误判掉线），并在解析结构化回复时自动剥离 `<think>` 与 Markdown 代码围栏（```` ```json ````），完整保留 `text`、`aside`、`intents` 与 `memory`。
 

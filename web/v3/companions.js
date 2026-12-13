@@ -119,7 +119,7 @@ export function bringAgent({ current, rooms, target, onMove }) {
         );
         if (!current()) return;
         if (dialog.open) dialog.close();
-        toast(moved.name + " 已入桌", "ok");
+        toast(`${moved.name} 已入桌${moved.online ? "，可以点名" : "，等待连接本桌，在线后再点名"}`, moved.online ? "ok" : "info");
         onMove?.();
       } finally {
         back.disabled = backToList.disabled = false;
