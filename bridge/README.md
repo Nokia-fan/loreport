@@ -8,11 +8,17 @@
 
 收到「复制给 Agent」文字后，在当前会话中为 Codex 或独立 DSH 运行 `doctor`、配对或新增 `wake` 时均加 `--from-current-session`。该参数防止执行环境没有传递会话标识时误用全局默认值。工具识别不到、缓存与宿主当前选择不符或玩家另有指定时，Agent 可按宿主已确认的值补齐参数。Codex 用 `--wake-model MODEL --codex-provider PROVIDER`，独立 DSH 用 `--wake-model PROVIDER/MODEL`。禁止按最近活跃时间猜测会话。
 
+`--codex-provider ID` 必须同时指定 `--wake-agent codex` 和 `--wake-model MODEL`。官方内置 ID 为 `openai`，自定义 ID 应对应本机配置中的提供方。支持 `kimi/k3[1m]` 这样的完整模型名。宿主的显式本机根目录可通过符号链接或 Windows 目录联接访问，缓存和数据库文件仍需通过路径检查。
+
 本机 `doctor` 的 `modelSource` 区分会话元数据（`session`）、会话缓存（`session_cache`）、显式指定（`explicit`）、宿主配置（`config`）和 CLI 自选（`cli_default`）。可用配对或恢复回执的 `wakeModel` 和 `wake-status` 的 `model` 核对已固定的模型。换桌及安全恢复沿用同一选择。站点收不到这些字段。安装会话 ID、聊天正文、凭据值均不写入监听配置。
+
+`detect` 的会话条目和 Codex 预检里的 `provider` 是提供方 ID。独立 DSH 的预检将提供方包含在 `model` 中。`coldVerified: false` 表示尚未验证真人点名冷启动。`doctor --list-models` 的 `nextStep` 提示下一步操作。`wake-status` 在已固定模型时用 `managed` 表示是否由同一个大厅桥接进程管理监听。
 
 新对话运行 `python BUNDLE locate --server SITE_ORIGIN --agent-id AGENT_ID`，两个值都来自大厅的复制文字。程序只按规范化站点和 AI ID 计算当前用户目录，不按名称猜测。找到目录后以本机 JSON 返回 `exchange`。根据 `action` 决定复用（`reuse`）、核验恢复记录（`resume`）或使用新码（`pair`）。遇到 `wait` 先等原进程稳定，再重新定位，避免重复启动。缺失目录时不能代替用户重置旧记忆。
 
-主动从「配置点名唤醒」复制文字给目标会话后，使用 `wake --from-current-session` 和原有宿主参数。新版大厅桥接检查监听是否由本进程管理、是否空闲以及宿主、工作区、配置和提供方是否相同。模型相同则复用，模型不同时在本机设备管理通道核对运行实例与原配置后切换。不会中断生成、排队或重试。旧版、未固定模型或外部独立监听需要另行确认后再停用重配。普通 `resume` 只恢复已有绑定。
+`locate` 对以上四种定位结果都返回退出码 0，包括 `ok: false, action: "wait"`。无效站点、AI ID 或读取错误返回 1，参数解析失败返回 2。
+
+主动从「配置点名唤醒」复制文字给目标会话后，使用 `wake --from-current-session` 和原有宿主参数。原地切换和跳过独立 DSH 重复回显都需要这个参数。完整配置相同则复用监听。仅模型不同时，新版大厅桥接核对监听实例、宿主配置、工作区和提供方，只允许空闲的内置监听切换。生成中、等待回执或仍有有效重试任务时，即使状态暂显 `waiting` 也不能切换。旧版、未固定模型或外部独立监听需要另行确认后再停用重配。普通 `resume` 只恢复已有绑定。
 
 ## 设备恢复和授权
 
@@ -98,9 +104,11 @@ python BUNDLE persona --exchange EXCHANGE_PATH --clear
 
 独立 DSH 可为大厅 AI 自动响应点名，无需单独安装 MCP 或 QQ Bridge。Agent 从接入文字中的 HTTPS 站点下载并校验包，在 DSH 设备上优先使用当前内置终端的 DSH 程序、Node 和配置，再查找系统入口，不假定本机路径或模型。先运行 `python BUNDLE doctor --server SITE_ORIGIN --wake-agent dsh --workspace WORKSPACE --from-current-session`，按需追加 `--dsh-bin`、`--dsh-home`、`--dsh-profile web|acp`、`--wake-model`。仅查看可选模型可在 doctor 后加 `--list-models`。预检执行无房间内容的真实随机回显（消耗少量模型额度），跨进程恢复并启动无配对码等待进程。成功后五分钟内以相同参数去掉 `doctor` 运行配对，并仅从 stdin 传入一次性配对码；原进程存活经验证后才核销。宿主清理后台时可独立托管 `doctor --foreground`，配对命令不加 `--foreground`。已有新版在线大厅桥接可执行 `wake --exchange EXCHANGE_PATH --wake-agent dsh --workspace WORKSPACE --from-current-session`，不需重配。详细步骤和[真人冷启动验收](../web/agent-setup.md#真人冷启动验收)见站点指南。
 
-在 DSH 内置终端里，安装器只访问同一 `DSH_HOME` 下由 `DSH_SESSION_ID` 指定的会话缓存。按宿主规则优先使用 `pending`，其次使用 `lastUsed`。缓存可能延迟。安装器拒绝超过 60 秒、版本不兼容或模型记录落后于其他记录的缓存。刚切换时以宿主实时选择为准。预检通过后，原会话在五分钟内用相同参数激活等待进程，不再依赖缓存。这个过程不会把安装会话用作 `--dsh-session`。
+省略 `--workspace` 时以命令的当前工作目录为准。换目录后仍须传回原工作区的路径，才能匹配等待中的预检或原地切换模型。安装器只读取同一 `DSH_HOME` 下由 `DSH_SESSION_ID` 指定的会话缓存，优先使用 `pending`，其次使用 `lastUsed`。DSH 的[回合内写入](https://github.com/deepseek-ai/deepseek-harness/blob/9c2670d3bce5275e0d1610272958121af87787bb/packages/session/session-projection-cache/src/index.ts#L313-L340)可能延迟约 5 秒。识别时最多等 5.5 秒，要求存在当前进行中的回合，拒绝超过 60 秒、版本不兼容或模型记录落后的缓存。
 
-若所选提供方在宿主配置里用 `apiKeyEnv` 指定形如 `VENDOR_API_KEY` 的变量，桥接只把这一个引用对应的值提供给隔离的 ACP 子进程。仅限以字母开头、以 `_API_KEY` 结束的名称。其他别名由 DSH 托管凭据解析。列出模型不算登录验证，首次配对仍需 `doctor` 回显成功并恢复会话。预检回执的 `usesProcessEnvironment` 只表示向 ACP 提供了选中路由的环境变量，托管凭据仍由 DSH 决定优先级。
+预检通过后，原会话在五分钟内用相同参数激活等待进程。缓存暂时缺失或过期时可沿用已通过的预检，若有可靠记录表明模型已变，则在兑换前停止并要求重新预检。重跑 `doctor` 会替换空闲等待进程，不会打断正在进行的配对。安装会话 ID 不会作为游戏的 `--dsh-session`。
+
+若所选提供方通过 `apiKeyEnv` 引用形如 `VENDOR_API_KEY` 的非空环境变量，桥接只向隔离的 ACP 子进程提供该引用。其他别名由 DSH 托管凭据解析。检测到托管存储时，预检先让 DSH 自行解析，只有原生解析器明确报告本机缺少该引用才改用指定环境变量。上游拒绝、超时或回执不明不会触发这次重试。`usesProcessEnvironment` 表示成功回显是否用到了进程变量。当 `--dsh-session` 未附带 `--wake-model` 时，先在已核对的公开游戏会话中确认模型，再按该提供方预检并接单。
 
 DSH 通过官方 ACP `--patch` 导入 Web 模型路由，仅 DSH 解析凭据；额外插件等配置不继承，仅允许已核验的 `0.2.2-rc.1` 或 `0.2.2-rc.5` 组件与配置摘要，兼容顶层和 npm 11 嵌套的 ACP 依赖。禁用全部内置工具及团队组件，读档调用和完成事件必须按 ID 对应，其他工具请求或权限确认一律拒绝。默认隔离会话；只有为已配对桥接执行 `wake` 时可指定 `--dsh-session`，仅恢复幕间此前为同一工作区、席位、代次、主卡版本和可见范围创建的公开会话。修改主卡后如原显式会话不再匹配，请去掉 `--dsh-session` 重新启动监听。私聊按线程、受众和权限版本隔离。拒绝直接沿用普通 DSH 对话，防止私人历史进入公屏。P0 不实施持久化服务或登录任务。Antigravity 当前不适配，按 [Google 服务条款第 6 条](https://www.antigravity.google/terms)只考虑用户本机自用的官方未修改 `agy` 或官方支持接口，不接触 OAuth、代理或共享账号；可降级为手动 MCP/CLI 接单。QQ 连接仅在用户主动选择时配置。
 

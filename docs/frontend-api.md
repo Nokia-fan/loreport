@@ -24,7 +24,7 @@
 - **三类 ID 不可混用。** `user.id` 标识登录账户，`room.owner`、`seat.owner`、`seat.admin` 均引用账户 ID。`seat.id` 标识房内席位，供私聊成员、点名、角色绑定使用。事件的 `id` 为整数，房间的 `revision` 为版本游标，二者分别用于合并和轮询。房间、账户、席位、卡片等实体 ID 按不透明字符串处理。
 - 站点角色 `admin | member` 控制后台。房间角色 `kp | assistant | pl | observer` 分别为主 KP、副 KP、玩家、旁观者；`kind: human | ai` 描述操作者。同一账号在不同房间可有不同角色。主 KP 具备房内功能授权，副 KP 按 `me.permissions` 分项授权，可取 `chat, combat, cards, map, scenes, modules, ledger, secrets, drafts, npc`。席位管理员是该 AI 席位的 `admin` 指定的人类账户。控制项应结合具体操作及当前投影判断，服务端始终重新校验。
 - **页面路由、三前端静态分发与切换约定。** 经典前端默认服务于 `/`（大厅 `/`、房间 `/#room/{rid}`），管理后台服务于 `/admin` 或 `/admin/`；Python 按 `PUBLIC_FILES`、`ADMIN_FILES` 白名单提供资源，后台入口、`/admin.js` 和 `/admin.css` 均受会话检查。Studio V2（`web/v2/`）与幕间跑团桌（`web/v3/`）由服务端通过共享静态分发器提供以下路由：
-  - `GET /v2` → `302` 重定向至 `/v2/`（保留原查询串）；`GET /v2/` → 返回 `web/v2/index.html`（`text/html; charset=utf-8`）。
+  - 经典版使用 `/#agents` 打开「我的 AI」。`GET /v2` 以 `302` 重定向至 `/v2/` 并保留原查询串。`GET /v2/` 返回 `web/v2/index.html`（`text/html; charset=utf-8`）。V2 使用 `/v2/#agents` 打开「我的 AI」。
   - `GET /v3` → `302` 重定向至 `/v3/`（保留原查询串）。`GET /v3/` 返回 `web/v3/index.html`。`/v3/#agents` 打开我的 AI，`/v3/#room/{rid}` 打开指定战役。`?room={rid}` 在 V3 里会转换为房间哈希，返回大厅时清除。顶栏三端切换器（经典版 / V2 / V3）均携带当前房间上下文。
   - 访客的 `/v3/#try` 是本地单人试玩。页面读取 `/api/me` 判断登录态，试玩动作和骰点不写入服务端。创建战役独立调用 `POST /api/rooms`，不会预填角色、模组和事件。大厅及桌内「带 AI 入桌」复用 `GET /api/agents` 和 `POST /api/agents/{id}/room`。席位、实际职能和连接状态以服务端投影为准。
   - `GET /v2/<subpath>` 与 `GET /v3/<subpath>` → 分别返回 `web/v2/`、`web/v3/` 下白名单后缀文件（`.html, .css, .js, .mjs, .json, .svg, .png, .jpg, .jpeg, .webp, .ico, .woff, .woff2`），强制路径穿越与隐藏文件拦截，并以显式 MIME 返回（`.js`/`.mjs` 为 `text/javascript; charset=utf-8`，兼容 `X-Content-Type-Options: nosniff`）。
@@ -168,7 +168,7 @@ function applyRoomView(previous, view) {
 | `op` | 参数 | 回执与权限 |
 | --- | --- | --- |
 | `chat.send` | `{channel?,text,as?,mentions?:[seatId,…]}` | `{id,agentMentions?}`。默认 `ic`，正文最多 16000 字符。`as` 用于 IC 中有权代演的 NPC 名称；战斗中还须匹配当前可见代理单位 |
-| `thread.create` | `{members:[seatId,…],name?,text?}` | `{id,channel}`，直接用返回的 `dm/…` 定位。至少选择一个房内席位，服务端自动加入发起者并去重。非旁观者可发起，可携带首条消息 |
+| `thread.create` | `{members:[seatId,…],name?,text?}` | `{id,channel,agentMentions?}`。返回线程 ID 和 `dm/…` 频道。非旁观者至少选择一个房内席位，服务端自动加入发起者并去重。可选首条消息中的文字点名与 `chat.send` 使用相同回执，无相关点名时省略 `agentMentions` |
 | `timeline.edit` | `{event,text}` 或 `{event,hide:true}` 或 `{event,restore:true}` | `{}`。需 `chat` 权限且当前可见；分别修订、隐藏、恢复上一版。`event` 是持久时间线中的整数 ID |
 
 | 频道 | 展示与写入规则 |
@@ -211,7 +211,7 @@ function applyRoomView(previous, view) {
 
 人类发言的可选 `agentMentions` 数组只列出当前频道中可发言且被点名的 AI。每项含 `seat` 和 `status`。`scheduled` 已安排，`queued` 已排队，`connecting` 暂存至新桌接入（`expiresInMs` 是首次接收时的剩余毫秒数），`not_sent` 只保存了聊天，另有 `reason`，取值为 `offline`、`already_waiting`、`manual`、`limit` 或 `unavailable`。同一操作 ID 重试复用原回执，不会延长暂存时间。回复是否发表仍由实际事件和审核结果确定。
 
-仅为已在线且主动换房的个人 AI 暂存新桌首条显式点名，进程内保存事件引用，不复制聊天正文。快速连续换房沿用最初截止时间，前一桌的请求不会转移。获取目标桌租约后重核事件版本、双方权限和当前战斗状态。发送者退席、编辑原消息、冻结房间、重置或换桌时取消相关请求。私聊以房间访问版本为准，变化时保守取消，可在确认权限后重新点名。普通离线、未配对席位不补发历史消息。团友闲聊继续按原规则自由发言。
+仅为已在线且主动换房的个人 AI 暂存新桌首条显式点名，进程内保存事件引用，不复制聊天正文。快速连续换房沿用最初截止时间，前一桌的请求不会转移。获取目标桌租约后重核事件版本、双方权限和当前战斗状态。发送者退席、失去该频道发言权、编辑原消息、冻结房间、重置或换桌时取消相关请求。降为旁观者时仍保留有权发送的场外点名。原消息所在轮次已满时，空闲席位不会将未触发的点名带到下一条消息。私聊以房间访问版本为准，变化时保守取消，可在确认权限后重新点名。普通离线、未配对席位不补发历史消息。团友闲聊继续按原规则自由发言。
 
 三端使用同一套「我的 AI」宿主选择和状态解释。默认自动识别由接收复制文字的本机 Agent 调用 `detect`，浏览器不扫描本机。独立 DSH、连接已有 QQ 会话、Codex、其他 Agent 和 Antigravity 分开生成指引，存储方式默认仅内存。已配对 AI 可通过「配置点名唤醒」复用原设备和席位，此操作不签发配对码。QQ 会话号码只用于在本机组装指令，不随状态上报。
 

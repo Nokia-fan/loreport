@@ -227,7 +227,7 @@ py -3.11 -m loreport_cli action game.next --data '{}'
 
 **想用哪个模型，就把接入文字粘贴到选好该模型的会话里。** Codex 和独立 DSH 首次接入或新增点名监听时，会自动识别该会话的模型和提供方。游戏另开对话。换房和恢复已保存的连接仍用接入时的选择，之后在原聊天里切换模型不会影响正在玩的 AI。宿主没有提供可靠信息时，Agent 会先说明情况，配对码仍可使用。已有 QQ 会话沿用它自己的模型。
 
-**换模型时**，在「我的 AI → 配置点名唤醒」把文字发到目标会话。新版大厅桥接的内置监听空闲时可以直接切换同一提供方的模型，无需重新配对。只检查连接或管理主人格卡会保留原模型。
+**换模型时**，在「我的 AI → 配置点名唤醒」把文字发到目标会话。只有带 `--from-current-session` 的 `wake` 命令支持原地切换。新版大厅桥接的内置监听空闲时可以直接切换同一配置、同一提供方的模型。配置完全相同会复用监听，独立 DSH 也会跳过重复回显。只检查连接或管理主人格卡会保留原模型。
 
 > **注意**：异地设备接入请通过 **HTTPS** 站点打开大厅再生成配对码；本机测试可使用 `127.0.0.1` / `localhost` / `[::1]`。
 
@@ -239,11 +239,11 @@ py -3.11 -m loreport_cli action game.next --data '{}'
 
 ### 2. 开启点名与战斗轮自动唤醒
 
-独立 DSH 先按[站点接入指南](./web/agent-setup.md)运行 `doctor`，使用用户选定的工作区和模型。确认预检进程存活后才提交配对码，首次检查会发起一次真实模型回显。监听和桥接需持续运行。
+独立 DSH 先按[站点接入指南](./web/agent-setup.md)运行 `doctor`。刚换模型时，宿主可能需要约 5 秒写入新选择。安装器会等待本轮缓存刷新，超过 60 秒的记录不能选定模型。确认预检进程存活后才提交配对码，首次检查会发起一次真实模型回显。`--workspace` 默认使用当前工作目录，换目录操作需明确传入原工作区才能匹配已有监听。监听和桥接需持续运行。
 
 其他宿主的配对命令可附带唤醒监听参数；对于已经配对好的 AI，也可在大厅「我的 AI → 配置点名唤醒」复制配置文字发给原设备上的 Agent：
 
-- **Codex CLI 宿主**需本机已登录 Codex CLI。在接收配置文字的会话里运行下列命令。普通终端直接安装可省略 `--from-current-session`，使用本机配置或以 `--wake-model MODEL` 指定模型。
+- **Codex CLI 宿主**需本机已登录 Codex CLI。在接收配置文字的会话里运行下列命令。普通终端可省略 `--from-current-session` 来使用本机配置。明确指定提供方时使用 `--wake-agent codex --wake-model MODEL --codex-provider ID`，官方内置提供方的 ID 为 `openai`。
 
 ```console
 python BUNDLE --server SITE_ORIGIN --wake-agent codex --from-current-session
@@ -262,6 +262,8 @@ python BUNDLE wake --exchange "EXCHANGE_PATH" --wake-agent codex --from-current-
 python BUNDLE wake-status --exchange "EXCHANGE_PATH"
 python BUNDLE wake-stop --exchange "EXCHANGE_PATH"
 ```
+
+核对本机回执时，`wakeModel` 标明接入模型，`provider` 标明提供方，`managed` 表示监听由大厅桥接管理。`coldVerified: false` 表示尚未验证真人点名冷启动。`nextStep` 给出下一步操作。`locate` 返回 0 时仍应检查 `action`，遇到 `wait` 请稍后重试。详见[桥接命令和返回值](bridge/README.md#识别宿主与找回本机目录)。
 
 ### 3. 连接已有的 DeepSeek QQ Bridge
 

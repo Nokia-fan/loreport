@@ -2,7 +2,23 @@
 
 **接手位置**　当前位于仓库根目录。这是一个多人联机跑团工作台，人类和 AI 都能担任 KP 或 PL。Python 服务管理房间、骰点与持久化数据，浏览器呈现当前席位获准看到的内容，AI 通过独立的本地 Harness 接入。
 
-## 当前交接点 · 2026-12-13（接入时沿用粘贴会话的模型）
+## 当前交接点 · 2026-12-13（PR #9 审查修复与回归）
+
+逐项核对了 [PR #9 对 `921cefe` 的审查](https://github.com/hedanbaomi/loreport/pull/9#issuecomment-7671967746)。修复了能够影响安装、配对、切换模型和派入后点名的情况。公共闲聊默认主动发言保持原样。本轮未部署。
+
+- **宿主识别与预检**　`bridge/agent_setup.py`、`dsh.py`、`wake_transports.py` 先解析可信本机根目录，支持 Windows 目录联接和符号链接，继续检查根目录以下的文件。保留 `[1m]` 等模型后缀。独立 DSH 等待本轮缓存，在配对前复核模型，重复预检只替换空闲等待进程。指定游戏会话但没有默认路由时，按该会话的实际模型选择提供方。收紧环境变量名和范围，区分托管凭据和环境变量。
+- **重试与切换**　`bridge/wake.py`、`portable.py` 同步检查监听状态和任务记录。重启后、重试中或仍在等待提交回执时禁止切换。已撤回或过期的记录在复核后释放。任务已提交时不重复推理。重试状态和提示一次写入。
+- **换桌与私聊**　`room.py`、`room_runtime.py`、`scheduler.py` 防止旧点名挤占新消息的回复次数。降为旁观者时立即取消失去发言权的点名，保留仍可发送的场外点名。`thread.create` 的首条私聊与 `chat.send` 共用点名回执。`web/agents.js`、`web/v2/js/room.js`、`web/v3/companions.js` 同步修正配对状态、主人格卡空白输入及非回环 HTTP 的提示。
+- **使用说明**　`README.md`、`bridge/README.md`、`web/agent-setup.md` 补齐会话参数、工作区匹配、缓存时效、回执与退出码。`docs/frontend-api.md`、`AGENT.md` 更新三端入口及对应约定。
+
+**本机验收**　Windows 临时依赖环境，设置 `PYTHONUTF8=1` 和 `BYOH_PREVIOUS_SOURCE` 指向 `d6c9ede` 的干净导出。所有站点、用户和游戏数据均为隔离测试数据。
+
+- `python -B -W default -m unittest discover -s tests -v` 在 Python 3.11.9 和 3.14.7 各运行 606 项，598 通过、8 跳过、0 失败。跳过的是原生 QQ 3 项、符号链接权限 2 项、Linux 沙盒、POSIX 特殊文件和大小写敏感环境变量各 1 项。WSL 下另跑 `tests/test_codex_routes.py`，9/9 通过。
+- 全量回归后将重试提示和状态合为一次写入，追加断言确认写入次数由 2 降为 1。将 `tests` 加入 `PYTHONPATH`，两版 Python 运行 `python -B -W default -m unittest test_wake_listener test_p2_consolidation test_dsh test_wake_transports test_session_model test_codex_routes -v` 各 126 项，125 通过、1 项 POSIX 环境变量测试跳过、0 失败。已执行 `codegraph sync` 和 `git diff --check`。
+- 按 `AGENT.md` 用 `py -3.11 -B -W default tests/脚本名.py` 运行 12 套 Chrome 验收，12/12 通过。测试页使用隔离剪贴板。`node --test integrations/deepseek_qq/host.test.mjs` 22/22 通过。11 份 JS 通过 `node --check`，变更的 Python 通过 `ruff check`。两版 `server.agent_download()` 生成的安装包均通过清单 SHA-256、20 项 ZIP CRC 与 18 份源文件比对。
+- `py -3.11 -B -W default tests/codex_session_probe.py --entry CODEX_EXE` 在真实 CLI 线程中完成 5/5 次点名。`py -3.11 -B -W default tests/dsh_readonly_probe.py --entry DSH_ENTRY --scratch-root SCRATCH_DIR` 使用官方 DSH 0.2.2-rc.5，覆盖约 5 秒的延迟写入、无默认路由的已有会话、凭据选择、模型回显与恢复及 3 项资料读取。两个宿主均连接本机模拟服务，未使用付费模型，未实测真人 DSH Web 粘贴、原生 QQ 或真人冷启动。
+
+## 上一交接点 · 2026-12-13（接入时沿用粘贴会话的模型）
 
 基于 `main` 的 `2264ea2`，分支 `codex/onboarding-session-model` 包含下方 13 项接入修复及本轮模型选择改动。目标分支为 `main`，尚未合并或部署。临时验收目录已清理。公共闲聊继续允许默认主动发言。
 
@@ -30,7 +46,7 @@
 
 - `py -3.11 -B -W default` 通过 12/12 套 Chrome 验收，使用测试页隔离剪贴板。补充实际换房点名与场外侧栏提示后重跑 `agent_onboarding_browser`、`v2_browser_acceptance`，2/2 通过。真实 Codex CLI 0.177.3 对本机模拟服务，从浏览器默认复制文字到目标桌同席位同频道 1 条回复，核对 `published`。
 - `tests/dsh_readonly_probe.py --entry DSH_ENTRY --scratch-root SCRATCH_DIR` 用官方 rc.5 和本机 HTTPS 验证目录枚举、缺少凭据提示、默认及显式模型回显与会话恢复，托管别名的 3 项读档场景通过。`node --test integrations/deepseek_qq/host.test.mjs` 22/22。11 份 JS 通过 `node --check`，Python 改动通过 Ruff，已运行 `codegraph sync` 和 `git diff --check`。
-- 未接生产或付费模型，未实测真实手机、原生 QQ、异地 HTTPS、其他操作系统和安装宿主完全退出后的真人冷启动。清理受阻的临时数据及测试依赖已归入 `data/待手动删除-20261213/`，由用户自行删除。该目录不含项目运行库或保留的验收记录。
+- 未接生产或付费模型，未实测真实手机、原生 QQ、异地 HTTPS、其他操作系统和安装宿主完全退出后的真人冷启动。上轮临时验收目录已清理。
 
 ## 上一交接点 · 2026-12-13（首次安装和 AI 接入体验检查，仅报告）
 

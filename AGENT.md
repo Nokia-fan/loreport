@@ -62,7 +62,7 @@
    - 已在线的大厅 AI 主动换房后，只在进程内暂存首条人类显式点名的引用，期限 45 秒。连续换房只继承剩余时间，租约生效后重新核对事件、代次和频道权限。普通离线席位不补发历史消息，团友闲聊保持自由发言。
 
 5. **前端入口与切换**
-   - 经典前端（`web/`）继续默认服务于 `/`，保持既有页面路由（`/`、`/#room/{rid}`、`/admin`）和所有既有浏览器验收兼容。
+   - 经典前端（`web/`）继续默认服务于 `/`，保留房间 `/#room/{rid}` 和后台 `/admin`。经典版、V2 和 V3 的「我的 AI」入口依次为 `/#agents`、`/v2/#agents`、`/v3/#agents`。
    - 独立新版前端（`web/v2/`）与幕间跑团桌（`web/v3/`）由 `server.py` 通过共享静态分发器（`_resolve_ui_asset`）提供 `GET /v2` → `302 /v2/`、`GET /v3` → `302 /v3/`（均保留查询串）以及 `GET /v2/<subpath>`、`GET /v3/<subpath>` 静态服务，执行严格路径穿越、隐藏文件与扩展名白名单校验及显式 UTF-8 MIME（`.js`/`.mjs` 为 `text/javascript; charset=utf-8`，兼容 Windows `nosniff`）；遵循同源 CSP，禁止引入外部 CDN 资源。
    - 经典版与 V2 独立实现，V3 复用房间工具和 AI 管理。三者共享 `docs/frontend-api.md` HTTP 合约。顶栏切换时用 `localStorage["loreport_ui_version"]` 保存 `classic`、`v2` 或 `v3`，用 `#room/<rid>` 传递房间。首次访问 `/` 默认停留在经典版。可用 `?ui=classic|v2|v3` 显式覆盖偏好。
 
