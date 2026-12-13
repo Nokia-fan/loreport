@@ -114,6 +114,12 @@ function existingHostInstructions(host) {
   return [instructions[host] || instructions.other, modelInstructions(host, true), ...change, wakeInstructions].join("\n");
 }
 
+export function agentConnectionLabel(agent) {
+  if (agent.online) return "在线";
+  if (agent.connecting) return "连接中";
+  return agent.paired ? "离线" : "未连接";
+}
+
 export function agentStatusDetails(agent) {
   const bridgeStates = {ready: "就绪", waiting: "等待", reconnecting: "重连中", stopped: "已停止"};
   const wakeStates = {disabled: "未启用", waiting: "等待", dispatching: "派发中", queued: "已排队", retrying: "重试中", failed: "失败", stopped: "已停止", unknown: "未知"};
@@ -258,13 +264,19 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
   function hostNote() {
     find("[data-host-note]").textContent = hostNotes[hostSelect.value] || "";
   }
-  function cardPath() {
+  function cardPath({ required = false } = {}) {
     const input = find("[data-master-card]");
     const raw = input.disabled ? "" : input.value;
     const path = normalizeCardPath(raw);
     const preview = find("[data-card-preview]");
     preview.hidden = raw === path;
-    preview.textContent = preview.hidden ? "" : path ? `已整理粘贴的路径，将使用 ${path}` : "仅有空白，沿用原绑定。";
+    preview.textContent = preview.hidden
+      ? ""
+      : path
+        ? `已整理粘贴的路径，将使用 ${path}`
+        : required
+          ? "路径只有空白。请填写主人格卡文件路径。"
+          : "路径只有空白，此次配对不会传入主人格卡路径。";
     return path;
   }
   const list = find("[data-agent-list]");
@@ -472,17 +484,17 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
     clearPairing();
     const currentRoomName = roomLabel(agent);
     pairing = { id: agent.id, name: agent.name, claimed, roomName: currentRoomName };
-    find("[data-persona-options]").hidden = false;
+    const supported = agentAddress().supported;
+    find("[data-persona-options]").hidden = !supported;
     find("[data-persona-actions]").hidden = !focusPersona;
     find("[data-persona-action]").value = "bind";
     find("[data-master-card]").disabled = false;
-    find("[data-host-options]").hidden = false;
+    find("[data-host-options]").hidden = !supported || focusPersona;
     hostSelect.value = preferredHost(agent);
     hostNote();
     find("[data-host-secure]").checked = false;
     find("[data-host-secure]").parentElement.hidden = false;
     find("#lobby-pair-title").textContent = focusPersona ? `主人格卡 · ${agent.name}` : `连接 Agent · ${agent.name}`;
-    const supported = agentAddress().supported;
     newCode.hidden = !supported || focusPersona;
     newCode.disabled = false;
     find("[data-pair-status]").textContent = supported
@@ -492,14 +504,13 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
     if (!supported) return;
     if (focusPersona) {
       const state = pairing;
-      find("[data-host-options]").hidden = true;
       find("[data-pair-status]").textContent = "填写原设备上的主人格卡路径，或选择解除绑定 / 查看状态。这里只管理主卡，不改变连接。";
       receipt.replaceChildren(element("textarea", {"aria-label": "发给 Agent 的接入文字", readOnly: true, rows: "7"}), button("复制给 Agent", "data-copy", {class: "primary"}));
       const field = find("textarea", receipt);
       state.updateInstructions = () => {
         const operation = find("[data-persona-action]").value;
         find("[data-master-card]").disabled = operation !== "bind";
-        const path = cardPath();
+        const path = cardPath({ required: operation === "bind" });
         field.value = [`请在已配对的原设备上为幕间 AI「${agent.name}」（ID ${agent.id}）操作主人格卡，保留现有连接。`,
           localDevice(agent), "如果未找到该设备，请停止操作，不要创建或改用其他 AI 的目录。", personaInstructions(path, operation)].join("\n");
         find("button", receipt).disabled = operation === "bind" && !path;
@@ -538,7 +549,8 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
 
   function openWakeSetup(agent) {
     clearPairing();
-    find("[data-host-options]").hidden = false;
+    const supported = agentAddress().supported;
+    find("[data-host-options]").hidden = !supported;
     hostSelect.value = preferredHost(agent);
     hostNote();
     find("[data-host-secure]").checked = false;
@@ -547,7 +559,7 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
     find("#lobby-pair-title").textContent = `点名唤醒 · ${agent.name}`;
     const status = find("[data-pair-status]");
     status.textContent = "选择当前宿主，把这段文字交给原设备上的 Agent。";
-    if (agentAddress().supported) {
+    if (supported) {
       receipt.replaceChildren(element("textarea", {"aria-label": "点名唤醒配置文字", readOnly: true, rows: "6"}), button("复制给 Agent", "data-copy", {class: "primary"}));
       const field = find("textarea", receipt);
       const updateInstructions = () => { field.value = [

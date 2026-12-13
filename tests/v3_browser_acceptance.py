@@ -144,7 +144,7 @@ def companions(base, page, phone):
     button(dispatch, "刷新列表").click()
     expect(dispatch).to_contain_text("团友闲聊")
     button(dispatch, "选入").click()
-    expect(dispatch).to_contain_text("目前不在线")
+    expect(dispatch).to_contain_text("入席后还需在「我的 AI」连接 Agent")
     dispatch.get_by_label("新席位职能").select_option("pl")
     button(dispatch, "确认派入").click()
     expect(page.locator("#toast-layer")).to_contain_text("望舒 已入桌")

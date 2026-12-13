@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from playwright.sync_api import expect, sync_playwright
 
-from browser_acceptance import local_server, register, verify_width
+from browser_acceptance import isolate_clipboard, local_server, register, verify_width
 
 
 def create_room(page, name):
@@ -33,9 +33,8 @@ def shorten_window(route):
 def step_through_pairing(base, browser):
     origin = base.rstrip("/")
     localhost = base.replace("127.0.0.1", "localhost")
-    host_context = browser.new_context(
-        permissions=["clipboard-read", "clipboard-write"]
-    )
+    host_context = browser.new_context()
+    isolate_clipboard(host_context)
     host = host_context.new_page()
     player = browser.new_page()
     errors = []
@@ -191,17 +190,7 @@ def moving_mentions(base, browser):
         rid = api.post(base + "api/rooms", data={"name": "等候室"}).json()["id"]
         agent = api.post(base + "api/agents", data={"name": "纸船", "requestId": str(uuid4())}).json()
         path = base + "api/agents/" + agent["id"]
-        code = api.post(path + "/pair", data={"requestId": str(uuid4())}).json()["code"]
-        token = api.post(base + "api/bridge/agent-pair", data={"code": code}).json()["token"]
-        headers = {"Authorization": "Bearer " + token}
-
-        def enter():
-            target = api.get(base + "api/bridge/agent-target", headers=headers).json()["target"]
-            return api.post(
-                base + "api/bridge/agent-enter", headers=headers,
-                data={**target, "manifest": target},
-            ).json()["lease"]
-
+        enter = bridge_enter(base, api, agent)
         enter()
         moved = api.post(path + "/room", data={"room": rid}).json()
         assert moved["connecting"] and not moved["online"]
@@ -226,10 +215,10 @@ def moving_mentions(base, browser):
 
 
 def room_variants(base, browser):
-    page = browser.new_page(viewport={"width": 1440, "height": 950})
+    context = browser.new_context(viewport={"width": 1440, "height": 950})
+    isolate_clipboard(context)
+    page = context.new_page()
     page.add_init_script(
-        "Object.defineProperty(navigator, 'clipboard', {value: {"
-        "writeText: async text => window.copiedText = text}});"
         "Date.now = (() => { const now = Date.now; return () => now() - 660000; })();"
     )
     register(page, base, "三版邀请主持")
@@ -237,9 +226,6 @@ def room_variants(base, browser):
     fragment = urlsplit(page.url).fragment
     room_path = base + "api/rooms/" + fragment.rsplit("/", 1)[-1]
     expected_invite = page.request.get(room_path).json()["invite"]
-    assert page.request.post(base + "api/agents", data={
-        "name": "尚未连接的旅伴", "requestId": str(uuid4())
-    }).ok
 
     for version in ("v2", "v3"):
         page.goto(f"{base}{version}/#{fragment}")
@@ -254,7 +240,7 @@ def room_variants(base, browser):
         verify_width(page, 320)
         assert invite.evaluate("dialog => dialog.scrollWidth === dialog.clientWidth")
         invite.get_by_role("button", name="复制邀请码").click()
-        assert page.evaluate("window.copiedText") == expected_invite
+        assert page.evaluate("navigator.clipboard.readText()") == expected_invite
         page.keyboard.press("Escape")
         page.set_viewport_size({"width": 1440, "height": 950})
         if version == "v2":
@@ -282,12 +268,102 @@ def room_variants(base, browser):
         expect(pairing.get_by_role("button", name="复制接入文案")).to_have_count(0)
         pairing.get_by_role("button", name="关闭", exact=True).click()
 
-    party = page.get_by_role("complementary", name="本桌成员")
-    party.get_by_role("button", name="带 AI 入桌").click()
-    dispatch = page.get_by_role("dialog", name="带 AI 入桌")
-    dispatch.get_by_role("button", name="选入").click()
-    dispatch.get_by_role("button", name="确认派入").click()
-    expect(page.locator("#toast-layer")).to_contain_text("等待连接本桌，在线后再点名")
+    context.close()
+
+
+def bridge_enter(base, api, agent):
+    path = base + "api/agents/" + agent["id"]
+    issued = api.post(path + "/pair", data={"requestId": str(uuid4())})
+    assert issued.ok, issued.text()
+    paired = api.post(base + "api/bridge/agent-pair", data={"code": issued.json()["code"]})
+    assert paired.ok, paired.text()
+    headers = {"Authorization": "Bearer " + paired.json()["token"]}
+
+    def enter():
+        target = api.get(base + "api/bridge/agent-target", headers=headers).json()["target"]
+        response = api.post(
+            base + "api/bridge/agent-enter", headers=headers,
+            data={**target, "manifest": target},
+        )
+        assert response.ok, response.text()
+        return response.json()["lease"]
+
+    return enter
+
+
+def bring_agents(base, browser):
+    for version in ("v2", "v3"):
+        page = browser.new_page(viewport={"width": 1440, "height": 950})
+        register(page, base, "派入" + version)
+        api = page.request
+        rid = api.post(base + "api/rooms", data={"name": "派入验收"}).json()["id"]
+        specs = (
+            ("正在值班的 AI", "在线"),
+            ("正在换桌的 AI", "连接中"),
+            ("暂时离线的 AI", "离线"),
+            ("尚未连接的 AI", "未连接"),
+        )
+        for name, expected in specs:
+            agent = api.post(base + "api/agents", data={
+                "name": name, "requestId": str(uuid4())
+            }).json()
+            if expected == "未连接":
+                continue
+            enter = bridge_enter(base, api, agent)
+            if expected != "离线":
+                enter()
+            if expected == "连接中":
+                response = api.post(
+                    base + "api/agents/" + agent["id"] + "/room", data={"room": rid}
+                )
+                assert response.ok and response.json()["connecting"], response.text()
+        page.goto(f"{base}{version}/#room/{rid}")
+        if version == "v2":
+            page.get_by_test_id("right-tab-studio").click()
+            scope = page.get_by_test_id("panel-studio")
+            row_class = ".archive-item"
+        else:
+            scope = page.get_by_role("complementary", name="本桌成员")
+            row_class = ".guest-row"
+        scope.get_by_role("button", name="带 AI 入桌").click()
+        dispatch = page.get_by_role("dialog", name=re.compile("带 AI 入桌"))
+        for name, label in specs:
+            row = dispatch.locator(row_class).filter(has_text=name)
+            expect(row).to_contain_text(label + " ·")
+        unpaired = dispatch.locator(row_class).filter(has_text="尚未连接的 AI")
+        if version == "v2":
+            unpaired.get_by_role("button", name="派入本桌").click()
+        else:
+            unpaired.get_by_role("button", name="选入").click()
+            expect(dispatch).to_contain_text("入席后还需在「我的 AI」连接 Agent")
+            dispatch.get_by_role("button", name="确认派入").click()
+        expect(page.locator("#toast-layer")).to_contain_text("请先连接 Agent")
+        page.close()
+
+
+def private_thread_mentions(base, browser):
+    page = browser.new_page(viewport={"width": 1440, "height": 950})
+    register(page, base, "私聊主持")
+    api = page.request
+    rid = api.post(base + "api/rooms", data={"name": "密室"}).json()["id"]
+    account = api.post(base + "api/agents", data={
+        "name": "旅伴", "requestId": str(uuid4())
+    }).json()
+    action = f"{base}api/rooms/{rid}/action"
+    moved = api.post(base + "api/agents/" + account["id"] + "/room", data={"room": rid})
+    assert moved.ok, moved.text()
+    first_message = "@旅伴 这里有一封信"
+    page.goto(f"{base}v2/#room/{rid}")
+    page.get_by_test_id("new-dm-btn").click()
+    dialog = page.get_by_role("dialog", name="发起私聊频道")
+    dialog.get_by_role("checkbox", name=re.compile("^旅伴")).check()
+    dialog.get_by_placeholder("如 密室商议").fill("密谈")
+    dialog.get_by_placeholder("首条私聊消息（可选）").fill(first_message)
+    with page.expect_response(action) as receipt:
+        dialog.get_by_role("button", name="创建私聊").click()
+    assert receipt.value.ok, receipt.value.text()
+    expect(page.get_by_text(first_message, exact=True)).to_be_visible()
+    expect(page.locator("#toast-layer")).to_contain_text("旅伴 未收到点名，尚未在线")
     page.close()
 
 
@@ -304,5 +380,7 @@ if __name__ == "__main__":
         remote_http(base, browser)
         room_variants(base, browser)
         moving_mentions(base, browser)
+        bring_agents(base, browser)
+        private_thread_mentions(base, browser)
         browser.close()
         print("Chrome Agent onboarding acceptance passed")

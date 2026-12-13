@@ -708,7 +708,7 @@ class Commands:
         return self.record(self.seat, "system", text, audience, "系统")
 
     def chat(
-        self, seat, channel, text, mentions=(), identity=None, portrayal=None, *, mention_results=None
+        self, seat, channel, text, mentions=(), identity=None, portrayal=None, *, result=None
     ):
         room = self.room
         allow(channel_access(room, seat, channel, True))
@@ -763,6 +763,7 @@ class Commands:
         eligible, connecting = {}, {}
         runtime = getattr(self.con, "runtime", None)
         access_revision = room.get("accessRevision", 0)
+        mention_results = {}
         from_human = human(seat)
         private = channel.startswith("dm/")
         for candidate in room["seats"].values():
@@ -782,7 +783,7 @@ class Commands:
                         agent_move_key(room, candidate), access_revision=access_revision
                     )
                 if not remaining or pending:
-                    if mention_results is not None:
+                    if result is not None:
                         mention_results[sid] = {
                             "status": "not_sent", "reason": "already_waiting" if remaining else "offline"
                         }
@@ -811,8 +812,12 @@ class Commands:
                 delivered[sid]["expiresInMs"] = remaining
             else:
                 delivered[sid] = {"status": "not_sent", "reason": "offline"}
-        if mention_results is not None:
+        if result is not None:
             mention_results.update(delivered)
+            if mention_results:
+                result["agentMentions"] = [
+                    {"seat": sid, **delivery} for sid, delivery in mention_results.items()
+                ]
         return event
 
     def run(self, op, d):
@@ -967,17 +972,12 @@ class Commands:
                 allow(alias in options, "无权以该单位发言")
                 identity = alias
                 portrayal = "npc"
-            mention_results = {}
+            result = {}
             event = self.chat(
                 s, ch, text, d.get("mentions", []), identity, portrayal,
-                mention_results=mention_results,
+                result=result,
             )
-            result = {"id": event["id"]}
-            if mention_results:
-                result["agentMentions"] = [
-                    {"seat": sid, **delivery} for sid, delivery in mention_results.items()
-                ]
-            return result
+            return {"id": event["id"], **result}
         if op == "thread.create":
             allow(s["role"] != "observer")
             members = d.get("members")
@@ -996,9 +996,10 @@ class Commands:
                 "members": list(dict.fromkeys([s["id"], *members])),
             }
             channel = "dm/" + tid
+            result = {"id": tid, "channel": channel}
             if d.get("text"):
-                self.chat(s, channel, string(d["text"], "首条私聊", 16000))
-            return {"id": tid, "channel": channel}
+                self.chat(s, channel, string(d["text"], "首条私聊", 16000), result=result)
+            return result
         if op == "timeline.edit":
             allow(can(s, "chat"))
             row = con.execute(
@@ -1493,6 +1494,7 @@ class Commands:
                 "seat": subject["id"],
                 "credential": rotate_credential(self.con, r, subject),
             }
+        access_before = subject["role"], subject.get("permissions")
         for k, v in d.items():
             if k == "seat":
                 continue
@@ -1541,4 +1543,14 @@ class Commands:
                     raise ValueError("席位设置无效")
             else:
                 raise ValueError("不支持的席位设置")
+        if (
+            human(subject)
+            and access_before != (subject["role"], subject.get("permissions"))
+            and (runtime := getattr(self.con, "runtime", None))
+        ):
+            runtime.cancel_move_mentions(
+                r["id"],
+                sender_id=subject["id"],
+                can_send=lambda channel: channel_access(r, subject, channel, write=True),
+            )
         return {}

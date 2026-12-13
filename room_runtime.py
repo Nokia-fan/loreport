@@ -247,7 +247,7 @@ class RuntimeTransaction:
                 if mention is not None:
                     return generation, deepcopy(mention)
 
-    def cancel_move_mentions(self, rid, *, event_id=None, sender_id=None):
+    def cancel_move_mentions(self, rid, *, event_id=None, sender_id=None, can_send=None):
         self._require_write()
         with self._private_guard():
             now = self._runtime.monotonic()
@@ -257,10 +257,12 @@ class RuntimeTransaction:
                 deadline, generation, mention = self._agent_move(key)
                 if deadline <= now or mention is None:
                     continue
-                event = mention[0]["event"]
+                job = mention[0]
+                event = job["event"]
                 if (
                     (event_id is None or event["id"] == event_id)
                     and (sender_id is None or event["seat"] == sender_id)
+                    and (can_send is None or not can_send(job["channel"]))
                 ):
                     self._agent_moves[key] = (deadline, generation, None)
 

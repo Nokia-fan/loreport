@@ -5,12 +5,13 @@ from uuid import uuid4
 
 from playwright.sync_api import expect, sync_playwright
 
-from browser_acceptance import local_server, register
+from browser_acceptance import isolate_clipboard, local_server, register
 import room_runtime
 
 
 def run(base, browser):
-    context = browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    context = browser.new_context()
+    isolate_clipboard(context)
     page = context.new_page()
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))

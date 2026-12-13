@@ -5,12 +5,13 @@ import re
 
 from playwright.sync_api import expect, sync_playwright
 
-from browser_acceptance import local_server, register
+from browser_acceptance import isolate_clipboard, local_server, register
 
 
 def run(base, browser, route):
     print("Checking", route or "classic", flush=True)
-    context = browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    context = browser.new_context()
+    isolate_clipboard(context)
     page = context.new_page()
     requests = []
     errors = []
@@ -33,6 +34,12 @@ def run(base, browser, route):
     path = "C:\\用户\\私密 \"角色\" 'x' & $(marker)\\卡.json"
     literal = json.dumps(path, ensure_ascii=False)
     input_field = dialog.get_by_label("主人格卡路径")
+    input_field.fill("   ")
+    expect(dialog.locator("[data-card-preview]")).to_contain_text(
+        "路径只有空白，此次配对不会传入主人格卡路径。"
+    )
+    expect(dialog.get_by_role("button", name="复制给 Agent")).to_be_enabled()
+    assert "--master-card PATH" not in field.input_value()
     pasted = '  "D:\\我的 角色\\旅伴.md"  '
     input_field.fill(pasted)
     expect(dialog.locator("[data-card-preview]")).to_contain_text(pasted.strip()[1:-1])
@@ -71,6 +78,12 @@ def run(base, browser, route):
     assert f"locate --server {base.rstrip('/')} --agent-id {agent_id}" in empty
     assert "请填写" in empty and "不修改" in empty
     assert "首次配对" not in empty and "doctor" not in empty
+    input_field.fill("   ")
+    expect(dialog.locator("[data-card-preview]")).to_contain_text(
+        "路径只有空白。请填写主人格卡文件路径。"
+    )
+    expect(dialog.get_by_role("button", name="复制给 Agent")).to_be_disabled()
+    assert field.input_value() == empty
     input_field.fill(path)
     text = field.input_value()
     assert (

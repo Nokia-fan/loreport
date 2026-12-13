@@ -1,6 +1,6 @@
 import { api, requestJson } from "/v2/js/api.js";
 import { ROLE_LABELS } from "/v2/js/contract.js";
-import { mountLobbyAgents } from "/agents.js";
+import { agentConnectionLabel, mountLobbyAgents } from "/agents.js";
 import { el, field, sheet, handleForm, glyph, toast, uid, action } from "./ui.js";
 
 export function manageAgents(region, rooms, { onAuthInvalid } = {}) {
@@ -69,7 +69,7 @@ export function bringAgent({ current, rooms, target, onMove }) {
               "div",
               null,
               el("strong", null, agent.name),
-              el("small", null, [agent.online ? "在线" : agent.paired ? "离线" : "未连接", where].join(" · ")),
+              el("small", null, [agentConnectionLabel(agent), where].join(" · ")),
             ),
             here ? glyph("tick") : move,
           ),
@@ -105,7 +105,9 @@ export function bringAgent({ current, rooms, target, onMove }) {
       ),
       lounge ? null : field("新席位职能", control),
       lounge ? null : el("small", null, "如果曾在本桌入席，将恢复原来的席位和职能。"),
-      agent.online ? null : el("small", null, "这位 AI 目前不在线。入席后仍需连接设备才能回复。"),
+      agent.online ? null : el("small", null, agent.paired
+        ? "请等待 AI 在本桌上线后再点名。"
+        : "入席后还需在「我的 AI」连接 Agent，才能接收点名。"),
     );
     handleForm(form, "确认派入", async (data) => {
       if (!current() || !dialog.open) return;
@@ -119,7 +121,10 @@ export function bringAgent({ current, rooms, target, onMove }) {
         );
         if (!current()) return;
         if (dialog.open) dialog.close();
-        toast(`${moved.name} 已入桌${moved.online ? "，可以点名" : "，等待连接本桌，在线后再点名"}`, moved.online ? "ok" : "info");
+        const message = moved.online ? "可以点名" : moved.paired
+          ? "等待连接本桌，在线后再点名"
+          : "请先连接 Agent";
+        toast(`${moved.name} 已入桌，${message}`, moved.online ? "ok" : "info");
         onMove?.();
       } finally {
         back.disabled = backToList.disabled = false;

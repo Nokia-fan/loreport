@@ -762,8 +762,10 @@ def resume_move_mention(room, seat, job):
             # A later human message opened a new chain. The earlier message
             # already admitted this reply under its own budget.
             state["jobs"][job["id"]] = job
-        elif not _activate(room, state, job):
-            state.setdefault("mentions", {})[seat["id"]] = job
+        else:
+            # This epoch can have filled while the seat was connecting. An
+            # exhausted move mention must never spend a later message's slot.
+            _activate(room, state, job)
 
 
 def _job(room, seat, job_id):

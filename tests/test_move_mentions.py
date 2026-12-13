@@ -115,6 +115,54 @@ class MoveMentionTests(unittest.TestCase):
         self.assertNotIn(result["id"], visible)
         self.assertNotIn(reply["eventId"], visible)
 
+    def test_thread_initial_message_reports_authorized_mentions(self):
+        agent, token, _ = self.online_agent()
+        other, other_token, _ = self.online_agent("Other")
+        rid = self.make_room()
+        outsider = Player(self.origin)
+        self.auth(outsider, "Outsider")
+        self.join(rid, outsider)
+        seat = self.action(agent, "room", room=rid)["activeSeat"]
+        self.action(other, "room", room=rid)
+        before = self.target(token)["accessRevision"]
+        payload = {"members": [seat], "text": "@Echo @Other private question"}
+        original = self.owner.action(rid, "thread.create", payload, key="same-thread")
+        (notice,) = original["agentMentions"]
+        self.assertEqual((notice["seat"], notice["status"]), (seat, "connecting"))
+        self.assertGreater(notice["expiresInMs"], 0)
+        self.assertEqual(original["channel"], "dm/" + original["id"])
+        self.assertEqual(self.target(token)["accessRevision"], before)
+        self.assertEqual(
+            self.owner.action(rid, "thread.create", payload, key="same-thread"), original
+        )
+        empty = self.owner.action(rid, "thread.create", {"members": [seat]})
+        self.assertNotIn("agentMentions", empty)
+        ordinary = self.owner.action(
+            rid, "thread.create", {"members": [seat], "text": "An ordinary opening"}
+        )
+        self.assertNotIn("agentMentions", ordinary)
+
+        lease = self.enter(token, self.target(token))
+        (job,) = self.state(lease)["jobs"]
+        self.assertEqual(job["channel"], original["channel"])
+        self.assertEqual(job["event"]["text"], payload["text"])
+        reply = self.reply(lease, job["id"], "private answer")
+        host_events = self.room_view(rid)["events"]
+        self.assertEqual(
+            [event["id"] for event in host_events if event["text"] == payload["text"]],
+            [job["event"]["id"]],
+        )
+        outsider_view = self.room_view(rid, outsider)
+        visible = {event["id"] for event in outsider_view["events"]}
+        self.assertTrue({job["event"]["id"], reply["eventId"]}.isdisjoint(visible))
+        self.assertNotIn(original["id"], {item["id"] for item in outsider_view["threads"]})
+        other_lease = self.enter(other_token, self.target(other_token))
+        other_state = self.state(other_lease)
+        self.assertEqual(other_state["jobs"], [])
+        self.assertNotIn(
+            job["event"]["id"], {event["id"] for event in other_state["view"]["events"]}
+        )
+
     def test_moving_twice_discards_the_old_mention(self):
         agent, token, origin_lease = self.online_agent()
         old, new = (
@@ -218,6 +266,48 @@ class MoveMentionTests(unittest.TestCase):
         (job,) = self.state(self.enter(token, self.target(token)))["jobs"]
         self.assertEqual(job["event"]["id"], replacement["id"])
 
+    def test_sender_downgrade_makes_room_for_a_fresh_ic_mention(self):
+        agent, token, _ = self.online_agent()
+        rid = self.make_room()
+        guest = Player(self.origin)
+        self.auth(guest, "First sender")
+        self.join(rid, guest)
+        guest_seat = self.room_view(rid, guest)["me"]["id"]
+        seat = self.action(agent, "room", room=rid)["activeSeat"]
+        original = guest.action(rid, "chat.send", {"text": "@Echo first IC"})
+        self.assertEqual(original["agentMentions"][0]["status"], "connecting")
+        self.owner.action(rid, "seat.update", {"seat": guest_seat, "role": "observer"})
+        self.expect_http(403, guest.action, rid, "chat.send", {"text": "@Echo blocked"})
+        replacement = self.owner.action(rid, "chat.send", {"text": "@Echo fresh IC"})
+        (notice,) = replacement["agentMentions"]
+        self.assertEqual((notice["seat"], notice["status"]), (seat, "connecting"))
+        (job,) = self.state(self.enter(token, self.target(token)))["jobs"]
+        self.assertEqual(job["event"]["id"], replacement["id"])
+        self.assertIn(
+            original["id"], {event["id"] for event in self.room_view(rid)["events"]}
+        )
+
+    def test_sender_downgrade_preserves_still_authorized_ooc_mention(self):
+        agent, token, _ = self.online_agent()
+        rid = self.make_room()
+        guest = Player(self.origin)
+        self.auth(guest, "First sender")
+        self.join(rid, guest)
+        guest_seat = self.room_view(rid, guest)["me"]["id"]
+        seat = self.action(agent, "room", room=rid)["activeSeat"]
+        original = guest.action(
+            rid, "chat.send", {"channel": "ooc", "text": "@Echo first OOC"}
+        )
+        self.assertEqual(original["agentMentions"][0]["status"], "connecting")
+        self.owner.action(rid, "seat.update", {"seat": guest_seat, "role": "observer"})
+        later = self.owner.action(rid, "chat.send", {"channel": "ooc", "text": "@Echo later"})
+        self.assertEqual(
+            later["agentMentions"],
+            [{"seat": seat, "status": "not_sent", "reason": "already_waiting"}],
+        )
+        (job,) = self.state(self.enter(token, self.target(token)))["jobs"]
+        self.assertEqual(job["event"]["id"], original["id"])
+
     def test_private_mention_is_dropped_when_recipient_loses_access(self):
         agent, token, _ = self.online_agent()
         rid = self.make_room()
@@ -308,13 +398,64 @@ class MoveMentionTests(unittest.TestCase):
         second = self.owner.action(rid, "chat.send", {"text": "@Other second"})
         self.assertEqual(first["agentMentions"][0]["status"], "connecting")
         self.assertEqual(second["agentMentions"][0]["status"], "scheduled")
+        with self.db.transaction() as con:
+            current_chain = load_room(con, rid)["scheduler"]["chains"]["public"]
+            self.assertEqual(current_chain["count"], 1)
         lease = self.enter(token, self.target(token))
         (job,) = self.state(lease)["jobs"]
         (other_job,) = self.state(other_lease)["jobs"]
         self.assertEqual(job["event"]["id"], first["id"])
         self.assertEqual(other_job["event"]["id"], second["id"])
+        with self.db.transaction() as con:
+            scheduler = load_room(con, rid)["scheduler"]
+            self.assertEqual(scheduler["chains"]["public"], current_chain)
+            self.assertNotEqual(scheduler["jobs"][job["id"]]["epoch"], current_chain["epoch"])
         self.reply(lease, job["id"])
         self.reply(other_lease, other_job["id"])
+
+    def test_full_original_epoch_cannot_spend_the_next_messages_budget(self):
+        agent, token, _ = self.online_agent()
+        other, other_token, _ = self.online_agent("Other")
+        rid = self.make_room()
+        other_seat = self.action(other, "room", room=rid)["activeSeat"]
+        other_lease = self.enter(other_token, self.target(other_token))
+        self.action(agent, "room", room=rid)
+        self.owner.action(rid, "room.settings", {"publicLimit": 1})
+        self.owner.action(rid, "chat.send", {"text": "@Other prior turn"})
+        (busy,) = self.state(other_lease)["jobs"]
+        original = self.owner.action(rid, "chat.send", {"text": "@Echo original mention"})
+        self.assertEqual(original["agentMentions"][0]["status"], "connecting")
+        with self.db.transaction() as con:
+            chain = load_room(con, rid)["scheduler"]["chains"]["public"]
+            self.assertEqual(chain["count"], 0)
+        self.bridge.api(
+            "/api/bridge/action",
+            {
+                "id": "spend-slot",
+                "op": "chat.send",
+                "job": busy["id"],
+                "data": {"channel": "ooc", "text": "Other spends the free public slot"},
+            },
+            token=other_lease,
+        )
+        with self.db.transaction() as con:
+            spent = load_room(con, rid)["scheduler"]["chains"]["public"]
+            self.assertEqual(spent, {"epoch": chain["epoch"], "count": 1})
+        lease = self.enter(token, self.target(token))
+        self.assertEqual(self.state(lease)["jobs"], [])
+        self.reply(other_lease, busy["id"])
+
+        fresh = self.owner.action(rid, "chat.send", {"text": "@Other new message"})
+        self.assertEqual(
+            fresh["agentMentions"], [{"seat": other_seat, "status": "scheduled"}]
+        )
+        (fresh_job,) = self.state(other_lease)["jobs"]
+        self.assertEqual(fresh_job["event"]["id"], fresh["id"])
+        self.assertEqual(self.state(lease)["jobs"], [])
+        with self.db.transaction() as con:
+            scheduler = load_room(con, rid)["scheduler"]
+            self.assertEqual(scheduler.get("mentions", {}), {})
+            self.assertEqual(scheduler["chains"]["public"]["count"], 1)
 
     def test_unpaired_and_offline_seats_never_queue_after_move(self):
         disconnected, token, lease = self.online_agent("Stopped")
