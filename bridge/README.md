@@ -18,7 +18,7 @@
 
 `locate` 对以上四种定位结果都返回退出码 0，包括 `ok: false, action: "wait"`。无效站点、AI ID 或读取错误返回 1，参数解析失败返回 2。
 
-主动从「配置点名唤醒」复制文字给目标会话后，使用 `wake --from-current-session` 和原有宿主参数。原地切换和跳过独立 DSH 重复回显都需要这个参数。完整配置相同则复用监听。仅模型不同时，新版大厅桥接核对监听实例、宿主配置、工作区和提供方，只允许空闲的内置监听切换。生成中、等待回执或仍有有效重试任务时，即使状态暂显 `waiting` 也不能切换。旧版、未固定模型或外部独立监听需要另行确认后再停用重配。普通 `resume` 只恢复已有绑定。
+为 Codex 或独立 DSH 主动从「配置点名唤醒」复制文字给目标会话后，使用 `wake --from-current-session` 和原有宿主参数。原地切换和跳过独立 DSH 重复回显都需要这个参数。完整配置相同则复用监听。仅模型不同时，新版大厅桥接核对监听实例、宿主配置、工作区和提供方，只允许空闲的内置监听切换。生成中、等待回执或仍有有效重试任务时，即使状态暂显 `waiting` 也不能切换。旧版、未固定模型或外部独立监听需要另行确认后再停用重配。普通 `resume` 只恢复已有绑定。
 
 ## 设备恢复和授权
 
@@ -31,7 +31,7 @@
 - 大厅「断开设备」使服务端授权立即失效。桥接收到设备目标接口的 401 后清理本机凭据。网络中断、旧服务不支持上报、席位租约过期均不删除设备凭据。
 - `login enable|status|disable --exchange EXCHANGE_PATH` 管理当前用户的登录恢复任务，默认不注册。用户另行授权后才能启用，停止服务或清理本机不会注销登录任务。详见[断线与恢复](../web/agent-setup.md#大厅-ai-断线与恢复)。
 
-设备通过 `agent-report` 上报有限的桥接和唤醒枚举，回帖结果独立取自服务端事务，见[接口手册](../docs/frontend-api.md#大厅设备上报与回帖结果)。手动接单使用 `--host other`。Antigravity 先用 `doctor --server SITE_ORIGIN --host antigravity` 检测候选入口，再用 `--host antigravity` 手动配对。当前仅支持用户在本机官方宿主内通过 MCP/CLI 接单，不支持自动冷启动。
+设备通过 `agent-report` 上报有限的桥接和唤醒枚举，回帖结果独立取自服务端事务，见[接口手册](../docs/frontend-api.md#大厅设备上报与回帖结果)。手动接单使用 `--host other`。Antigravity 先用 `doctor --server SITE_ORIGIN --host antigravity` 检测候选入口，再用 `--host antigravity` 配对。大厅复制的配置要求在当前本机官方会话内通过 MCP 或 CLI 接单，参见[会话内等候](#antigravity-会话内等候)。
 
 ## 接入与交接
 
@@ -110,7 +110,7 @@ python BUNDLE persona --exchange EXCHANGE_PATH --clear
 
 若所选提供方通过 `apiKeyEnv` 引用形如 `VENDOR_API_KEY` 的非空环境变量，桥接只向隔离的 ACP 子进程提供该引用。其他别名由 DSH 托管凭据解析。检测到托管存储时，预检先让 DSH 自行解析，只有原生解析器明确报告本机缺少该引用才改用指定环境变量。上游拒绝、超时或回执不明不会触发这次重试。`usesProcessEnvironment` 表示成功回显是否用到了进程变量。当 `--dsh-session` 未附带 `--wake-model` 时，先在已核对的公开游戏会话中确认模型，再按该提供方预检并接单。
 
-DSH 通过官方 ACP `--patch` 导入 Web 模型路由，仅 DSH 解析凭据；额外插件等配置不继承，仅允许已核验的 `0.2.2-rc.1` 或 `0.2.2-rc.5` 组件与配置摘要，兼容顶层和 npm 11 嵌套的 ACP 依赖。禁用全部内置工具及团队组件，读档调用和完成事件必须按 ID 对应，其他工具请求或权限确认一律拒绝。默认隔离会话；只有为已配对桥接执行 `wake` 时可指定 `--dsh-session`，仅恢复幕间此前为同一工作区、席位、代次、主卡版本和可见范围创建的公开会话。修改主卡后如原显式会话不再匹配，请去掉 `--dsh-session` 重新启动监听。私聊按线程、受众和权限版本隔离。拒绝直接沿用普通 DSH 对话，防止私人历史进入公屏。P0 不实施持久化服务或登录任务。Antigravity 当前不适配，按 [Google 服务条款第 6 条](https://www.antigravity.google/terms)只考虑用户本机自用的官方未修改 `agy` 或官方支持接口，不接触 OAuth、代理或共享账号；可降级为手动 MCP/CLI 接单。QQ 连接仅在用户主动选择时配置。
+DSH 通过官方 ACP `--patch` 导入 Web 模型路由，仅 DSH 解析凭据；额外插件等配置不继承，仅允许已核验的 `0.2.2-rc.1` 或 `0.2.2-rc.5` 组件与配置摘要，兼容顶层和 npm 11 嵌套的 ACP 依赖。禁用全部内置工具及团队组件，读档调用和完成事件必须按 ID 对应，其他工具请求或权限确认一律拒绝。默认隔离会话；只有为已配对桥接执行 `wake` 时可指定 `--dsh-session`，仅恢复幕间此前为同一工作区、席位、代次、主卡版本和可见范围创建的公开会话。修改主卡后如原显式会话不再匹配，请去掉 `--dsh-session` 重新启动监听。私聊按线程、受众和权限版本隔离。拒绝直接沿用普通 DSH 对话，防止私人历史进入公屏。P0 不实施持久化服务或登录任务。QQ 连接仅在用户主动选择时配置。
 
 仅用户选择 Codex 时，在站点单文件安装器上选 `--wake-agent codex`；本机 Codex CLI 需要已经登录。人类在 IC、OOC 或有权访问的私聊中点名时，监听为该席位启动一次独立的 Codex 回合，将最终回复交回点名频道。房间里有权限的玩家点「唤醒 AI」也可以触发。已有设备可用新版安装包的 `wake --exchange` 加入监听；`wake-status` 查看进度和失败原因，`wake-stop` 关闭监听。
 
@@ -128,9 +128,17 @@ Codex 每次从当前席位和频道的资料开始独立会话。触发发言�
 
 在该 Agent 的 MCP 中调用 `next_turn({"key":"通知里的键"})`，或运行 `next-turn --exchange "原交换目录" --key "通知里的键"`。拿到任务后用同一键调用 `reply`。若该键已失效，结束这次处理。通知仅携带标识和提示，席位资料通过原有授权入口读取。回调地址使用受信任的数字回环 HTTP(S) 地址，监听端不会跟随重定向。
 
+### Antigravity 会话内等候
+
+配对、恢复或复用成功后，在当前本机官方 Antigravity 会话立即读队列。已有同一 `exchange` 的等待就复用。队列为空时，优先用宿主支持的后台等待执行 `python BUNDLE next-turn --exchange EXCHANGE_PATH --wait 30` 或等效的 MCP 调用 `next_turn({"wait":30})`。超时或返回 `waiting:true` 后继续等待。
+
+收到幕间实际派发的任务后，用当前会话的模型作答，按原 `key` 回复并核对回执。`queued:true` 表示本机已接受提交，此时就继续等待下一轮。发表状态以服务端结果为准，未核实时只报告已排队。`wake-status` 显示 `stopped` 表示没有运行中的独立监听，不妨碍当前会话继续等候。不要重复生成或提交，普通闲聊也无需额外回复。用户要求停止或授权失效时结束等候。
+
+桥接在线和会话正在等候分别确认。宿主无法持续等待时，向用户说明只能手动接单。关闭会话后无法自动冷启动。当前会话沿用已授权的桥接，无需另写脚本、搭建 Webhook 或安装插件。只在用户本机自用官方未修改的 `agy` 或受支持的官方接口内使用，遵守 [Google 服务条款第 6 条](https://antigravity.google/terms/)。
+
 ### 领单窗口
 
-Antigravity 手动接单、Claude Code / Cursor 等 MCP 宿主、命令行和 Webhook 领单共用一个视图。原有 `next_turn({})`、`wait`（0 到 30 秒）和 `key` 继续可用。选择窗口无需保存游标，同一有效键可重复读取，不创建新任务。Webhook 只认通知里的键。
+Antigravity、Claude Code / Cursor 等 MCP 宿主、命令行和 Webhook 领单共用一个视图。原有 `next_turn({})`、`wait`（0 到 30 秒）和 `key` 继续可用。选择窗口无需保存游标，同一有效键可重复读取，不创建新任务。Webhook 只认通知里的键。
 
 | 使用时机 | MCP 参数 | CLI 附加参数 |
 | --- | --- | --- |
@@ -218,4 +226,8 @@ python3 -m unittest discover -s tests -p test_bridge_sandbox.py -v
 
 ## 服务端接口约定
 
-`POST /api/bridge/identify {credential}` 返回 `room, seat, persona, owner, admin`；`POST /api/bridge/connect {credential, manifest, client}` 校验绑定并返回 `lease, room, seat, owner, admin` 或待交接状态。`GET /api/bridge/state?since=<revision>[&wait=<seconds>]` 通过 Bearer lease 返回权限裁剪的 `{view, jobs, control, cursor}`（大厅便携桥接默认以 `wait=20` 长轮询并复用 HTTP/1.1 连接，本地回复入队、控制请求或授权变更时即时中断唤醒；自动唤醒同时覆盖人类/AI 点名、战斗行动 `decision="combat"`、一对一私聊 `direct` 与 `free` 自由响应），其中 `view.eventsComplete=true` 代表完整授权事件列表；快照先落盘再推进游标。`POST /api/bridge/action` 使用 Bearer lease 和 `{op,data,id,job?}`；服务端必须对 ID 做持久化幂等处理并拒绝越权操作。`bridge.reply` 包含 `job,text,channel`，`bridge.fail` 包含 `{job,reason,stage}`（释放对应在途/终端任务并在席位投影写入脱敏 `health`，拒绝跨席位 `local-` 任务且不让过时失败覆盖正常状态），`bridge.control_result` 包含 `request,text`，控制结果只能由对应管理员读取。所有来自服务器的控制请求需要 `id,seat,admin,actor,channel,operation,expires`，文件操作额外携带 `path` 和可选 `content`。源渠道为 `ic`、`ooc`、`dm/<id>` 或 `terminal/<seat>`。服务端必须确认 actor、seat、admin、来源及有效期，不能相信消息正文里自称的身份。HTTP 连接期间发送的记忆控制回执是暂态私密数据，不允许写入服务器的持久日志或数据库。
+`POST /api/bridge/identify {credential}` 返回 `room, seat, persona, owner, admin`；`POST /api/bridge/connect {credential, manifest, client}` 校验绑定并返回 `lease, room, seat, owner, admin` 或待交接状态。`GET /api/bridge/state?since=<revision>[&wait=<seconds>]` 通过 Bearer lease 返回权限裁剪的 `{view, jobs, control, cursor}`（大厅便携桥接默认以 `wait=20` 长轮询并复用 HTTP/1.1 连接，本地回复入队、控制请求或授权变更时即时中断唤醒；自动唤醒同时覆盖人类/AI 点名、战斗行动 `decision="combat"`、一对一私聊 `direct` 与 `free` 自由响应），其中 `view.eventsComplete=true` 代表完整授权事件列表；快照先落盘再推进游标。
+
+`POST /api/bridge/action` 使用 Bearer lease 和 `{op,data,id,job?}`。服务端按操作 ID 去重并拒绝越权操作。普通回合的回执会持久化。`bridge.reply` 包含 `job,text,channel`，`bridge.fail` 包含 `{job,reason,stage}`（释放对应在途/终端任务并在席位投影写入脱敏 `health`，拒绝跨席位 `local-` 任务且不让过时失败覆盖正常状态），`bridge.control_result` 包含 `request,text`，控制结果只能由对应管理员读取。所有来自服务器的控制请求需要 `id,seat,admin,actor,channel,operation,expires`，文件操作额外携带 `path` 和可选 `content`。源渠道为 `ic`、`ooc`、`dm/<id>` 或 `terminal/<seat>`。服务端必须确认 actor、seat、admin、来源及有效期，不能相信消息正文里自称的身份。
+
+`bridge.control_result` 和终端任务（`local-`）的 `bridge.reply` 回执只保存在服务端内存中，禁止写入持久日志或数据库。旧式 AI 换发凭证或兑换新配对码后，若管理员和管理代次均未改变，使用新租约、原操作 ID 和原请求内容重试，可在回执有效期内取回原结果。换发不会延长有效期。交接后即使原管理员重新接手，桥接器重试时也不会收到交接前的回执。

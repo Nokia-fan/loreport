@@ -149,6 +149,41 @@ class RuntimePrivacyTests(unittest.TestCase):
         self.now += 3600
         self.assertEqual(self.records(), {})
 
+    def test_rotation_keeps_original_receipt_expiry_and_respects_epoch_changes(self):
+        request = self.control()
+        data = {"request": request["id"], "text": "done"}
+        key = (self.rid, self.ai, "result")
+        with self.app.db.transaction(True) as con:
+            # A receipt staged before rotation must survive the same commit.
+            result = self.action(con, "bridge.control_result", "result", data, self.ai)
+            state = load_room(con, self.rid)
+            room.rotate_credential(con, state, state["seats"][self.ai])
+            self.assertEqual(con.runtime.receipt(*key)[1], result)
+
+        self.now += 299
+        with self.app.db.transaction(True) as con:
+            state = load_room(con, self.rid)
+            room.rotate_credential(con, state, state["seats"][self.ai])
+        with (
+            self.assertRaisesRegex(RuntimeError, "rollback"),
+            self.app.db.transaction(True) as con,
+        ):
+            state = load_room(con, self.rid)
+            seat = state["seats"][self.ai]
+            # The same admin can return after a handover in another process.
+            seat["agentEpoch"] = 2
+            room.rotate_credential(con, state, seat)
+            self.assertIsNone(con.runtime.receipt(*key))
+            del seat["agentEpoch"]
+            room.rotate_credential(con, state, seat)
+            self.assertIsNone(con.runtime.receipt(*key))
+            raise RuntimeError("rollback")
+        with self.app.db.transaction() as con:
+            self.assertEqual(con.runtime.receipt(*key)[1], result)
+        self.now += 2
+        with self.app.db.transaction() as con:
+            self.assertIsNone(con.runtime.receipt(*key))
+
     def test_rollback_preserves_existing_private_state(self):
         terminal = self.terminal()
         control = self.control()

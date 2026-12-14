@@ -350,6 +350,34 @@ class AsyncRoomHTTP(unittest.TestCase):
         self.assertEqual(401, self.read(other)[0])
         self.assert_parked(0)
 
+    def test_delete_account_wakes_parked_browser_and_bridge_after_commit(self):
+        path = self.room()
+        guest_id, guest = self.user("departing")
+        _, admin = self.user("site admin", "admin")
+        invite = self.api(path, token=self.token)["invite"]
+        self.api("/api/join", {"invite": invite}, token=guest)
+        ai = self.act(path, "seat.add", {"name": "Bot"}, token=guest)
+        credential = {"credential": ai["credential"]}
+        identity = self.api("/api/bridge/identify", credential)
+        lease = self.api("/api/bridge/connect", dict(credential, manifest=identity))["lease"]
+        revision = self.api("/api/bridge/state", lease=lease)["cursor"]
+        browser = self.wait(path, revision, token=guest)
+        owner = self.wait(path, revision, token=self.token)
+        bridge = self.wait("/api/bridge/state", revision, lease=lease)
+        self.assert_parked(3)
+        endpoint = f"/api/admin/users/{guest_id}/delete"
+        impact = self.api(endpoint, token=admin)["impact"]
+        self.api(endpoint, {"impact": impact, "confirmName": "wrong"}, token=admin, status=400)
+        self.assert_parked(3)
+        self.api(endpoint, {"impact": impact, "confirmName": "departing"}, token=admin)
+        self.assertEqual(self.read(browser)[0], 401)
+        self.assertEqual(self.read(bridge)[0], 401)
+        code, refreshed, _ = self.read(owner)
+        self.assertEqual(code, 200)
+        self.assertGreater(refreshed["revision"], revision)
+        self.assertEqual([s["owner"] for s in refreshed["seats"]], [self.owner])
+        self.assert_parked(0)
+
     def test_terminal_wake_reaches_authorized_browser_and_bridge_only(self):
         room = self.room()
         _, guest = self.user("guest")

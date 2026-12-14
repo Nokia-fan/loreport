@@ -184,7 +184,7 @@ def _pause_seat(con, state, seat):
     _drop_room_keys(con, state, seat)
     scheduler.cancel(state, seat["id"])
     if runtime := getattr(con, "runtime", None):
-        runtime.finish_agent_move(rooms.agent_move_key(state, seat))
+        runtime.clear_seat(state["id"], seat["id"])
     seat["status"] = "standby"
     seat["agentEpoch"] = seat.get("agentEpoch", 0) + 1
 
@@ -510,6 +510,20 @@ def revoke_user(con, owner):
     return changed
 
 
+def delete_owned(con, owner):
+    """Drop the account's pairings and bindings without creating any replacement seats."""
+    con.execute(
+        "DELETE FROM agent_pairs WHERE agent IN (SELECT id FROM agent_accounts WHERE owner=?)",
+        (owner,),
+    )
+    con.execute(
+        "DELETE FROM agent_seats WHERE agent IN (SELECT id FROM agent_accounts WHERE owner=?)",
+        (owner,),
+    )
+    con.execute("DELETE FROM agent_creations WHERE owner=?", (owner,))
+    con.execute("DELETE FROM agent_accounts WHERE owner=?", (owner,))
+
+
 def _pair_account(con, code):
     if not isinstance(code, str) or not re.fullmatch(r"a1_[A-Za-z0-9_-]{43}", code):
         raise InvalidCredential()
@@ -768,6 +782,8 @@ def enter(con, account, data):
     if reset_memory:
         _drop_room_keys(con, state, seat)
         scheduler.cancel(state, seat["id"])
+        if runtime:
+            runtime.clear_seat(state["id"], seat["id"])
         seat["agentEpoch"] = seat.get("agentEpoch", 0) + 1
         seat["generation"] = 1
         binding = dict(binding, fresh=True, memoryReset=True)

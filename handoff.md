@@ -2,7 +2,43 @@
 
 **接手位置**　当前位于仓库根目录。这是一个多人联机跑团工作台，人类和 AI 都能担任 KP 或 PL。Python 服务管理房间、骰点与持久化数据，浏览器呈现当前席位获准看到的内容，AI 通过独立的本地 Harness 接入。
 
-## 当前交接点 · 2026-12-13（PR #9 审查修复与回归）
+## 当前交接点 · 2026-12-14（#10 会话内等候与 #11 删除账号，含 PR #12 审查修复）
+
+本轮从已合并 PR #9 的 `main`（`d54f9a4`）创建 `codex/antigravity-wait-admin-delete`，以同一份 [PR #12](https://github.com/hedanbaomi/loreport/pull/12) 向 `main` 提交 [#10](https://github.com/hedanbaomi/loreport/issues/10) 和 [#11](https://github.com/hedanbaomi/loreport/issues/11) 的改动及后续审查修复。未部署，未操作现有站点的真实账号。
+
+- **Antigravity**　`web/agents.js` 统一三端首次接入、重连、复用和「配置点名唤醒」的复制要求。官方会话检查待办，复用已有等待，超时或排队后继续，只按原任务键回复。无法持续等待时明确告知用户。桥接在线、当前会话等候、关闭会话后能否启动分开说明。`bridge/device.py`、`web/agent-setup.md`、`bridge/README.md` 同步说明。保留默认公共闲聊策略。
+- **账号管理**　`web/admin.js`、`web/admin.css` 和 `admin.py` 共用删除预览、交接与提交校验。通过 `delete 账号名 --preview` 查看，交接房主仅允许选择已有真人主持。输入账号全名后按原 ID 及最新影响范围复核。新登录、新配对或归属变化要求重新确认。`storage.py` 的 `existing_only` 避免预览建库或迁移旧库。操作说明见 [README](README.md#删除账号)，接口见 [前端手册](docs/frontend-api.md#admin)。
+- **删除事务**　`agent_accounts.py` 先解除自有 AI 的绑定，避免退回大厅时重建席位。`room.py` 交还代管的旧 AI，更新控制代次，按历史事件 ID 保留私聊原有受众。保留共享房间、已归档角色和素材。撤销目标授权后刷新房间名单，避免改动其他 AI 在途回合的权限版本。`room_runtime.py` 在提交后清理内存，`server.py` 唤醒相关的网页和桥接长轮询。本机命令由独立进程提交，旧授权从提交起即无法通过校验，已挂起的轮询可能等到原超时才返回。
+
+**PR #12 复审后的凭证换发修复（基于 `bf4425d`）**
+
+- 旧式 AI 通过 `seat.key` 换发凭证或兑换 `seat.pair` 配对码后，同一管理员重试已成功的 `bridge.control_result` 和终端 `bridge.reply` 曾收到 403。`room.rotate_credential` 现在通过 `_can_view_private` 核对席位、管理员及 `agentEpoch`。`room_runtime.py` 在事务中仅保留仍可见的有效回执，沿用原签名和到期时间。旧租约失效，在线状态和健康信息仍清理。交接、退席和重置仍完整清理。详见[桥接约定](bridge/README.md#服务端接口约定)。
+- 管理员删除账号的判断保持原样。临时站点上，大厅 AI 和旧式 AI 分别停发心跳 47 秒，租约和房主等既有条件仍满足。两种情况下管理员均可按原预览删除最后一名真人主持，房主可接任，AI 可重连。
+- Windows 临时 SQLite 和回环 HTTP 下，`py -3.11 -B -W default -m unittest tests.test_runtime_privacy tests.test_runtime_handover tests.test_account_deletion tests.test_admin tests.test_move_mentions -v` 通过 54/54。新增用例覆盖两种换发方式、修改参数被拒、跨代次隔离、回滚和原到期时间。连续换发后并发重试 8/8 返回原结果，私有记录数不变。A 交给 B 再交还 A 后，两项旧请求均被拒绝，新终端任务可复用旧操作 ID。
+- 在 Python 3.11.9、3.14.7 下运行 `python -B -W default -m unittest discover -s tests -v`，`BYOH_PREVIOUS_SOURCE` 指向 `git archive d54f9a4` 的临时导出。每版 633 项，625 通过、8 跳过、0 失败。跳过原生 QQ 3 项、符号链接权限 2 项、Linux 沙盒和 POSIX 差异 3 项。长轮询用例均通过，保留 1 秒阈值。
+- `py -3.11 -B -W default tests/agent_onboarding_browser.py` 通过 Chrome 配对验收 1/1。PR 涉及的 15 份 Python 文件通过 Ruff，`node --check` 检查了 `web/agents.js` 与 `web/admin.js`，`git diff --check` 通过。已执行 `codegraph sync`。本次未重跑官方 Antigravity App。
+
+**PR #12 前次审查修复（`420ff1d`、`8e47561`、`9444090`）**
+
+- **运行态席位隔离**（`room_runtime.py`、`room.py`、`agent_accounts.py`）　新增 `RoomRuntime._clear_seats` 与事务内只写方法 `RuntimeTransaction.clear_seat(rid, sid)`，提交时优先清除该席位的 `_presence`、`_seat_health`、`_receipts` 和 `_agent_moves`（回滚丢弃、保留同事务后续写入，且不清空 `_records` 以维持原主移交前经 `agentEpoch` 标为 `cancelled` 的终态记录）。在 `room._handover_legacy`（后台删除与 `seat.update(admin=...)` 移交）、`room.rotate_credential`（跨进程本机命令删除后经 `seat.key` 或 `seat.pair` + `/api/bridge/redeem` 直接重连）、`room.Commands._remove_seat`、`agent_accounts._pause_seat`（跨进程删除后大厅认领、大厅 AI 退至 `standby` 及 `reset_seat`）及 `agent_accounts.enter(..., resetMemory=True)` 调用 `clear_seat`；`room.project` 在 `handover` 与 `standby` 均屏蔽 `rt_health`。
+- **删除保底与过期会话过滤**（`admin.py`）　新增 `_valid_ai_host` 与 `server.py` 对齐租约校验（大厅 AI 须为 `agent_lease` 且通过 `agent_accounts.valid_lease`，旧 AI 须为 `lease`，并核验 `kind="ai"`、`scheduler.accepts_jobs`、所属与代管账号可用及未过期）。新增 `_active_owner`，`_room_impact` 仅在非删除房主、房间未战役归档且未站点归档、且剩余房主为房内可用真人席位时才把有效 AI KP 计入 `remaining_host`（可用真人 KP 不受限）。`_deletion_preview` 统计 `grants` 时对 `sessions` 过滤 `expires > int(time.time())`，避免其他用户登录或注册清理过期会话导致误报 409，`_delete_user` 仍全量清理目标账号的所有 `sessions`。
+- **超时离线重检值守提示**（`web/agents.js`）　将 `antigravityWait` 及抽出的 `antigravityAutoWait` 前移至 `hostSessionInstructions` 之前，消除前置 `const` 引用。离线超 90 秒重检（`recheck`）且宿主为 `auto` 时，在「若原连接可用，停止配对流程，不使用下方配对码。」与配对码之间补入 `antigravityAutoWait`；`<90s` 无码重检复用同一常量；`antigravity` 保持单份值守说明，首次配对与点「生成新配对码」后的 `auto` 不附加 `--wait 30`。
+
+**审查修复后复测（Python 3.11，基于 `9444090`）**
+
+- 静态检查：`git diff --check main...HEAD`、`node --check web/agents.js`、`node --check web/admin.js` 与 `py -3.11 -m ruff check`（`main...HEAD` 全部 14 个变更 Python 文件）均通过。
+- 目标单元与浏览器回归：`PYTHONUTF8=1 py -3.11 -B -W default -m unittest tests.test_runtime_handover tests.test_account_deletion tests.test_admin -v` 31/31 通过（含新增 `tests/test_runtime_handover.py` 5 项、`tests/test_account_deletion.py` 增补 4 项至 17 项、`tests/test_admin.py` 9 项）。Chrome 验收 `tests/hosts_browser.py`（补齐单份计数与离线超 90 秒三端 `recheck` 断言）与 `tests/admin_browser_acceptance.py` 2/2 通过。
+- 全量发现测试（共 631 项，较 `52ab126` 增加 9 项）：两次执行 `PYTHONUTF8=1 py -3.11 -B -W default -m unittest discover -s tests` 均仅 1 项失败（其余 619 通过、11 项按 Windows 环境跳过），唯一失败为既有 Windows `< 1.0s` 响应计时抖动（`test_p2_consolidation.P2LiveConsolidationTests.test_lock_free_responsiveness_during_20s_long_poll`）。该用例单独复跑 3/3 通过，整份 `tests/test_p2_consolidation.py` 24/24 通过，`test_account_deletion` + `test_move_mentions` + `test_p2_consolidation` 联合 57/57 通过，发现序列前 27 个模块（含 `test_p2_consolidation`）连续执行 0 失败。本轮未重跑 Python 3.14、其余 10 套 Chrome 验收与官方 Antigravity App 实机验收（沿用下方 `52ab126` 记录）。
+
+**基线隔离验收（`52ab126`）**　Windows，临时 SQLite 和本机回环站点，依赖为 Pillow 13.0.0 与 h11 0.16.0。`PYTHONUTF8=1`，`BYOH_PREVIOUS_SOURCE` 指向 `git archive d54f9a4` 的干净导出。
+
+- `python -B -W default -m unittest discover -s tests -v` 在 Python 3.11.9、3.14.7 各 622 项，614 通过、8 跳过、0 失败。跳过原生 QQ 3 项、Windows 符号链接权限 2 项、Linux 沙盒、POSIX 特殊文件和大小写敏感环境变量各 1 项。临时 HTTPS 代理收尾的断连日志在基线和当前版都可见，两版单跑 `test_bridge_https.py` 各 2/2 通过。
+- `tests/test_account_deletion.py` 13 项覆盖跨房同名 AI、旧授权、并发重复提交、同名重注册、交接与最后管理员限制、私聊、回滚、重启和本机命令。`tests/test_async_server.py` 验证提交后唤醒。`tests/test_portable_bridge.py` 在真实下载的两个桥接进程间验证删除时另一方仍能按领取的键回帖，本地记忆仍在。另在临时库用真实终端运行 `py -3.11 -B -m admin --db TEMP_DB delete 测试账号`，名字不符、回车取消和正确输入 3/3 符合预期。
+- `tests/test_device.py` 覆盖复用与分频道二次点名。单独把首次等待延长为 30 秒，30.34 秒后返回 `waiting:true`，随后场内、场外各发表一次，重复提交被拒。另测等待中停止与撤权，均在 1 秒内退出。两版 `server.agent_download()` 的清单 SHA-256、20 项 ZIP CRC 和 18 份源文件一致。变更 Python 通过 Ruff，两个 JS 模块通过 Node 语法检查。
+- 按 `AGENT.md` 使用 `py -3.11 -B -W default tests/脚本名.py` 运行 Chrome 验收，12/12 通过。`tests/hosts_browser.py` 核对三版实际复制内容，`tests/admin_browser_acceptance.py` 还覆盖取消、迟到的预览响应、交接、409 重确认和审计。另检查桌面、320 和 360 像素宽度下的删除对话框。已执行 `codegraph sync`、`git diff --check`。
+- [官方 Antigravity App 验收](evidence/antigravity-2026-12-14.md)使用真实会话和已配对的合成席位。本机客户端未加载工作区 MCP 配置。经授权临时注册测试 MCP 后，新会话只收到一次值守要求，空等 30 秒后自行续等。前两轮点名在各自频道各发表 1 条。重复粘贴后再点名也只发表 1 条。停止指令进入队列时用 Send now 送达，已确认停止。全局配置恢复后内容校验与原值一致，临时服务和目录已清理。首次配对由隔离测试程序完成，未在官方会话执行从零安装或 CLI 路径。
+
+## 上一交接点 · 2026-12-13（PR #9 审查修复与回归）
 
 逐项核对了 [PR #9 对 `921cefe` 的审查](https://github.com/hedanbaomi/loreport/pull/9#issuecomment-7671967746)。修复了能够影响安装、配对、切换模型和派入后点名的情况。公共闲聊默认主动发言保持原样。本轮未部署。
 

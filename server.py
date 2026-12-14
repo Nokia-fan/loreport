@@ -79,7 +79,7 @@ UI_MIME_TYPES = {
 ROOM_ROUTE = re.compile(
     r"/api/rooms/([0-9a-f]+)(?:/(action|export|maps/[^/]+|audio/[0-9a-f]{64}))?"
 )
-ADMIN_ACCOUNT = re.compile(r"/api/admin/users/([0-9a-f]{24})(?:/(password|sessions))?")
+ADMIN_ACCOUNT = re.compile(r"/api/admin/users/([0-9a-f]{24})(?:/(password|sessions|delete))?")
 FAIL_STAGES = frozenset({"wake", "generate", "parse", "policy", "submit", "unknown"})
 
 
@@ -1016,7 +1016,7 @@ class Handler:
                     ).fetchone()
                 result, _ = admin.handle(con, actor, path, post, params, data)
                 if account:
-                    include_bridge = account[2] == "password" or bool(
+                    include_bridge = account[2] in ("password", "delete") or bool(
                         before and not before["disabled"] and result["disabled"]
                     )
                     revoke_user = include_bridge or bool(
@@ -1438,7 +1438,7 @@ class Handler:
             return self.send(401, {"error": "登录或席位租约已失效"})
         except PairingChanged:
             return self.send(409, {"error": "席位状态已变化，请重新检查配对信息"})
-        except agent_accounts.TargetChanged as exc:
+        except (agent_accounts.TargetChanged, admin.ImpactChanged) as exc:
             return self.send(409, {"error": str(exc)})
         except PermissionError as exc:
             return self.send(403, {"error": str(exc)})

@@ -378,6 +378,50 @@ class PortableBridgeTests(unittest.TestCase):
         self.worker.wait(timeout=12)
         self.assertIn("offline", self.tool("status")["error"])
 
+    def test_account_deletion_retires_only_its_worker_while_peer_holds_a_turn(self):
+        from contextlib import closing
+
+        import admin
+        from storage import Database, new_password
+
+        password = "this-temporary-site-only"
+        with closing(Database(self.root / "site.sqlite3", existing_only=True)) as db:
+            with db.transaction(True) as con:
+                admin._local_create(con, {"name": "Test operator"}, "Site admin", new_password(password))
+        root, guest = Player(self.origin), Player(self.origin)
+        root.api("/api/login", {"name": "Site admin", "password": password})
+        target = guest.api("/api/register", {"name": "Departing", "password": password})["user"]
+        path = "/api/rooms/" + self.a
+        guest.api("/api/join", {"invite": self.owner.api(path)["invite"]})
+        current = self.owner.api("/api/agents", {"name": "Echo", "requestId": uid()})
+        self.start(current)
+        mine = self.move(self.a)
+        self.ready(self.a)
+        other = guest.api("/api/agents", {"name": "Echo", "requestId": uid()})
+        agent = "/api/agents/" + other["id"]
+        theirs = guest.api(agent + "/room", {"room": self.a})["activeSeat"]
+        code = guest.api(agent + "/pair", {"requestId": uid()})["code"]
+        peer = self.process([*self.command, "--server", self.origin, "--worker"])
+        peer.stdin.write(code + "\n")
+        peer.stdin.close()
+        report = self.read(peer)
+        self.assertEqual(report["target"]["seat"], theirs)
+        memories = list(self.home.rglob("manifest.json"))
+        self.assertTrue(any(load_json(f).get("seat") == theirs for f in memories))
+        self.owner.action(self.a, "chat.send", {"text": "everyone", "mentions": [mine, theirs]})
+        turn = self.next_turn(self.a)
+        endpoint = "/api/admin/users/" + target["id"] + "/delete"
+        root.api(endpoint, {"confirmName": target["name"], "impact": root.api(endpoint)["impact"]})
+        peer.wait(timeout=15)
+        self.assertIsNone(self.worker.poll())
+        self.assertTrue(all(f.is_file() for f in memories))
+        result = self.tool("reply", key=turn["key"], text="continued")
+        self.assertEqual(result, {"queued": True})
+        self.eventually(lambda: any(e["seat"] == mine and e["text"] == "continued"
+                                    for e in self.owner.api(path)["events"]))
+        self.owner.api(self.agent + "/disconnect", {})
+        self.worker.wait(timeout=12)
+
     def test_master_card_follows_agent_without_repairing_or_uploading(self):
         card = self.home / "主卡 one.md"
         other = self.home / "主卡 two.txt"

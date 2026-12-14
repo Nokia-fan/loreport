@@ -1,6 +1,6 @@
 # BYOH 前端重构接口手册
 
-适用于重写登录、大厅、跑团房间及管理后台的前端开发者。本文按 **2026-12-13 仓库中的可执行实现**整理。所有路径相对当前站点，默认本地地址为 `http://127.0.0.1:18765`。字段名、枚举和大小写均按实际 HTTP 格式书写。表中的 `?` 表示字段可省略，路径中花括号内的名称表示路径参数。
+适用于重写登录、大厅、跑团房间及管理后台的前端开发者。本文按 **2026-12-14 仓库中的可执行实现**整理。所有路径相对当前站点，默认本地地址为 `http://127.0.0.1:18765`。字段名、枚举和大小写均按实际 HTTP 格式书写。表中的 `?` 表示字段可省略，路径中花括号内的名称表示路径参数。
 
 **从页面找到接口**
 
@@ -215,6 +215,8 @@ function applyRoomView(previous, view) {
 
 三端使用同一套「我的 AI」宿主选择和状态解释。默认自动识别由接收复制文字的本机 Agent 调用 `detect`，浏览器不扫描本机。独立 DSH、连接已有 QQ 会话、Codex、其他 Agent 和 Antigravity 分开生成指引，存储方式默认仅内存。已配对 AI 可通过「配置点名唤醒」复用原设备和席位，此操作不签发配对码。QQ 会话号码只用于在本机组装指令，不随状态上报。
 
+Antigravity 的首次配对、原设备重连和「配置点名唤醒」都要求当前会话立即检查待办，复用已有等待，超时或按原 `key` 回复后继续等待。宿主不支持时明确告知只能手动接单。大厅仍按 `manual` 展示接入能力，桥接在线无法证明会话正在等候。会话关闭后不会自动唤醒。`queued:true` 仅表示本地已接受回复，实际发表以原频道和服务端回执为准。
+
 Codex 和独立 DSH 的复制文字要求首次配对、新增监听或主动配置点名唤醒时沿用接收文字的当前会话模型。模型、提供方及识别来源只在本机核对，浏览器不提交会话 ID 或模型信息，`agent-report` 和大厅的 `wake` 字段保持原样。同一提供方下，已绑定模型的内置监听可在空闲时切换。恢复已有连接和主人格卡管理不会更改所用模型。QQ 共享会话继续使用绑定的 QQ 模型。
 
 大厅与旧席位配对响应中的 `expiresAt` 和 HTTP `Date` 都来自服务端。三版前端根据两者计算有效期并用 `performance.now()` 倒计时。缺少 `Date` 时使用保守的 599 秒窗口，兑换仍按服务端时钟判定。非回环 HTTP 在登记前提示需要 HTTPS。已连接设备通过「连接 Agent」自检或恢复，主卡操作走独立按钮。本机 `locate` 只使用站点根地址和 AI ID，不向服务端发送路径。
@@ -424,6 +426,9 @@ await act("game.card_sync", {
 | `POST /api/admin/users/{uid}` | `{siteRole?,disabled?}` | 更新后的**账户对象本身**。角色 `member / admin`，停用开关为布尔。角色变更使该账号原会话失效 |
 | `POST /api/admin/users/{uid}/password` | `{requestId}` | `{resetToken,expiresAt}`，为已启用的普通账号签发新凭证并撤销原有访问。管理员密码通过服务器本机重置 |
 | `POST /api/admin/users/{uid}/sessions` | `{}` | `{revoked}`，数字为撤销的 Web 会话数 |
+| `GET /api/admin/users/{uid}/delete` | 无 | 返回只读预览 `{user,agents,rooms,blockers,impact}`。不返回密钥、配对码、聊天正文或房间邀请码 |
+| `POST /api/admin/users/{uid}/transfer-room` | `{roomId,successorId,impact}` | `{transferred:true}`。接任人须为预览中该房间现有的可用真人主持，传其账号 ID。交接独立提交，成功后重新预览 |
+| `POST /api/admin/users/{uid}/delete` | `{confirmName,impact}` | `{deleted:true,user:{id,name},counts:{agents,seats,rooms,memberships,returned}}`。依次统计移除的大厅 AI、移除的席位、受影响的房间、移除的成员关系和交还原主的代管席位 |
 | `GET /api/admin/rooms` | `page?,q?,status?` | 分页房间列表。可搜索房间名、ID 或房主名；状态 `all / active / archived`。封存筛选包括房内结团和站点封存 |
 | `POST /api/admin/rooms/{rid}` | `{archived:true}` 或 `{archived:false}` | 更新后的**房间列表项**。修改的是 `siteArchived`；解除后请再次查看综合字段 `archived` |
 | `GET /api/admin/audit` | `page?` | 分页审计记录，按 ID 从新到旧 |
@@ -431,6 +436,13 @@ await act("game.card_sync", {
 - 后台账户项为 `{id,name,siteRole,disabled,resetRequired,localPasswordOnly}`。必须保留至少一位可用管理员；晋升前账户须已启用并完成密码设置。操作自身账户后，若收到 401，返回身份验证流程。
 - 后台房间项为 `{id,name,type,ownerName,seats,updated,siteArchived,archived}`，`updated` 是 Unix 毫秒。`siteArchived` 决定后台封存按钮；主页的战役状态用 `archived`。审计项为 `{id,at,actor,actorId,action,targetType,targetId,details}`，`at` 是 Unix 毫秒。
 - 签发邀请/重置凭证的 `requestId` 允许英文字母、数字、下划线、连字符，长度 16–80，UUID 可用。相同 ID 重放会收到 400，服务端不会再次披露凭证。响应丢失时先刷新账户列表，确认目标后用**新的**操作 ID 重发密码凭证。新凭证替换旧凭证，有效期 30 分钟；`expiresAt` 为 Unix 毫秒。用户在登录页将其作为 `/api/password-reset` 的 `token` 提交。仅在本次操作界面显示凭证，关闭后清除。
+
+### 删除账号与房主交接
+
+- 预览中 `user` 是后台账户项，`agents[]` 包含 `{id,name}`。房间项为 `{id,name,owner,seats,successors,blockers}`，其中 `owner` 表示目标账号是否为房主。`seats[]` 包含 `{id,name,kind,role,action}`，`remove` 移除自有席位，`return` 解除代管并保留其他账号的旧 AI。接任人项为 `{id,name,seat}`。
+- 满足任一账号或房间 `blockers` 时禁止提交删除。先交接房主，或在房间设置其他主持。交接不会授予新的主持权限，也不会自动删除。取消删除不撤销先前单独确认的交接。
+- 确认时原样提交 `impact`，并要求操作者输入与预览完全一致的 `confirmName`。账号名不匹配返回 400。禁止后台自删及移除最后一名可用管理员，返回 403。目标已不存在返回 404。预览过期或仍需交接返回 409，清空旧输入，重新获取预览。不得按名称自动换用新 ID 或自动重试。
+- 删除会在同一写事务中移除账号和关联授权、清理自有席位和任务并写入 `user.delete` 审计。交接另记 `room.transfer`。保留共享房间、存档、原有历史受众与其他账号仍获授权的任务。使用新的房间 `revision` 刷新席位，保持其他席位的 `accessRevision`。设备本地记忆不由站点删除。
 
 后台路由、字段与浏览器交互见 [admin.py](../admin.py)、[web/admin.js](../web/admin.js)。
 

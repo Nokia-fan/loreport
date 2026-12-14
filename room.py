@@ -411,10 +411,18 @@ def visible(room, seat, event):
         return True
     if channel.startswith("dm/") and not acl:
         thread = room.get("threads", {}).get(channel[3:])
-        members = thread.get("members", ()) if thread else ()
+        members = set(thread.get("members", ())) if thread else set()
+        # The moderator fallback uses membership at publication. Removing a
+        # seat must not turn a restricted audience into a full thread audience.
+        if thread and thread.get("_departures"):
+            event_id = event.get("id")
+            members.update(
+                sid for sid, last_event in thread["_departures"].items()
+                if type(event_id) is not int or event_id <= last_event
+            )
         if (
             members
-            and set(members).issubset(audience)
+            and members.issubset(audience)
             and seat["id"] not in members
             and can(seat, "secrets")
         ):
@@ -537,7 +545,7 @@ def private_view(con, room, seat):
 
 
 def current_agent_work(seat, record):
-    return not seat.get("agentId") or record.get("_agentEpoch") == seat["agentEpoch"]
+    return record.get("_agentEpoch") == seat.get("agentEpoch")
 
 
 def seen(con, room, seat):
@@ -586,7 +594,11 @@ def project(con, room, seat, since=None, with_events=True):
                 activities = scheduler.seat_activities(room)
             item["status"] = activities.get(item["id"], item["status"])
         if item["kind"] == "ai":
-            rt_health = runtime.seat_health(room["id"], item["id"]) if runtime else None
+            rt_health = (
+                runtime.seat_health(room["id"], item["id"])
+                if runtime and item["status"] not in ("handover", "standby")
+                else None
+            )
             wp_health = wake_health.get(item["id"])
             merged = None
             if rt_health and wp_health:
@@ -631,7 +643,7 @@ def project(con, room, seat, since=None, with_events=True):
         "settings": settings,
         "events": events(con, room, seat, since) if with_events else [],
         "threads": [
-            t
+            {key: value for key, value in t.items() if key != "_departures"}
             for t in room["threads"].values()
             if channel_access(room, seat, "dm/" + t["id"])
         ],
@@ -645,6 +657,63 @@ def project(con, room, seat, since=None, with_events=True):
             lambda: {"game": game.project(room, seat), "scenes": scenes.project(room, seat)},
         ),
     }
+
+
+def _handover_legacy(con, state, seat, admin):
+    scheduler.cancel(state, seat["id"])
+    con.execute("DELETE FROM keys WHERE room=? AND seat=?", (state["id"], seat["id"]))
+    seat["admin"] = admin
+    # A CLI handover can run in a different process from the live terminal
+    # queue. An older request must stay inactive even if the same admin returns.
+    seat["agentEpoch"] = seat.get("agentEpoch", 0) + 1
+    seat["status"] = "handover"
+    if runtime := getattr(con, "runtime", None):
+        runtime.clear_seat(state["id"], seat["id"])
+
+
+def remove_account(con, state, user_id, agent_ids):
+    """Reconcile an entire account, preserving other owners' seats and the room archive."""
+    rid = state["id"]
+    removed = []
+    for seat in state["seats"].values():
+        owned = seat["owner"] == user_id
+        agent_id = seat.get("agentId")
+        if agent_id and (owned != (agent_id in agent_ids)):
+            raise ValueError("AI 席位与账号的归属不一致，已取消删除")
+        if not owned and seat["admin"] != user_id:
+            continue
+        sid = seat["id"]
+        if owned:
+            con.execute("DELETE FROM receipts WHERE room=? AND seat=?", (rid, sid))
+            removed.append(seat)
+        else:
+            # A legacy AI may be managed by someone other than its owner.
+            if human(seat) or agent_id:
+                raise ValueError("席位的代管关系不一致，已取消删除")
+            _handover_legacy(con, state, seat, seat["owner"])
+    if removed:
+        actor = next(
+            (s for s in state["seats"].values() if s["owner"] != user_id and s["role"] == "kp"),
+            removed[0],
+        )
+        commands = Commands(con, state, actor)
+        # Remove AI first so no in-flight action can migrate back to the lounge.
+        for seat in sorted(removed, key=human):
+            commands._remove_seat(seat)
+        if "game" in state:
+            # Keep character data and ledger entries, but release active bindings.
+            departed = {seat["id"] for seat in removed}
+            game_state = state["game"]
+            for card in game_state.get("cards", {}).values():
+                if card.get("seat") in departed:
+                    card["seat"] = None
+            if "collectedSeats" in game_state:
+                game_state["collectedSeats"] = [
+                    sid for sid in game_state["collectedSeats"] if sid not in departed
+                ]
+    # Saving advances the room revision and refreshes the roster. Affected
+    # leases are revoked above. Historical DM visibility is unchanged, so
+    # do not invalidate other seats' in-flight work via accessRevision.
 
 
 def issue_key(con, room, seat, kind="credential", *, expires=None):
@@ -670,6 +739,13 @@ def issue_key(con, room, seat, kind="credential", *, expires=None):
 
 def rotate_credential(con, room, seat):
     seat["status"] = "handover"
+    if runtime := getattr(con, "runtime", None):
+        # A new credential may follow a cross-process handover. Only retries
+        # still visible to this seat under its current admin and epoch survive.
+        runtime.clear_seat(
+            room["id"], seat["id"],
+            keep_receipt_for=lambda record: _can_view_private(room, seat, record),
+        )
     return issue_key(con, room, seat)
 
 
@@ -1322,14 +1398,24 @@ class Commands:
                             (r["id"], other["id"]),
                         )
                         other["status"] = "handover"
+                        if runtime := getattr(con, "runtime", None):
+                            runtime.clear_seat(r["id"], other["id"])
         else:
             scheduler.cancel(r, sid)
             con.execute("DELETE FROM keys WHERE room=? AND seat=?", (r["id"], sid))
             if subject.get("agentId"):
                 agent_accounts.detach_seat(con, r, subject)
+            if runtime := getattr(con, "runtime", None):
+                runtime.clear_seat(r["id"], sid)
         r["seats"].pop(sid, None)
+        last_event = None
         for thread in r.get("threads", {}).values():
             if sid in thread.get("members", []):
+                if last_event is None:
+                    last_event = con.execute(
+                        "SELECT COALESCE(MAX(id),0) FROM events WHERE room=?", (r["id"],)
+                    ).fetchone()[0]
+                thread.setdefault("_departures", {})[sid] = last_event
                 thread["members"] = [m for m in thread["members"] if m != sid]
 
         def _strip_seat(vis):
@@ -1526,13 +1612,7 @@ class Commands:
                         raise ValueError("管理员必须是房间内的人类用户")
                     if subject["admin"] == v:
                         continue
-                    scheduler.cancel(r, subject["id"])
-                    subject["admin"] = v
-                    self.con.execute(
-                        "DELETE FROM keys WHERE room=? AND seat=?",
-                        (r["id"], subject["id"]),
-                    )
-                    subject["status"] = "handover"
+                    _handover_legacy(self.con, r, subject, v)
                 elif k == "draft" and type(v) is bool:
                     subject[k] = v
                 elif k == "name":

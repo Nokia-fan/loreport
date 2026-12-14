@@ -8,13 +8,18 @@ import secrets
 import sqlite3
 import sys
 import time
+from contextlib import closing
+from pathlib import Path
 
 import agent_accounts
+import room as rooms
+import scheduler
 from storage import (
     ACTIVE_ACCOUNT,
     DEFAULT_DB,
     Database,
     account_name,
+    active_user,
     audit,
     digest,
     encode,
@@ -89,6 +94,16 @@ def _revoke_access(con, user_id):
     return rooms
 
 
+def _last_admin(con, row):
+    if row["site_role"] != "admin" or row["disabled"] or row["reset_required"]:
+        return False
+    return con.execute(
+        "SELECT 1 FROM users WHERE id!=? AND site_role='admin' AND "
+        + ACTIVE_ACCOUNT + " LIMIT 1",
+        (row["id"],),
+    ).fetchone() is None
+
+
 def _update_user(con, actor, row, data):
     _fields(data, {"siteRole", "disabled"})
     old_role, old_disabled = row["site_role"], bool(row["disabled"])
@@ -99,20 +114,8 @@ def _update_user(con, actor, row, data):
     if old_role == role and old_disabled == disabled:
         return _user_item(row), ()
 
-    if (
-        old_role == "admin"
-        and not old_disabled
-        and not row["reset_required"]
-        and (disabled or role != "admin")
-    ):
-        peer = con.execute(
-            "SELECT 1 FROM users WHERE id!=? AND site_role='admin' AND "
-            + ACTIVE_ACCOUNT
-            + " LIMIT 1",
-            (row["id"],),
-        ).fetchone()
-        if peer is None:
-            raise PermissionError("必须保留至少一名可用的站点管理员")
+    if (disabled or role != "admin") and _last_admin(con, row):
+        raise PermissionError("必须保留至少一名可用的站点管理员")
     if old_role != "admin" and role == "admin" and (disabled or row["reset_required"]):
         raise ValueError("晋升前须启用账户并完成口令重置")
 
@@ -205,6 +208,230 @@ def _invite_member(con, actor, data):
 def _fields(data, allowed, required=False):
     if set(data) - allowed or (required and not data):
         raise ValueError("操作参数无效")
+
+
+class ImpactChanged(ValueError):
+    """An operator must see the new scope before confirming again."""
+
+
+def _active_owner(con, state):
+    owner_id = state.get("owner")
+    if not owner_id:
+        return False
+    row = con.execute(
+        """SELECT m.seat FROM members m JOIN users u ON u.id=m.user
+           WHERE m.room=? AND m.user=? AND u.disabled=0 AND u.reset_required=0""",
+        (state["id"], owner_id),
+    ).fetchone()
+    seat = state["seats"].get(row["seat"]) if row else None
+    return bool(seat and rooms.human(seat) and seat["owner"] == owner_id)
+
+
+def _valid_ai_host(con, state, host):
+    if not (
+        host.get("kind") == "ai"
+        and scheduler.accepts_jobs(host)
+        and active_user(con, host["owner"])
+        and active_user(con, host["admin"])
+    ):
+        return False
+    if host.get("agentId"):
+        lease_type = "agent_lease"
+        if not agent_accounts.valid_lease(con, state, host):
+            return False
+    else:
+        lease_type = "lease"
+    return (
+        con.execute(
+            """SELECT 1 FROM keys WHERE room=? AND seat=?
+               AND type=? AND expires>?""",
+            (state["id"], host["id"], lease_type, time.time()),
+        ).fetchone()
+        is not None
+    )
+
+
+def _room_impact(con, state, user_id):
+    owner = state["owner"] == user_id
+    affected = []
+    hosts = []
+    removes_host = False
+    for sid, seat in sorted(state["seats"].items()):
+        owned = seat["owner"] == user_id
+        if owned or seat["admin"] == user_id:
+            affected.append({
+                "id": sid, "name": seat["name"], "kind": seat["kind"],
+                "role": seat["role"], "action": "remove" if owned else "return",
+            })
+            # A returned AI also loses its lease until the original owner reconnects.
+            removes_host |= seat["role"] == "kp"
+        elif seat["role"] == "kp":
+            hosts.append(seat)
+    successors = []
+    remaining_host = False
+    if owner or removes_host:
+        # An AI KP cannot appoint human KPs, kick seats, rotate invites, or unarchive;
+        # only count it when the room is open and an active remaining owner can steward.
+        ai_steward_ok = None
+        for host in hosts:
+            if rooms.human(host):
+                member = con.execute(
+                    """SELECT u.id,u.name,m.seat FROM members m JOIN users u ON u.id=m.user
+                       WHERE m.room=? AND m.seat=? AND m.user=?
+                       AND u.disabled=0 AND u.reset_required=0""",
+                    (state["id"], host["id"], host["owner"]),
+                ).fetchone()
+                if member:
+                    remaining_host = True
+                    if owner:
+                        successors.append(dict(member))
+            elif not remaining_host:
+                if ai_steward_ok is None:
+                    ai_steward_ok = (
+                        not owner
+                        and not state.get("archived")
+                        and not room_is_archived(con, state["id"])
+                        and _active_owner(con, state)
+                    )
+                if ai_steward_ok and _valid_ai_host(con, state, host):
+                    remaining_host = True
+    blockers = []
+    if owner:
+        blockers.append("该账号是房主，请先交接给房内另一名可用的真人主持。")
+    if removes_host and not remaining_host and state.get("kind") != "lounge":
+        blockers.append("移除后没有可用主持，请先在房间内将另一名可用成员设为主持。")
+    return {
+        "id": state["id"], "name": state["name"], "owner": owner,
+        "seats": affected, "successors": successors, "blockers": blockers,
+    }
+
+
+def _deletion_preview(con, actor, row):
+    """Bind the confirmation to identities and ownership, not chat or heartbeat revisions."""
+    user_id = row["id"]
+    if actor.get("id") == user_id:
+        raise PermissionError("不可在后台删除当前登录的管理员账号")
+    blockers = ["必须保留至少一名可用的站点管理员"] if _last_admin(con, row) else []
+    accounts = con.execute(
+        "SELECT id,name,active_room,generation FROM agent_accounts WHERE owner=? ORDER BY id",
+        (user_id,),
+    ).fetchall()
+    agents = [{"id": a["id"], "name": a["name"]} for a in accounts]
+    memberships = dict(con.execute(
+        "SELECT room,seat FROM members WHERE user=? ORDER BY room", (user_id,)
+    ))
+    room_ids = set(memberships)
+    room_ids.update(r[0] for r in con.execute(
+        """SELECT id FROM rooms WHERE owner=?
+           UNION SELECT room FROM room_seats WHERE owner=? OR admin=?
+           UNION SELECT s.room FROM agent_seats s JOIN agent_accounts a ON s.agent=a.id
+                 WHERE a.owner=?""",
+        (user_id,) * 4,
+    ))
+    affected = []
+    identities = []
+    for rid in sorted(room_ids):
+        state = load_room(con, rid)
+        item = _room_impact(con, state, user_id)
+        affected.append(item)
+        for entry in item["seats"]:
+            seat = state["seats"][entry["id"]]
+            identities.append((rid, seat["id"], seat["owner"], seat["admin"], seat.get("agentId")))
+    plan = {
+        "user": _user_item(row), "agents": agents, "rooms": affected, "blockers": blockers,
+    }
+    # Reject a stale preview if authority was granted, rotated or revoked.
+    # Only the combined fingerprint leaves the transaction, never an individual
+    # credential digest, account secret, or conversation body.
+    # Exclude expired sessions because Database.session() globally prunes rows
+    # with expires<=int(time.time()) whenever any unrelated user logs in or registers.
+    now = int(time.time())
+    grants = con.execute(
+        """SELECT key FROM sessions WHERE user=? AND expires>?
+           UNION ALL SELECT token_hash FROM password_resets WHERE user_id=?
+           UNION ALL SELECT token_hash FROM agent_accounts WHERE owner=? AND token_hash IS NOT NULL
+           UNION ALL SELECT p.code_hash FROM agent_pairs p JOIN agent_accounts a ON p.agent=a.id
+                     WHERE a.owner=? AND p.code_hash IS NOT NULL
+           UNION ALL SELECT key FROM keys WHERE (room,seat) IN (
+               SELECT room,seat FROM room_seats WHERE owner=? OR admin=?
+           ) ORDER BY 1""",
+        (user_id, now, user_id, user_id, user_id, user_id, user_id),
+    )
+    plan["impact"] = digest(encode([
+        actor.get("id"), plan, identities, memberships,
+        [tuple(a) for a in accounts], [r[0] for r in grants],
+    ]))
+    return plan
+
+
+def _checked_impact(con, actor, user_id, data):
+    plan = _deletion_preview(con, actor, _user(con, user_id))
+    if not isinstance(data.get("impact"), str) or not data["impact"]:
+        raise ValueError("请先查看删除影响范围")
+    if plan["impact"] != data["impact"]:
+        raise ImpactChanged("账号或影响范围已变化，请重新预览并确认")
+    return plan
+
+
+def _transfer_room(con, actor, user_id, data):
+    _fields(data, {"roomId", "successorId", "impact"}, required=True)
+    plan = _checked_impact(con, actor, user_id, data)
+    item = next((r for r in plan["rooms"] if r["id"] == data.get("roomId")), None)
+    if not item or not item["owner"] or not any(
+        person["id"] == data.get("successorId") for person in item["successors"]
+    ):
+        raise ValueError("只能将该账号的房间交接给房内另一名可用的真人主持")
+    state = load_room(con, item["id"])
+    state["owner"] = data["successorId"]
+    # A successor is already a human KP. No listener's audience has changed.
+    save(con, state)
+    audit(con, actor, "room.transfer", "room", state["id"], {
+        "from": user_id, "to": state["owner"], "result": "transferred",
+    })
+    return {"transferred": True}, {state["id"]}
+
+
+def _delete_user(con, actor, user_id, data):
+    """Run after BEGIN IMMEDIATE. The preview and all affected rooms share this snapshot."""
+    _fields(data, {"confirmName", "impact"}, required=True)
+    plan = _checked_impact(con, actor, user_id, data)
+    user = plan["user"]
+    if data.get("confirmName") != user["name"]:
+        raise ValueError("输入的账号名与目标不一致，未删除账号")
+    if plan["blockers"]:
+        raise PermissionError(plan["blockers"][0])
+    if any(r["blockers"] for r in plan["rooms"]):
+        raise ImpactChanged("仍有房间需要交接房主或主持，请先完成交接")
+
+    # Remove lobby registrations before detaching seats so no departing AI
+    # can be automatically reassigned to the lounge.
+    agent_ids = {agent["id"] for agent in plan["agents"]}
+    agent_accounts.delete_owned(con, user_id)
+    memberships = con.execute("DELETE FROM members WHERE user=?", (user_id,)).rowcount
+    removed, returned = set(), set()
+    for item in plan["rooms"]:
+        rid = item["id"]
+        state = load_room(con, rid)
+        for entry in item["seats"]:
+            pair = (rid, entry["id"])
+            (removed if entry["action"] == "remove" else returned).add(pair)
+        rooms.remove_account(con, state, user_id, agent_ids)
+        save(con, state)
+    if con.runtime:
+        con.runtime.forget_account(user_id, agent_ids, removed)
+    con.execute("DELETE FROM sessions WHERE user=?", (user_id,))
+    con.execute("DELETE FROM password_resets WHERE user_id=?", (user_id,))
+    con.execute("DELETE FROM admin_issuances WHERE actor_id=?", (user_id,))
+    con.execute("DELETE FROM users WHERE id=?", (user_id,))
+    counts = {
+        "agents": len(agent_ids), "rooms": len(plan["rooms"]), "memberships": memberships,
+        "seats": len(removed), "returned": len(returned),
+    }
+    audit(con, actor, "user.delete", "user", user_id, {
+        "name": user["name"], "result": "deleted", "counts": counts,
+    })
+    return {"deleted": True, "user": {"id": user_id, "name": user["name"]},
+            "counts": counts}, {item["id"] for item in plan["rooms"]}
 
 
 def _update_settings(con, actor, data):
@@ -438,6 +665,13 @@ def handle(con, user, path, post, params, data):
         ), ()
     if post and path == "/api/admin/users":
         return _invite_member(con, user, data), ()
+    removal = re.fullmatch(r"/api/admin/users/([0-9a-f]{24})/(delete|transfer-room)", path)
+    if removal:
+        if post:
+            operation = _delete_user if removal[2] == "delete" else _transfer_room
+            return operation(con, user, removal[1], data)
+        if removal[2] == "delete":
+            return _deletion_preview(con, user, _user(con, removal[1])), ()
     if not post:
         if path == "/api/admin/dashboard":
             return _dashboard(con), ()
@@ -499,6 +733,77 @@ def _interactive_password():
     return new_password(first)
 
 
+def _show_impact(plan):
+    user = plan["user"]
+    print(f'目标账号 {encode(user["name"])}  ID {user["id"]}')
+    print(f'名下大厅 AI 共 {len(plan["agents"])} 个，涉及 {len(plan["rooms"])} 个房间。')
+    for agent in plan["agents"]:
+        print(f'  AI {encode(agent["name"])}  ID {agent["id"]}')
+    for item in plan["rooms"]:
+        print(f'房间 {encode(item["name"])}  ID {item["id"]}')
+        for seat in item["seats"]:
+            action = "归还原主" if seat["action"] == "return" else "移除"
+            print(f'  {action} {seat["kind"]} {seat["role"]} {encode(seat["name"])}  ID {seat["id"]}')
+        for message in item["blockers"]:
+            print("  需交接  " + message)
+        for successor in item["successors"]:
+            print(f'  可接任房主 {encode(successor["name"])}  账号 ID {successor["id"]}')
+    for message in plan["blockers"]:
+        print(message)
+    print("删除不可恢复。将移除账号、名下 AI、成员关系和自有席位，撤销登录、重置码、配对和设备授权。")
+    print("保留其他玩家、共享房间、战役存档、原权限内的历史发言、管理审计和设备本地文件。")
+
+
+def _local_removal(db, actor, name, args):
+    # Do not hold a transaction or the single writer while asking for input.
+    with db.transaction() as con:
+        found = con.execute("SELECT id FROM users WHERE name=?", (name,)).fetchone()
+        if not found:
+            raise LookupError("账户不存在")
+        user_id = found["id"]
+        plan = _deletion_preview(con, actor, _user(con, user_id))
+    _show_impact(plan)
+    if args.command == "delete":
+        if args.preview:
+            return
+        if plan["blockers"] or any(r["blockers"] for r in plan["rooms"]):
+            raise ValueError("当前不能删除，请先处理上述事项。交接房主可用 transfer-room 子命令。")
+        expected = plan["user"]["name"]
+        prompt = "输入目标账号全名确认永久删除，直接回车取消。\n> "
+        operation = _delete_user
+        data = {"impact": plan["impact"], "confirmName": expected}
+    else:
+        target = next((r for r in plan["rooms"] if r["id"] == args.room_id), None)
+        successor = next((s for s in target["successors"] if s["id"] == args.successor_id), None) if target else None
+        if not successor:
+            raise ValueError("房间或接任人不在可交接名单内")
+        expected = successor["name"]
+        print(f'仅将房间 {encode(target["name"])} 交给 {encode(expected)}，不会删除账号。')
+        prompt = "输入接任人账号全名确认交接，直接回车取消。\n> "
+        operation = _transfer_room
+        data = {"impact": plan["impact"], "roomId": args.room_id, "successorId": successor["id"]}
+    if not sys.stdin.isatty():
+        raise ValueError("请在服务器本机交互式终端确认。只查看影响可使用 delete 名称 --preview。")
+    try:
+        typed = input(prompt)
+    except (EOFError, KeyboardInterrupt):
+        typed = ""
+    if not typed:
+        print("已取消，未作更改。")
+        return
+    if typed != expected:
+        raise ValueError("输入的账号名不匹配，未作更改。")
+    with db.transaction(True) as con:
+        result, _ = operation(con, actor, user_id, data)
+    if result.get("transferred"):
+        print("房主已交接。请重新查看删除范围。")
+        return
+    counts = result["counts"]
+    print(f'已删除账号 {encode(expected)} 和 {counts["agents"]} 个大厅 AI，'
+          f'从 {counts["rooms"]} 个房间移除 {counts["memberships"]} 条成员关系、'
+          f'{counts["seats"]} 个席位，归还 {counts["returned"]} 个代管席位。')
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="管理 BYOH 站点账户")
     parser.add_argument(
@@ -514,10 +819,22 @@ def main(argv=None):
     commands.add_parser("reset", help="通过本机终端重置现有账户口令").add_argument(
         "name"
     )
+    remove = commands.add_parser("delete", help="预览删除范围，确认后永久删除账号及其名下 AI")
+    remove.add_argument("name", help="目标账号名")
+    remove.add_argument("--preview", action="store_true", help="仅预览，不执行删除")
+    transfer = commands.add_parser("transfer-room", help="把房主交给房内已有的真人主持")
+    transfer.add_argument("name", help="现任房主账号名")
+    transfer.add_argument("room_id", help="预览中的房间 ID")
+    transfer.add_argument("successor_id", help="预览中的接任人账号 ID")
     args = parser.parse_args(argv)
     try:
         name = account_name(args.name)
         actor = {"name": "本机操作员 · " + getpass.getuser()}
+        if args.command in ("delete", "transfer-room"):
+            if not Path(args.db).is_file():
+                raise ValueError("数据库不存在，请用 --db 指定服务端的数据库文件")
+            with closing(Database(args.db, existing_only=True)) as db:
+                return _local_removal(db, actor, name, args)
         credentials = None if args.command == "grant" else _interactive_password()
         db = Database(args.db)
         with db.transaction(True) as con:

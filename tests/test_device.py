@@ -180,6 +180,41 @@ class DeviceTests(unittest.TestCase):
         self.assertTrue(self.item()["paired"])
         self.assertFalse(self.item()["online"])
 
+    def test_antigravity_wait_resumes_after_timeout_and_two_distinct_mentions(self):
+        worker = self.start(extra=("--host", "antigravity"))
+        self.user.action(self.site.a, "chat.send", {"channel": "ooc", "text": "ordinary chatter"})
+        self.assertTrue(self.action("next-turn", "--wait", "1")["waiting"])
+        keys = set()
+        for channel in ("ic", "ooc"):
+            located = self.cli("locate", "--server", self.site.origin, "--agent-id", self.agent["id"])
+            self.assertEqual(located["action"], "reuse")
+            self.assertEqual(Path(located["exchange"]), self.exchange)
+            wait = self.site.process([*self.site.command, "next-turn", "--exchange",
+                                      str(self.exchange), "--wait", "30"])
+            self.user.action(self.site.a, "chat.send", {"channel": channel, "text": "@Harbor " + channel})
+            turn = self.site.read(wait)
+            self.assertEqual(wait.wait(5), 0)
+            self.assertEqual(turn["job"]["seat"], self.seat)
+            self.assertNotIn(turn["key"], keys)
+            keys.add(turn["key"])
+            text = "reply to " + channel
+            payload = json.dumps({"key": turn["key"], "text": text})
+            self.assertTrue(self.action("reply", stdin=payload)["queued"])
+            self.site.eventually(lambda: any(
+                e["seat"] == self.seat and e["channel"] == channel and e["text"] == text
+                for e in self.user.api("/api/rooms/" + self.site.a)["events"]
+            ))
+            self.action("reply", stdin=payload, success=False)
+            self.assertTrue(self.action("next-turn")["waiting"])
+        self.assertEqual(
+            [(e["channel"], e["text"]) for e in self.user.api("/api/rooms/" + self.site.a)["events"]
+             if e["seat"] == self.seat],
+            [("ic", "reply to ic"), ("ooc", "reply to ooc")],
+        )
+        self.assertEqual(self.item()["lastReply"]["result"], "published")
+        self.assertEqual(self.action("stop")["status"], "stopped")
+        worker.wait(8)
+
     def test_failed_vault_probe_precedes_redemption(self):
         server = client.Server(self.site.origin)
         with (
