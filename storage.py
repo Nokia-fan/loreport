@@ -266,9 +266,11 @@ class _Transaction:
 class Database:
     """SQLite unit-of-work factory. The server owns and closes its connection pool."""
 
-    def __init__(self, path=DEFAULT_DB, *, pool_size=0):
+    def __init__(self, path=DEFAULT_DB, *, pool_size=0, existing_only=False):
         self.path = Path(path).resolve()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._existing_only = existing_only
+        if not existing_only:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         self._pool_size = pool_size
         self._pool_lock = threading.Lock()
         self._writer_lock = threading.Lock()
@@ -281,8 +283,15 @@ class Database:
         self._sections = _SnapshotCache(144, 64 * 1024 * 1024)
         self._campaign_views = _SnapshotCache(192, 48 * 1024 * 1024)
         try:
-            self._enable_wal()
-            self._initialize()
+            if existing_only:
+                # A destructive command's preview must neither create a site
+                # nor migrate one merely because an operator supplied a path.
+                with self.transaction() as con:
+                    if con.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+                        raise ValueError("数据库版本不匹配，请核对路径并先通过正常启动流程升级")
+            else:
+                self._enable_wal()
+                self._initialize()
         except BaseException:
             self.close()
             raise
@@ -410,8 +419,12 @@ class Database:
             else:
                 con = self._readers.pop() if self._readers else None
         if con is None:
+            target = self.path
+            if self._existing_only:
+                target = self.path.as_uri() + ("?mode=rw" if write else "?mode=ro")
             con = sqlite3.connect(
-                self.path,
+                target,
+                uri=self._existing_only,
                 timeout=BUSY_TIMEOUT,
                 isolation_level=None,
                 check_same_thread=False,

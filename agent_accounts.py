@@ -510,6 +510,20 @@ def revoke_user(con, owner):
     return changed
 
 
+def delete_owned(con, owner):
+    """Drop the account's pairings and bindings without creating any replacement seats."""
+    con.execute(
+        "DELETE FROM agent_pairs WHERE agent IN (SELECT id FROM agent_accounts WHERE owner=?)",
+        (owner,),
+    )
+    con.execute(
+        "DELETE FROM agent_seats WHERE agent IN (SELECT id FROM agent_accounts WHERE owner=?)",
+        (owner,),
+    )
+    con.execute("DELETE FROM agent_creations WHERE owner=?", (owner,))
+    con.execute("DELETE FROM agent_accounts WHERE owner=?", (owner,))
+
+
 def _pair_account(con, code):
     if not isinstance(code, str) or not re.fullmatch(r"a1_[A-Za-z0-9_-]{43}", code):
         raise InvalidCredential()

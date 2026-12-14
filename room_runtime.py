@@ -31,6 +31,24 @@ class RoomRuntime:
     def transaction(self, *, write=False):
         return RuntimeTransaction(self, write)
 
+    def _forget_account(self, user_id, agent_ids, seats):
+        """Called under the runtime lock only after SQLite has committed."""
+        for rid, bucket in list(self._records.items()):
+            for record_id, record in list(bucket.items()):
+                if (record.get("actor") == user_id or record.get("admin") == user_id
+                        or (rid, record.get("seat")) in seats):
+                    del bucket[record_id]
+            if not bucket:
+                del self._records[rid]
+        for bucket in (self._presence, self._seat_health, self._receipts, self._agent_moves):
+            for key in list(bucket):
+                if key[:2] in seats:
+                    del bucket[key]
+        for bucket in (self._agent_reports, self._agent_replies):
+            for key in list(bucket):
+                if key[0] in agent_ids:
+                    del bucket[key]
+
     def _purge(self):
         now = self.monotonic()
         if now < self._next_purge:
@@ -67,6 +85,12 @@ class RuntimeTransaction:
         self._agent_replies = {}
         self._agent_moves = {}
         self._seat_health = {}
+        self._forgotten = []
+
+    def forget_account(self, user_id, agent_ids, seats):
+        self._require_write()
+        with self._private_guard():
+            self._forgotten.append((user_id, agent_ids, seats))
 
     @contextmanager
     def _private_guard(self):
@@ -293,6 +317,7 @@ class RuntimeTransaction:
             or self._agent_replies
             or self._agent_moves
             or self._seat_health
+            or self._forgotten
         ):
             return
         runtime = self._runtime
@@ -311,6 +336,8 @@ class RuntimeTransaction:
             runtime._seat_health.update(self._seat_health)
             for key, expires in self._presence.items():
                 runtime._presence[key] = max(expires, runtime._presence.get(key, -1))
+            for removal in self._forgotten:
+                runtime._forget_account(*removal)
 
     def close(self):
         self._records.clear()
@@ -320,6 +347,7 @@ class RuntimeTransaction:
         self._agent_replies.clear()
         self._agent_moves.clear()
         self._seat_health.clear()
+        self._forgotten.clear()
         if self._locked:
             self._locked = False
             self._runtime._lock.release()

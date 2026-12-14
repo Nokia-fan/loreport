@@ -10,11 +10,13 @@ const actions = {
   "user.create": "创建账号",
   "user.role": "调整站点权限",
   "user.disable": "停用账号",
+  "user.delete": "删除账号",
   "user.enable": "启用账号",
   "user.sessions": "终止网页登录会话",
   "user.password_reset": "签发密码重置凭证",
   "user.password_changed": "更新账号密码",
   "room.archive": "站点封存房间",
+  "room.transfer": "交接房主",
   "room.restore": "解除站点封存",
   "settings.update": "更新站点设置",
 };
@@ -80,6 +82,71 @@ function auditTable(items) {
   );
 }
 
+function deletionCounts(counts) {
+  const { agents, seats, rooms, memberships, returned } = counts;
+  return `清理 ${number.format(agents)} 个 AI、${number.format(seats)} 个席位和 ${number.format(memberships)} 条成员关系，涉及 ${number.format(rooms)} 个房间。归还 ${number.format(returned)} 个代管席位。`;
+}
+
+const seatRoles = {
+  kp: "主持",
+  assistant: "副主持",
+  pl: "玩家",
+  observer: "旁观者",
+};
+
+function impactList(items, empty = "") {
+  return items.length
+    ? `<ul>${items.map((item) => `<li>${item}</li>`).join("")}</ul>`
+    : empty;
+}
+
+function deletionBlockers(messages) {
+  return messages.length
+    ? `<div class="admin-delete-blockers">${impactList(messages.map(html))}</div>`
+    : "";
+}
+
+function roomDeletionImpact(room, index) {
+  const seats = room.seats.map((seat) => {
+    const kind = seat.kind === "ai" ? "AI" : "真人";
+    const role = seatRoles[seat.role] || seat.role;
+    const action = seat.action === "return"
+      ? tag("解除代管并归还原主", "good")
+      : tag("移除", "warning");
+    return `${action} ${html(seat.name)}（${kind} · ${html(role)}）
+      <span class="admin-subline">${html(seat.id)}</span>`;
+  });
+  let transfer = "";
+  if (room.owner)
+    transfer = room.successors.length
+      ? button("交接房主", `data-transfer-room="${index}" aria-label="交接房主 ${html(room.name)}"`)
+      : "<p>请先在房间将另一名可用的真人成员设为主持。</p>";
+  return `<div class="admin-delete-room">
+    <h4>${html(room.name)} <span class="admin-subline">${html(room.id)}</span></h4>
+    ${impactList(seats, "<p>没有受影响的席位。</p>")}
+    ${deletionBlockers(room.blockers)}
+    ${transfer}
+  </div>`;
+}
+
+function deletionImpact({ user, agents, rooms, blockers }) {
+  const ownedAgents = agents.map(
+    (ai) => `${html(ai.name)} <span class="admin-subline">${html(ai.id)}</span>`,
+  );
+  return `
+    <p class="admin-dialog-object">账号 ${html(user.name)}（${html(profile(user))}）<br>账号 ID ${html(user.id)}</p>
+    ${deletionBlockers(blockers)}
+    <section class="admin-delete-impact">
+      <h3>名下 AI · ${number.format(agents.length)}</h3>
+      ${impactList(ownedAgents, "<p>没有名下 AI。</p>")}
+      <h3>受影响的房间与席位 · ${number.format(rooms.length)} 个房间</h3>
+      ${rooms.length ? rooms.map(roomDeletionImpact).join("") : "<p>没有受影响的房间。</p>"}
+      <h3>删除后保留的记录</h3>
+      <p>保留共享房间、战役存档、历史发言及其可见范围。其他玩家的数据和设备上的本地记忆不受影响。</p>
+    </section>
+    <p><strong>删除后无法恢复。</strong>将清理账号、名下 AI、成员关系和标记为「移除」的席位，撤销登录、重置凭证、配对码及设备授权。</p>`;
+}
+
 function auditDetail({ action, details }) {
   let summary = "";
   if (
@@ -90,6 +157,10 @@ function auditDetail({ action, details }) {
     summary = `${roleNames[details.from]} → ${roleNames[details.to]}`;
   } else if (action === "user.sessions" && Number.isInteger(details?.revoked)) {
     summary = `${number.format(details.revoked)} 个会话`;
+  } else if (action === "user.delete" && details?.result === "deleted" && details.counts) {
+    summary = `${details.name} · ${deletionCounts(details.counts)}`;
+  } else if (action === "room.transfer" && details?.result === "transferred") {
+    summary = `${details.from} → ${details.to}`;
   }
   return summary ? `<span class="admin-subline">${html(summary)}</span>` : "";
 }
@@ -504,7 +575,8 @@ export function mountAdmin(
   }
 
   function openUser(target) {
-    const options = userActions(target, target.id === user.id);
+    const self = target.id === user.id;
+    const options = userActions(target, self);
     openDialog(
       `管理账号 · ${target.name}`,
       `
@@ -515,8 +587,14 @@ export function mountAdmin(
             `<div>${button(option.label, `data-choice="${index}" ${option.blocked ? "disabled" : ""}`)}${option.blocked ? `<small>${html(option.blocked)}</small>` : ""}</div>`,
         )
         .join("")}</div>
+      <div class="admin-delete-account">
+        <p>${self ? "后台不能删除当前登录的账号。" : "删除是不可逆操作，请先查看影响范围。"}</p>
+        <button type="button" class="admin-button admin-danger" data-delete-account ${self ? "disabled" : ""}>删除账号</button>
+      </div>
       <div class="admin-dialog-buttons">${button("关闭", "data-dismiss")}</div>`,
     );
+    if (!self)
+      dialog.querySelector("[data-delete-account]").onclick = () => previewDeletion(target);
     for (const control of dialog.querySelectorAll("[data-choice]")) {
       control.onclick = () =>
         confirmAction(
@@ -524,6 +602,156 @@ export function mountAdmin(
           target.name,
           () => openUser(target),
         );
+    }
+  }
+
+  const userAdminPath = (target) => `/api/admin/users/${encodeURIComponent(target.id)}`;
+
+  async function previewDeletion(target, notice = "") {
+    if (mutating || signal.aborted || target.id === user.id) return;
+    const path = `${userAdminPath(target)}/delete`;
+    openDialog(
+      "删除账号",
+      `<p role="status" data-delete-loading>正在核对「${html(target.name)}」的删除影响…</p>
+      <div class="admin-dialog-buttons">${button("取消", "data-dismiss")}</div>`,
+    );
+    const pending = dialog.querySelector("[data-delete-loading]");
+    try {
+      const preview = await request(path);
+      if (signal.aborted || !dialog.open || !pending.isConnected) return;
+      if (preview.user.id !== target.id || preview.user.id === user.id)
+        throw new Error("预览对象已变化。");
+      showDeletion(preview, notice);
+    } catch (error) {
+      if (signal.aborted || !dialog.open || !pending.isConnected) return;
+      pending.textContent = "无法读取删除预览。请关闭窗口后重新预览。";
+      await showError(error, dialog.querySelector("[data-dialog-error]"));
+    }
+  }
+
+  function showDeletion(preview, notice) {
+    const target = preview.user;
+    const blocked =
+      preview.blockers.length || preview.rooms.some((room) => room.blockers.length);
+    openDialog(
+      "删除账号",
+      `${notice ? `<p class="admin-message" role="status">${html(notice)}</p>` : ""}
+      ${deletionImpact(preview)}
+      ${blocked
+        ? `<p>请先处理上方限制，再重新预览。</p>
+          <div class="admin-dialog-buttons">${button("关闭", "data-dismiss")}</div>`
+        : `<form data-delete-confirm>
+          <label>输入账号名「${html(target.name)}」确认
+            <input name="confirmName" autocomplete="off" spellcheck="false" required>
+          </label>
+          <div class="admin-dialog-buttons">${button("取消", "data-dismiss")}
+            <button type="submit" class="admin-button admin-danger" disabled>确认删除账号</button>
+          </div>
+        </form>`}`,
+    );
+    dialog.scrollTop = 0;
+    for (const control of dialog.querySelectorAll("[data-transfer-room]"))
+      control.onclick = () =>
+        chooseSuccessor(preview, preview.rooms[Number(control.dataset.transferRoom)]);
+    if (blocked) return;
+    const form = dialog.querySelector("[data-delete-confirm]");
+    const input = form.elements.confirmName;
+    const submit = form.querySelector('[type="submit"]');
+    input.oninput = (event) => {
+      submit.disabled = event.isComposing || input.value !== target.name;
+    };
+    input.addEventListener("compositionend", () => {
+      submit.disabled = input.value !== target.name;
+    });
+    form.onsubmit = (event) => {
+      event.preventDefault();
+      if (submit.disabled || input.value !== target.name) return;
+      finishDeletionAction(
+        `${userAdminPath(target)}/delete`,
+        { confirmName: input.value, impact: preview.impact },
+        "删除账号",
+        (result) => {
+          if (!result.deleted || result.user.id !== target.id)
+            throw new Error("未能核对删除结果。");
+          status.textContent = `已删除账号「${result.user.name}」。${deletionCounts(result.counts)}`;
+          dialog.close();
+          load();
+        },
+      );
+    };
+  }
+
+  function chooseSuccessor(preview, room) {
+    if (mutating || !room.owner || !room.successors.length) return;
+    openDialog(
+      "交接房主",
+      `<p class="admin-dialog-object">房间 ${html(room.name)} · ${html(room.id)}</p>
+      <p>选择现有的真人主持接任房主。</p>
+      <form><label>新房主<select name="successor" required>
+        <option value="">请选择</option>
+        ${room.successors.map((candidate) => `<option value="${html(candidate.id)}">${html(candidate.name)} · ${html(candidate.id)}</option>`).join("")}
+      </select></label>
+      <div class="admin-dialog-buttons">
+        ${button("返回", "data-back")}
+        <button type="submit" class="admin-button admin-primary">继续</button>
+      </div></form>`,
+    );
+    dialog.querySelector("[data-back]").onclick = () => showDeletion(preview);
+    const form = dialog.querySelector("form");
+    form.elements.successor.focus();
+    form.onsubmit = (event) => {
+      event.preventDefault();
+      const successor = room.successors.find((candidate) => candidate.id === form.elements.successor.value);
+      if (successor) confirmRoomTransfer(preview, room, successor);
+    };
+  }
+
+  function confirmRoomTransfer(preview, room, successor) {
+    openDialog(
+      "确认交接房主",
+      `<p class="admin-dialog-object">房间 ${html(room.name)} · ${html(room.id)}</p>
+      <p>房主由「${html(preview.user.name)}」交接给「${html(successor.name)}」（${html(successor.id)}）。交接完成后会重新预览删除影响，删除账号仍需单独确认。</p>
+      <div class="admin-dialog-buttons">
+        ${button("取消", "data-back")}
+        <button type="button" class="admin-button admin-primary" data-confirm-transfer>确认交接房主</button>
+      </div>`,
+    );
+    const back = dialog.querySelector("[data-back]");
+    back.onclick = () => showDeletion(preview);
+    back.focus();
+    dialog.querySelector("[data-confirm-transfer]").onclick = () =>
+      finishDeletionAction(
+        `${userAdminPath(preview.user)}/transfer-room`,
+        { roomId: room.id, successorId: successor.id, impact: preview.impact },
+        "交接房主",
+        (result) => {
+          if (!result.transferred) throw new Error("未能确认交接结果。");
+          previewDeletion(preview.user, `房间「${room.name}」已交接给「${successor.name}」。`);
+        },
+      );
+  }
+
+  async function finishDeletionAction(path, body, title, onSuccess) {
+    if (mutating || signal.aborted || !dialog.open) return;
+    mutating = true;
+    const controls = dialog.querySelectorAll("button, input");
+    controls.forEach((control) => (control.disabled = true));
+    const errors = dialog.querySelector("[data-dialog-error]");
+    try {
+      const result = await request(path, body);
+      if (signal.aborted || !dialog.open || !errors.isConnected) return;
+      mutating = false;
+      onSuccess(result);
+    } catch (error) {
+      if (signal.aborted || !dialog.open || !errors.isConnected) return;
+      openDialog(
+        title,
+        `<p>请关闭窗口后重新预览，核对当前影响范围和操作结果。</p>
+        <div class="admin-dialog-buttons">${button("关闭", "data-dismiss")}</div>`,
+      );
+      await showError(error, dialog.querySelector("[data-dialog-error]"));
+    } finally {
+      mutating = false;
     }
   }
 

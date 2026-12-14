@@ -14,6 +14,8 @@
   --admin-good-bg: #e5f3e9;
   --admin-warning: #a9583e;
   --admin-warning-bg: #fae9e3;
+  --admin-danger: #8f2e2e;
+  --admin-danger-hover: #792525;
   min-height: 100dvh;
   display: grid;
   grid-template-columns: 228px minmax(0, 1fr);
@@ -526,6 +528,72 @@
 
 .admin-error {
   color: var(--c-error, #c64545);
+}
+
+.admin-button.admin-danger {
+  background: var(--admin-danger);
+  border-color: var(--admin-danger);
+  color: #fff;
+}
+
+.admin-button.admin-danger:hover:not(:disabled) {
+  background: var(--admin-danger-hover);
+  border-color: var(--admin-danger-hover);
+}
+
+.admin-delete-account {
+  padding-top: 14px;
+  border-top: 1px solid var(--admin-border);
+}
+
+.admin-delete-account p,
+.admin-delete-impact p,
+.admin-delete-impact ul {
+  margin: 4px 0 10px;
+}
+
+.admin-delete-impact h3 {
+  margin: 16px 0 6px;
+  font-size: 16px;
+}
+
+.admin-delete-impact h4 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.admin-delete-impact .admin-subline {
+  color: var(--c-muted, #6c6a64);
+  font-weight: 400;
+}
+
+.admin-delete-impact li + li {
+  margin-top: 6px;
+}
+
+.admin-delete-room ul {
+  list-style: none;
+}
+
+.admin-delete-impact ul,
+.admin-delete-blockers ul {
+  padding-inline-start: 20px;
+}
+
+.admin-delete-room > ul {
+  margin-top: 10px;
+  padding-inline-start: 0;
+}
+
+.admin-delete-blockers {
+  color: var(--c-error, #c64545);
+}
+
+.admin-delete-room {
+  padding: 10px 12px;
+  margin-bottom: 8px;
+  border: 1px solid var(--admin-border);
+  border-radius: 8px;
 }
 
 /* Admin Dialog */
