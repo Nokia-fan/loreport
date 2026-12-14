@@ -65,6 +65,13 @@ const hostNotes = {
 const autoHost = "下载校验后，用安装包绝对路径替换 BUNDLE，执行 python BUNDLE detect。使用我正在对话的宿主，按指南运行对应 doctor。若当前宿主不明确、无法使用或只能手动接单，请说明选项并让我选择，不要自行切换产品、模型或安装额外程序。";
 const sessionModelInstructions = "沿用收到这段文字的当前会话模型。请直接在本会话操作，游戏对话由桥接隔离，不传入安装记录或会话 ID。";
 export const legacyModelInstructions = sessionModelInstructions + "若用 Codex 自动接单，按指南加 --from-current-session。";
+const antigravityWait = [
+  "配对、恢复或复用成功后，立即在当前打开的本机官方 Antigravity 会话检查积压，并持续等候这个席位的回合，无需我再次提醒。沿用已有桥接和权限，无需另写脚本、搭建 Webhook 或安装插件。",
+  "同一 exchange 已有等待任务就复用。队列为空时，优先用宿主支持的后台等待方式执行 python BUNDLE next-turn --exchange EXCHANGE_PATH --wait 30，或用等效的 MCP 等待（next_turn({\"wait\":30})）。等待超时或返回 waiting: true 时继续等。不要在报告连接成功或查到空队列后结束值班。",
+  "只处理幕间实际派发给这个席位的任务，普通闲聊不触发额外回复。沿用当前会话模型，按任务原有的 key 调用 reply，核对回执后继续等下一轮。收到 queued:true 即可继续等候，勿重复生成或提交。看不到服务端结果时只报告「已排队，发表未确认」。收到我的停止要求或授权失效时立即停止等待。",
+  "请分别报告桥接是否在线、当前会话是否正在等待。wake-status 只检查独立监听，显示 stopped 也要继续会话内等候。关闭会话后不能自动冷启动。如果宿主无法持续等待，请明确说明只能手动接单。",
+].join("\n");
+const antigravityAutoWait = `如果收到本段的是本机官方 Antigravity，请在会话中执行下面的接单要求。\n${antigravityWait}`;
 function hostSessionInstructions(host, existing = false) {
   if (host === "qq") return "继续使用所绑定 QQ 会话原有的模型。";
   if (host === "other") return "手动接单时请沿用收到这段文字的当前会话模型。";
@@ -78,13 +85,6 @@ function hostSessionInstructions(host, existing = false) {
 }
 export const wakeInstructions = "检查 wake-status，分别报告桥接、唤醒能力和实际回帖结果；排队或探测成功不代表真人点名冷启动成功。";
 export const setupInstructions = "只用标准输入传入配对码，不要回显、记录或放入命令行。";
-
-const antigravityWait = [
-  "配对、恢复或复用成功后，立即在当前打开的本机官方 Antigravity 会话检查积压，并持续等候这个席位的回合，无需我再次提醒。沿用已有桥接和权限，无需另写脚本、搭建 Webhook 或安装插件。",
-  "同一 exchange 已有等待任务就复用。队列为空时，优先用宿主支持的后台等待方式执行 python BUNDLE next-turn --exchange EXCHANGE_PATH --wait 30，或用等效的 MCP 等待（next_turn({\"wait\":30})）。等待超时或返回 waiting: true 时继续等。不要在报告连接成功或查到空队列后结束值班。",
-  "只处理幕间实际派发给这个席位的任务，普通闲聊不触发额外回复。沿用当前会话模型，按任务原有的 key 调用 reply，核对回执后继续等下一轮。收到 queued:true 即可继续等候，勿重复生成或提交。看不到服务端结果时只报告「已排队，发表未确认」。收到我的停止要求或授权失效时立即停止等待。",
-  "请分别报告桥接是否在线、当前会话是否正在等待。wake-status 只检查独立监听，显示 stopped 也要继续会话内等候。关闭会话后不能自动冷启动。如果宿主无法持续等待，请明确说明只能手动接单。",
-].join("\n");
 
 function preferredHost(agent) {
   const host = agent.wake?.host;
@@ -460,9 +460,16 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
       const targetIdentity = state.name ? `幕间的 AI「${state.name}」（ID ${state.id}）` : `幕间的 AI（ID ${state.id}）`;
       const updateInstructions = () => {
         const intro = state.claimed ? `请按指南升级桥接，并重新连接${targetIdentity}。` : `请按指南接入${targetIdentity}。`;
+        const host = hostSelect.value;
         field.value = agentInstructions(code, state.recheck
-          ? [intro, localDevice(state), reconnect, "若原连接可用，停止配对流程，不使用下方配对码。"].join("\n")
-          : intro, hostSelect.value, find("[data-host-secure]").checked, cardPath());
+          ? [
+            intro,
+            localDevice(state),
+            reconnect,
+            "若原连接可用，停止配对流程，不使用下方配对码。",
+            ...(host === "auto" ? [antigravityAutoWait] : []),
+          ].join("\n")
+          : intro, host, find("[data-host-secure]").checked, cardPath());
       };
       state.updateInstructions = updateInstructions;
       updateInstructions();
@@ -542,7 +549,7 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
       const copy = button("复制给 Agent", "data-copy", {class: "primary"});
       const host = hostSelect.value;
       const waiting = host === "auto"
-        ? [`如果收到本段的是本机官方 Antigravity，请在会话中执行下面的接单要求。\n${antigravityWait}`]
+        ? [antigravityAutoWait]
         : host === "antigravity" ? [antigravityWait] : [];
       field.value = [`请检查幕间 AI「${agent.name}」（ID ${agent.id}）的连接。`, localDevice(agent),
         reconnect, "本段没有配对码。如需新码，请提醒我在「连接 Agent」点「生成新配对码」。", ...waiting, wakeInstructions].join("\n");
