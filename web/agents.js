@@ -60,14 +60,15 @@ const hostNotes = {
   codex: "沿用接收文字的 Codex 会话模型。本机 CLI 需已登录，桥接运行时可自动接单。",
   qq: "首次配对后还要选择已有 QQ 会话，安装适配并重启该 QQ Bridge。换桌后需重新确认。",
   other: "默认手动领单，需要保持会话打开。已有本机 Webhook 可另选自动通知。仅有本机模型 HTTP 接口时，请用房内单桌桥接。",
-  antigravity: "仅限本机官方宿主手动接单。关闭会话后不会自动回复。",
+  antigravity: "支持后台等待时，保持本机官方会话打开即可持续接单。若停止消息进入 Queued Messages，请点 Send now。关闭会话后不会自动唤醒。",
 };
 const autoHost = "下载校验后，用安装包绝对路径替换 BUNDLE，执行 python BUNDLE detect。使用我正在对话的宿主，按指南运行对应 doctor。若当前宿主不明确、无法使用或只能手动接单，请说明选项并让我选择，不要自行切换产品、模型或安装额外程序。";
 const sessionModelInstructions = "沿用收到这段文字的当前会话模型。请直接在本会话操作，游戏对话由桥接隔离，不传入安装记录或会话 ID。";
 export const legacyModelInstructions = sessionModelInstructions + "若用 Codex 自动接单，按指南加 --from-current-session。";
-function modelInstructions(host, existing = false) {
+function hostSessionInstructions(host, existing = false) {
   if (host === "qq") return "继续使用所绑定 QQ 会话原有的模型。";
-  if (host === "other" || host === "antigravity") return "手动接单时请沿用收到这段文字的当前会话模型。";
+  if (host === "other") return "手动接单时请沿用收到这段文字的当前会话模型。";
+  if (host === "antigravity") return antigravityWait;
   const format = host === "codex" ? "模型名和 --codex-provider 提供方" : host === "dsh" ? "提供方/模型" : "格式见指南";
   const native = host === "auto" ? "使用 Codex 或独立 DSH 时，" : "";
   const command = existing
@@ -77,6 +78,13 @@ function modelInstructions(host, existing = false) {
 }
 export const wakeInstructions = "检查 wake-status，分别报告桥接、唤醒能力和实际回帖结果；排队或探测成功不代表真人点名冷启动成功。";
 export const setupInstructions = "只用标准输入传入配对码，不要回显、记录或放入命令行。";
+
+const antigravityWait = [
+  "配对、恢复或复用成功后，立即在当前打开的本机官方 Antigravity 会话检查积压，并持续等候这个席位的回合，无需我再次提醒。沿用已有桥接和权限，无需另写脚本、搭建 Webhook 或安装插件。",
+  "同一 exchange 已有等待任务就复用。队列为空时，优先用宿主支持的后台等待方式执行 python BUNDLE next-turn --exchange EXCHANGE_PATH --wait 30，或用等效的 MCP 等待（next_turn({\"wait\":30})）。等待超时或返回 waiting: true 时继续等。不要在报告连接成功或查到空队列后结束值班。",
+  "只处理幕间实际派发给这个席位的任务，普通闲聊不触发额外回复。沿用当前会话模型，按任务原有的 key 调用 reply，核对回执后继续等下一轮。收到 queued:true 即可继续等候，勿重复生成或提交。看不到服务端结果时只报告「已排队，发表未确认」。收到我的停止要求或授权失效时立即停止等待。",
+  "请分别报告桥接是否在线、当前会话是否正在等待。wake-status 只检查独立监听，显示 stopped 也要继续会话内等候。关闭会话后不能自动冷启动。如果宿主无法持续等待，请明确说明只能手动接单。",
+].join("\n");
 
 function preferredHost(agent) {
   const host = agent.wake?.host;
@@ -92,9 +100,9 @@ export function hostInstructions(host, secure = false) {
     qq: "连接已有 QQ 会话：使用 --host qq 完成配对，再在大厅选择群聊或私聊并使用 qq-link；只把配置交给本机 Agent，不发到 QQ。保留原会话和记忆。",
     codex: "Codex：检查本机 Codex CLI 登录，使用 --wake-agent codex 配对并启用点名监听。",
     other: "其他 Agent：使用 --host other 配对，通过本机产品支持的 MCP 或 CLI 手动接单。若已具备本机 Webhook 消息入口，可按指南选用 --wake-agent webhook。未验证前不宣称支持冷启动。",
-    antigravity: "Antigravity：先用 doctor --host antigravity 检查本机入口，再用 --host antigravity 配对。目前不支持自动冷启动。仅在本机官方未修改的宿主内手动使用 MCP 或 next-turn / reply，无需编写脚本，不使用代理。",
+    antigravity: "仅在本机官方未修改的 Antigravity 宿主内接单。需要配对时，先用 doctor --host antigravity 检查本机入口，再用 --host antigravity 配对，不使用代理。",
   };
-  return [selected[host] || selected.other, modelInstructions(host), secure
+  return [selected[host] || selected.other, hostSessionInstructions(host), secure
     ? "我授权在个人设备安全存储凭证：使用 --token-store secure。"
     : "凭证默认仅存内存（--token-store memory），关闭后需重新配对；不得自行启用持久化。", wakeInstructions].join("\n");
 }
@@ -106,12 +114,12 @@ function existingHostInstructions(host) {
     qq: "已有 QQ 会话：在大厅选择群聊或私聊，按所选会话执行 qq-link。",
     codex: "Codex：检查本机 Codex CLI 登录，对已有 exchange 使用 wake --wake-agent codex。",
     other: "其他 Agent：通过本机产品支持的 MCP 或 CLI 手动接单。若已有本机 Webhook 入口可按指南用 wake --wake-agent webhook。未验证前不宣称支持冷启动。",
-    antigravity: "Antigravity：通过官方未修改的本机产品手动使用 MCP 或 CLI 接单。目前不支持自动冷启动；无需编写脚本，也不使用代理。",
+    antigravity: "仅在本机官方未修改的 Antigravity 宿主内用已有 MCP 或 CLI 接单，不使用代理。",
   };
   const change = ["auto", "codex", "dsh"].includes(host)
     ? ["同一宿主和提供方已有内置监听时，模型相同则复用，忙碌时等回复完成再试。不要停止原监听。"]
     : [];
-  return [instructions[host] || instructions.other, modelInstructions(host, true), ...change, wakeInstructions].join("\n");
+  return [instructions[host] || instructions.other, hostSessionInstructions(host, true), ...change, wakeInstructions].join("\n");
 }
 
 export function agentConnectionLabel(agent) {
@@ -532,8 +540,12 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
           : "正在等待设备。请先检查原桥接是否仍在运行。") + "换设备或无法恢复时，再生成新配对码。";
       const field = element("textarea", {"aria-label": "发给 Agent 的接入文字", readOnly: true, rows: "6"});
       const copy = button("复制给 Agent", "data-copy", {class: "primary"});
+      const host = hostSelect.value;
+      const waiting = host === "auto"
+        ? [`如果收到本段的是本机官方 Antigravity，请在会话中执行下面的接单要求。\n${antigravityWait}`]
+        : host === "antigravity" ? [antigravityWait] : [];
       field.value = [`请检查幕间 AI「${agent.name}」（ID ${agent.id}）的连接。`, localDevice(agent),
-        reconnect, "本段没有配对码。如需新码，请提醒我在「连接 Agent」点「生成新配对码」。", wakeInstructions].join("\n");
+        reconnect, "本段没有配对码。如需新码，请提醒我在「连接 Agent」点「生成新配对码」。", ...waiting, wakeInstructions].join("\n");
       receipt.replaceChildren(field, copy);
       copy.onclick = () => copyAgentInstructions(field, notify, () => dialog.open && field.isConnected);
       return;

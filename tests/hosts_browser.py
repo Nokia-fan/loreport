@@ -9,6 +9,42 @@ from browser_acceptance import isolate_clipboard, local_server, register
 import room_runtime
 
 
+def copied_text(page, dialog, field):
+    expected = field.input_value()
+    dialog.get_by_role("button", name="复制给 Agent").click()
+    page.wait_for_function(
+        "expected => navigator.clipboard.readText().then(text => text === expected)",
+        arg=expected,
+    )
+    return page.evaluate("navigator.clipboard.readText()")
+
+
+def assert_antigravity_wait(text):
+    for part in (
+        "配对、恢复或复用成功后，立即",
+        "当前打开的本机官方 Antigravity 会话检查积压",
+        "同一 exchange 已有等待任务就复用",
+        "宿主支持的后台等待",
+        "next-turn --exchange EXCHANGE_PATH --wait 30",
+        'next_turn({"wait":30})',
+        "等待超时或返回 waiting: true 时继续等",
+        "普通闲聊不触发额外回复",
+        "沿用当前会话模型，按任务原有的 key 调用 reply",
+        "核对回执后继续等下一轮",
+        "收到 queued:true 即可继续等候",
+        "已排队，发表未确认",
+        "显示 stopped 也要继续会话内等候",
+        "勿重复生成或提交",
+        "停止要求或授权失效时立即停止等待",
+        "桥接是否在线、当前会话是否正在等待",
+        "关闭会话后不能自动冷启动",
+        "只能手动接单",
+        "无需另写脚本、搭建 Webhook 或安装插件",
+    ):
+        assert part in text, part
+    assert "--wake-agent" not in text and "--from-current-session" not in text
+
+
 def run(base, browser):
     context = browser.new_context()
     isolate_clipboard(context)
@@ -115,11 +151,12 @@ def run(base, browser):
                 assert "qq-link" not in text
             if host != "dsh":
                 assert "--wake-agent dsh" not in text
-            dialog.get_by_role("button", name="复制给 Agent").click()
-            page.wait_for_function(
-                "expected => navigator.clipboard.readText().then(text => text === expected)",
-                arg=text,
-            )
+            copied = copied_text(page, dialog, field)
+            if host == "antigravity":
+                expect(dialog).to_contain_text("若停止消息进入 Queued Messages，请点 Send now")
+                assert_antigravity_wait(copied)
+            else:
+                assert "--wait 30" not in copied
         dialog.get_by_label("我授权在个人设备安全保存凭证（默认仅内存）").check()
         assert "--token-store secure" in field.input_value()
         dialog.get_by_role("button", name="完成").click()
@@ -249,6 +286,7 @@ def run(base, browser):
 
 def reconnect(base, browser, route, skew):
     context = browser.new_context(viewport={"width": 375, "height": 812})
+    isolate_clipboard(context)
     page = context.new_page()
     page.add_init_script(f"{{ const now = Date.now; Date.now = () => now() + ({skew}); }}")
     register(page, base, "重连" + (route or "classic"))
@@ -267,16 +305,25 @@ def reconnect(base, browser, route, skew):
     field = dialog.get_by_label("发给 Agent 的接入文字")
     expect(field).to_have_value(re.compile("BUNDLE detect"))
     assert "当前会话模型" in field.input_value() and "sessionModels" in field.input_value()
-    code = re.search(r"一次性配对码：(a1_[A-Za-z0-9_-]+)", field.input_value()).group(1)
+    dialog.get_by_label("选择宿主").select_option("antigravity")
+    first_copy = copied_text(page, dialog, field)
+    assert_antigravity_wait(first_copy)
+    assert "doctor --host antigravity" in first_copy
+    code = re.search(r"一次性配对码：(a1_[A-Za-z0-9_-]+)", first_copy).group(1)
     paired = context.request.post(base + "api/bridge/agent-pair", data={"code": code}).json()
     headers = {"Authorization": "Bearer " + paired["token"]}
     assignment = context.request.get(base + "api/bridge/agent-target", headers=headers).json()
-    for mode in ("secure", "memory"):
+    for mode, host, state in (
+        ("secure", "other", "stopped"),
+        ("secure", "antigravity", "stopped"),
+        ("memory", "antigravity", "stopped"),
+        ("memory", "antigravity", "ready"),
+    ):
         report = {
             "generation": assignment["generation"],
             "target": {k: assignment["target"][k] for k in ("room", "seat", "accessRevision")},
-            "bridge": {"state": "stopped", "recovery": mode},
-            "wake": {"host": "other", "capability": "manual", "verification": "unknown", "state": "stopped"},
+            "bridge": {"state": state, "recovery": mode},
+            "wake": {"host": host, "capability": "manual", "verification": "unknown", "state": "stopped"},
         }
         assert context.request.post(
             base + "api/bridge/agent-report", headers=headers, data=report
@@ -284,20 +331,35 @@ def reconnect(base, browser, route, skew):
         open_lobby()
         page.get_by_role("button", name="连接 Agent").click()
         expect(field).to_have_value(re.compile("locate --server"))
-        text = field.input_value()
+        text = copied_text(page, dialog, field)
+        assert_antigravity_wait(text)
         assert f"--agent-id {paired['agentId']}" in text and "请填写原设备" not in text
         assert "此 AI 已连接" not in dialog.inner_text()
-        if mode == "secure":
+        if mode == "secure" or state == "ready":
             assert "resume --exchange" in text and "一次性配对码：" not in text
-            assert "--from-current-session" not in text
+            assert "doctor --host antigravity" not in text
         else:
             assert "一次性配对码：" in text and code not in text
+        if host == "other":
+            assert "如果收到本段的是本机官方 Antigravity" in text
+        else:
+            assert "如果收到本段的是本机官方 Antigravity" not in text
         dialog.get_by_role("button", name="完成").click()
         page.get_by_role("button", name="配置点名唤醒").click()
         wake = page.get_by_role("dialog", name="点名唤醒 · 旅伴")
-        expect(wake.get_by_label("选择宿主")).to_have_value("auto")
-        expect(wake.get_by_label("点名唤醒配置文字")).to_have_value(re.compile("--from-current-session"))
-        assert "不要停止原监听" in wake.get_by_label("点名唤醒配置文字").input_value()
+        wake_host = wake.get_by_label("选择宿主")
+        wake_field = wake.get_by_label("点名唤醒配置文字")
+        if host == "other":
+            expect(wake_host).to_have_value("auto")
+            default_wake = wake_field.input_value()
+            assert "--from-current-session" in default_wake and "不要停止原监听" in default_wake
+            assert "--wait 30" not in default_wake
+            wake_host.select_option("antigravity")
+        else:
+            expect(wake_host).to_have_value("antigravity")
+        wake_copy = copied_text(page, wake, wake_field)
+        assert_antigravity_wait(wake_copy)
+        assert "原来的 exchange" in wake_copy and "一次性配对码：" not in wake_copy
         wake.get_by_role("button", name="完成").click()
     context.close()
 

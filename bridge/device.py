@@ -40,7 +40,8 @@ def antigravity_probe():
             if found
             else "未找到可用的官方 agy 入口。"
         )
-        + "本版本不支持自动冷启动。使用 --host antigravity 配对，在官方宿主中手动调用 MCP 或 next-turn / reply。",
+        + "本版本不支持自动冷启动。使用 --host antigravity 配对，在打开的官方会话用 MCP 或 "
+        "next-turn / reply 持续等候。宿主无法持续等待时只能手动接单。",
     }
 
 
