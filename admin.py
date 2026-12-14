@@ -214,6 +214,43 @@ class ImpactChanged(ValueError):
     """An operator must see the new scope before confirming again."""
 
 
+def _active_owner(con, state):
+    owner_id = state.get("owner")
+    if not owner_id:
+        return False
+    row = con.execute(
+        """SELECT m.seat FROM members m JOIN users u ON u.id=m.user
+           WHERE m.room=? AND m.user=? AND u.disabled=0 AND u.reset_required=0""",
+        (state["id"], owner_id),
+    ).fetchone()
+    seat = state["seats"].get(row["seat"]) if row else None
+    return bool(seat and rooms.human(seat) and seat["owner"] == owner_id)
+
+
+def _valid_ai_host(con, state, host):
+    if not (
+        host.get("kind") == "ai"
+        and scheduler.accepts_jobs(host)
+        and active_user(con, host["owner"])
+        and active_user(con, host["admin"])
+    ):
+        return False
+    if host.get("agentId"):
+        lease_type = "agent_lease"
+        if not agent_accounts.valid_lease(con, state, host):
+            return False
+    else:
+        lease_type = "lease"
+    return (
+        con.execute(
+            """SELECT 1 FROM keys WHERE room=? AND seat=?
+               AND type=? AND expires>?""",
+            (state["id"], host["id"], lease_type, time.time()),
+        ).fetchone()
+        is not None
+    )
+
+
 def _room_impact(con, state, user_id):
     owner = state["owner"] == user_id
     affected = []
@@ -233,6 +270,9 @@ def _room_impact(con, state, user_id):
     successors = []
     remaining_host = False
     if owner or removes_host:
+        # An AI KP cannot appoint human KPs, kick seats, rotate invites, or unarchive;
+        # only count it when the room is open and an active remaining owner can steward.
+        ai_steward_ok = None
         for host in hosts:
             if rooms.human(host):
                 member = con.execute(
@@ -245,16 +285,16 @@ def _room_impact(con, state, user_id):
                     remaining_host = True
                     if owner:
                         successors.append(dict(member))
-            elif (
-                scheduler.accepts_jobs(host)
-                and active_user(con, host["owner"]) and active_user(con, host["admin"])
-                and con.execute(
-                    """SELECT 1 FROM keys WHERE room=? AND seat=?
-                       AND type IN ('lease','agent_lease') AND expires>?""",
-                    (state["id"], host["id"], time.time()),
-                ).fetchone()
-            ):
-                remaining_host = True
+            elif not remaining_host:
+                if ai_steward_ok is None:
+                    ai_steward_ok = (
+                        not owner
+                        and not state.get("archived")
+                        and not room_is_archived(con, state["id"])
+                        and _active_owner(con, state)
+                    )
+                if ai_steward_ok and _valid_ai_host(con, state, host):
+                    remaining_host = True
     blockers = []
     if owner:
         blockers.append("该账号是房主，请先交接给房内另一名可用的真人主持。")
@@ -303,8 +343,11 @@ def _deletion_preview(con, actor, row):
     # Reject a stale preview if authority was granted, rotated or revoked.
     # Only the combined fingerprint leaves the transaction, never an individual
     # credential digest, account secret, or conversation body.
+    # Exclude expired sessions because Database.session() globally prunes rows
+    # with expires<=int(time.time()) whenever any unrelated user logs in or registers.
+    now = int(time.time())
     grants = con.execute(
-        """SELECT key FROM sessions WHERE user=?
+        """SELECT key FROM sessions WHERE user=? AND expires>?
            UNION ALL SELECT token_hash FROM password_resets WHERE user_id=?
            UNION ALL SELECT token_hash FROM agent_accounts WHERE owner=? AND token_hash IS NOT NULL
            UNION ALL SELECT p.code_hash FROM agent_pairs p JOIN agent_accounts a ON p.agent=a.id
@@ -312,7 +355,7 @@ def _deletion_preview(con, actor, row):
            UNION ALL SELECT key FROM keys WHERE (room,seat) IN (
                SELECT room,seat FROM room_seats WHERE owner=? OR admin=?
            ) ORDER BY 1""",
-        (user_id,) * 6,
+        (user_id, now, user_id, user_id, user_id, user_id, user_id),
     )
     plan["impact"] = digest(encode([
         actor.get("id"), plan, identities, memberships,

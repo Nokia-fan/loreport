@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from urllib.error import HTTPError
@@ -38,15 +39,29 @@ class AccountDeletionTests(unittest.TestCase):
             preview = self.a.api(self.path)
         return {"impact": preview["impact"], "confirmName": preview["user"]["name"]}
 
-    def agent(self, owner, name, rid=None):
+    def agent(self, owner, name, rid=None, role="pl"):
         item = owner.api("/api/agents", {"name": name, "requestId": uid()})
         path = f'/api/agents/{item["id"]}'
         if rid:
-            owner.api(path + "/room", {"room": rid})
+            owner.api(path + "/room", {"room": rid, "role": role})
         code = owner.api(path + "/pair", {"requestId": uid()})["code"]
         token = self.site.redeem(code)["token"]
         target = self.site.target(token)
         return item["id"], token, target["seat"], self.site.enter(token, target)
+
+    def connect_legacy(self, owner, rid, name, role="kp"):
+        sid = owner.action(rid, "seat.add", {"name": name, "role": role})["seat"]
+        credential = owner.action(rid, "seat.key", {"seat": sid})["credential"]
+        identity = self.site.bridge.api("/api/bridge/identify", {"credential": credential})
+        lease = self.site.bridge.api("/api/bridge/connect", {
+            "credential": credential, "manifest": identity,
+        })["lease"]
+        return sid, lease
+
+    def room_preview(self, rid, preview=None):
+        if preview is None:
+            preview = self.a.api(self.path)
+        return next(r for r in preview["rooms"] if r["id"] == rid), preview
 
     def test_same_named_agents_live_jobs_and_archives_survive_only_for_their_owner(self):
         a, a_token, a_seat, a_lease = self.agent(self.a, "Echo", self.rid)
@@ -432,3 +447,208 @@ class AccountDeletionTests(unittest.TestCase):
         self.assertNotEqual(later["id"], self.b_id)
         self.site.expect_http(404, self.a.api, self.path, final)
         self.assertEqual(replacement.api("/api/me")["user"]["id"], later["id"])
+
+    def test_ai_kp_remaining_host_requires_matching_lease_type_and_valid_lobby_assignment(self):
+        self.a.action(self.rid, "seat.update", {"seat": self.b_seat, "role": "kp"})
+        a_seat = self.site.room_view(self.rid, self.a)["me"]["id"]
+        self.a.action(self.rid, "seat.update", {"seat": a_seat, "role": "pl"})
+
+        # Lobby AI KP: valid agent_lease + active owner in open room covers the room.
+        aid, _token, lobby_sid, _lease = self.agent(self.a, "Lobby KP", self.rid, role="kp")
+        item, _ = self.room_preview(self.rid)
+        self.assertEqual(item["blockers"], [])
+
+        # Mismatched key type ('lease' instead of 'agent_lease') must not satisfy remaining_host.
+        with self.site.db.transaction(True) as con:
+            con.execute(
+                "UPDATE keys SET type='lease' WHERE room=? AND seat=? AND type='agent_lease'",
+                (self.rid, lobby_sid),
+            )
+        item, preview = self.room_preview(self.rid)
+        self.assertTrue(item["blockers"])
+        self.site.expect_http(409, self.a.api, self.path, self.confirm(preview))
+        with self.site.db.transaction(True) as con:
+            con.execute(
+                "UPDATE keys SET type='agent_lease' WHERE room=? AND seat=? AND type='lease'",
+                (self.rid, lobby_sid),
+            )
+        self.assertEqual(self.room_preview(self.rid)[0]["blockers"], [])
+
+        # Invalid valid_lease (revoked token_hash, moved active_room, or missing seat binding)
+        # must fail even while a stale agent_lease key and online seat status remain.
+        with self.site.db.transaction(True) as con:
+            saved_token = con.execute(
+                "SELECT token_hash FROM agent_accounts WHERE id=?", (aid,)
+            ).fetchone()["token_hash"]
+            con.execute("UPDATE agent_accounts SET token_hash=NULL WHERE id=?", (aid,))
+        item, preview = self.room_preview(self.rid)
+        self.assertTrue(item["blockers"])
+        self.site.expect_http(409, self.a.api, self.path, self.confirm(preview))
+        with self.site.db.transaction(True) as con:
+            con.execute(
+                "UPDATE agent_accounts SET token_hash=?, active_room=NULL WHERE id=?",
+                (saved_token, aid),
+            )
+        item, preview = self.room_preview(self.rid)
+        self.assertTrue(item["blockers"])
+        self.site.expect_http(409, self.a.api, self.path, self.confirm(preview))
+        with self.site.db.transaction(True) as con:
+            con.execute("UPDATE agent_accounts SET active_room=? WHERE id=?", (self.rid, aid))
+            con.execute("DELETE FROM agent_seats WHERE agent=? AND room=?", (aid, self.rid))
+        item, preview = self.room_preview(self.rid)
+        self.assertTrue(item["blockers"])
+        self.site.expect_http(409, self.a.api, self.path, self.confirm(preview))
+        with self.site.db.transaction(True) as con:
+            con.execute("INSERT INTO agent_seats VALUES(?,?,?)", (aid, self.rid, lobby_sid))
+        self.assertEqual(self.room_preview(self.rid)[0]["blockers"], [])
+        self.a.action(self.rid, "seat.remove", {"seat": lobby_sid})
+
+        # Legacy AI KP: valid 'lease' covers the room, but 'agent_lease' must not.
+        legacy_sid, _legacy_lease = self.connect_legacy(self.a, self.rid, "Legacy KP", role="kp")
+        self.assertEqual(self.room_preview(self.rid)[0]["blockers"], [])
+        with self.site.db.transaction(True) as con:
+            con.execute(
+                "UPDATE keys SET type='agent_lease' WHERE room=? AND seat=? AND type='lease'",
+                (self.rid, legacy_sid),
+            )
+        item, preview = self.room_preview(self.rid)
+        self.assertTrue(item["blockers"])
+        self.site.expect_http(409, self.a.api, self.path, self.confirm(preview))
+        with self.site.db.transaction(True) as con:
+            con.execute(
+                "UPDATE keys SET type='lease' WHERE room=? AND seat=? AND type='agent_lease'",
+                (self.rid, legacy_sid),
+            )
+        self.assertEqual(self.room_preview(self.rid)[0]["blockers"], [])
+        self.assertTrue(self.a.api(self.path, self.confirm())["deleted"])
+
+    def test_ai_kp_cannot_cover_last_human_host_without_active_owner(self):
+        owner_c = Player(self.site.origin)
+        c_id = self.site.auth(owner_c, "Room owner")["id"]
+        rid = self.site.make_room("Shared", player=owner_c)
+        self.site.join(rid, self.a, owner_c)
+        self.site.join(rid, self.b, owner_c)
+        c_seat = self.site.room_view(rid, owner_c)["me"]["id"]
+        b_seat = self.site.room_view(rid, self.b)["me"]["id"]
+        owner_c.action(rid, "seat.update", {"seat": b_seat, "role": "kp"})
+        owner_c.action(rid, "seat.update", {"seat": c_seat, "role": "pl"})
+        _aid, _token, lobby_sid, _lobby_lease = self.agent(self.a, "Active Lobby KP", rid)
+        owner_c.action(rid, "seat.update", {"seat": lobby_sid, "role": "kp"})
+        legacy_sid, _legacy_lease = self.connect_legacy(self.a, rid, "Active Legacy KP", role="pl")
+        owner_c.action(rid, "seat.update", {"seat": legacy_sid, "role": "kp"})
+        self.assertEqual(self.room_preview(rid)[0]["blockers"], [])
+
+        # Disabling the room owner leaves no active human steward even with live Lobby + Legacy AI KPs.
+        self.a.api(f"/api/admin/users/{c_id}", {"disabled": True})
+        item, preview = self.room_preview(rid)
+        self.assertTrue(item["blockers"])
+        self.site.expect_http(409, self.a.api, self.path, self.confirm(preview))
+
+        # A reset_required owner is also inactive and cannot steward the room.
+        self.a.api(f"/api/admin/users/{c_id}", {"disabled": False})
+        reset = self.a.api(f"/api/admin/users/{c_id}/password", {"requestId": uid()})
+        item, preview = self.room_preview(rid)
+        self.assertTrue(item["blockers"])
+        self.site.expect_http(409, self.a.api, self.path, self.confirm(preview))
+
+        # Disabled owner + archived room + live Legacy AI KP is likewise blocked.
+        self.b.action(rid, "room.archive", {"archived": True})
+        self.a.api(f"/api/admin/users/{c_id}", {"disabled": True})
+        item, preview = self.room_preview(rid)
+        self.assertTrue(item["blockers"])
+        self.site.expect_http(409, self.a.api, self.path, self.confirm(preview))
+
+        # Re-enabling the owner, completing password reset, and unarchiving restores stewardship.
+        self.a.api(f"/api/admin/users/{c_id}", {"disabled": False})
+        reset = self.a.api(f"/api/admin/users/{c_id}/password", {"requestId": uid()})
+        owner_c.api("/api/password-reset", {
+            "token": reset["resetToken"], "password": test_agent_accounts.PASSWORD,
+        })
+        self.site.auth(owner_c, "Room owner", "login")
+        owner_c.action(rid, "room.archive", {"archived": False})
+        self.assertEqual(self.room_preview(rid)[0]["blockers"], [])
+        self.assertTrue(self.a.api(self.path, self.confirm())["deleted"])
+
+    def test_ai_kp_cannot_cover_last_human_host_in_archived_or_site_archived_room(self):
+        self.a.action(self.rid, "seat.update", {"seat": self.b_seat, "role": "kp"})
+        a_seat = self.site.room_view(self.rid, self.a)["me"]["id"]
+        self.a.action(self.rid, "seat.update", {"seat": a_seat, "role": "pl"})
+        legacy_sid, legacy_lease = self.connect_legacy(self.a, self.rid, "Archive KP", role="kp")
+        self.assertEqual(self.room_preview(self.rid)[0]["blockers"], [])
+
+        # Campaign-archived room: Legacy AI KP keeps its lease but cannot unarchive or run campaign ops.
+        self.a.action(self.rid, "room.archive", {"archived": True})
+        self.site.expect_http(403, self.site.bridge.api, "/api/bridge/action", {
+            "id": uid(), "op": "room.archive", "data": {"archived": False},
+        }, token=legacy_lease)
+        item, preview = self.room_preview(self.rid)
+        self.assertTrue(item["blockers"])
+        self.site.expect_http(409, self.a.api, self.path, self.confirm(preview))
+
+        # Site-archived room: even a stale lease row in keys cannot satisfy remaining_host.
+        self.a.action(self.rid, "room.archive", {"archived": False})
+        self.a.api(f"/api/admin/rooms/{self.rid}", {"archived": True})
+        with self.site.db.transaction(True) as con:
+            con.execute(
+                "INSERT INTO keys VALUES(?,?,?,?,?)",
+                (digest("stale-site-archive-lease"), self.rid, legacy_sid, "lease", int(time.time()) + 3600),
+            )
+        item, preview = self.room_preview(self.rid)
+        self.assertTrue(item["blockers"])
+        self.site.expect_http(409, self.a.api, self.path, self.confirm(preview))
+
+        # Restoring site-archive and archiving again: the active human owner (as steward)
+        # can promote themselves to human KP while archived, unblocking deletion.
+        self.a.api(f"/api/admin/rooms/{self.rid}", {"archived": False})
+        self.a.action(self.rid, "room.archive", {"archived": True})
+        self.a.action(self.rid, "seat.update", {"seat": a_seat, "role": "kp"})
+        self.assertEqual(self.room_preview(self.rid)[0]["blockers"], [])
+        self.assertTrue(self.a.api(self.path, self.confirm())["deleted"])
+
+    def test_expired_session_purge_by_unrelated_login_does_not_stale_preview(self):
+        # Active session creation and revocation must still invalidate an existing preview.
+        preview = self.a.api(self.path)
+        second_browser = Player(self.site.origin)
+        self.site.auth(second_browser, "Owner", "login")
+        self.site.expect_http(409, self.a.api, self.path, self.confirm(preview))
+
+        preview = self.a.api(self.path)
+        self.a.api(f"/api/admin/users/{self.b_id}/sessions", {})
+        self.site.expect_http(409, self.a.api, self.path, self.confirm(preview))
+
+        # Re-establish one active session plus two expired sessions (past and boundary).
+        self.site.auth(self.b, "Owner", "login")
+        now = int(time.time())
+        expired_keys = (digest("expired-past-session"), digest("expired-boundary-session"))
+        with self.site.db.transaction(True) as con:
+            con.execute("INSERT INTO sessions VALUES(?,?,?)", (expired_keys[0], self.b_id, now - 60))
+            con.execute("INSERT INTO sessions VALUES(?,?,?)", (expired_keys[1], self.b_id, now))
+            before = {
+                r["key"]
+                for r in con.execute("SELECT key FROM sessions WHERE user=?", (self.b_id,))
+            }
+        self.assertTrue(set(expired_keys).issubset(before))
+
+        preview = self.a.api(self.path)
+        # Unrelated user registration and login run Database.session()'s global expiry purge.
+        outsider = Player(self.site.origin)
+        self.site.auth(outsider, "Outsider")
+        outsider_login = Player(self.site.origin)
+        self.site.auth(outsider_login, "Outsider", "login")
+
+        with self.site.db.transaction() as con:
+            remaining = {
+                r["key"]
+                for r in con.execute("SELECT key FROM sessions WHERE user=?", (self.b_id,))
+            }
+        self.assertFalse(remaining.intersection(expired_keys))
+        self.assertEqual(len(remaining), 1)
+
+        # Confirmation using the pre-purge preview must succeed without a spurious 409.
+        result = self.a.api(self.path, self.confirm(preview))
+        self.assertTrue(result["deleted"])
+        with self.site.db.transaction() as con:
+            self.assertEqual(
+                con.execute("SELECT COUNT(*) FROM sessions WHERE user=?", (self.b_id,)).fetchone()[0],
+                0,
+            )
