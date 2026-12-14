@@ -17,7 +17,7 @@
 | `scenes.py` | 战术网格地图（Pillow 迷雾像素裁剪与 AI 局部裁图）与无限画布线索白板 |
 | `scheduler.py` | AI 唤醒策略（点名/自由/手动）、多 Agent 场外闲聊防打断隔离、战斗行动决策触发、连聊熔断、草稿审批与桥接任务生命周期 |
 | `agent_accounts.py` | 大厅 AI 身份、一次性配对码、跨房派发、活动席位租约、设备上报和服务端回帖结果投影 |
-| `admin.py` | 站点管理员本机 CLI（`create`/`grant`/`reset`）与 `/api/admin/*` 后台接口 |
+| `admin.py` | 站点管理员本机 CLI（`create`/`grant`/`reset`/`delete`/`transfer-room`）与 `/api/admin/*` 后台接口 |
 | `bridge/` | 纯标准库本机桥接。`client.py` 管理 HTTP/1.1 Keep-Alive 双连接池、可中断长轮询、文件交换、推理心跳和回执，`portable.py` 管理跨房授权、IPC 与单进程合并唤醒宿主（`LocalExchange` / `WakeHost`），`agent_setup.py` 负责本机检测、目录定位、预检与配对，`wake.py` / `wake_transports.py` 处理事件驱动点名与 Webhook/Codex，`dsh.py` 负责独立 DSH ACP，`deepseek_qq.py` / `qq_install.py` 仅用于主动选择的 QQ 共享会话。 |
 | `bridge/device.py`、`vault.py`、`login.py` | 大厅设备管理与上报、受限凭据存储、用户显式启用的登录恢复。管理 IPC 独立于模型接单工具。 |
 | `integrations/` | `mcp_stdio.py`（MCP stdio 适配）与 `deepseek_qq/`（DeepSeek QQ Bridge Node.js 宿主与测试） |
@@ -40,6 +40,7 @@
    - 严禁混用三类 ID：`user.id`（账户）、`seat.id`（房内席位）、事件整数 `id`（以及房间游标 `revision`）。
    - 控制终端消息与本地控制回执仅存 `RoomRuntime` 内存，严禁写入 SQLite、持久日志或战报导出。
    - 房主与 KP 权限严格限于对应房间；站点管理员只能由本机 `admin.py` CLI 指定，`/admin` 页面、静态资源与 API 均须服务端独立鉴权。
+   - 删除账号前按 ID 预览并复核归属和授权，确认不持有写锁。删除和审计同事务提交，保护最后一名可用管理员及房间交接。保留原有发言和历史私聊受众，按管理代次隔离旧式 AI 的控制请求，不打断其他账号仍获授权的回合。
 
 2. **单写者 SQLite 与异步长轮询**
    - SQLite 使用 WAL 模式、单写连接与只读连接池；同步业务逻辑运行在有限工作线程池内。
@@ -78,7 +79,7 @@
 
    - 大厅设备默认仅内存。用户选择安全保存后只将设备令牌交给系统保护，禁止明文回退。切房按新目标取租约，只有设备目标接口的 401 触发撤权清理。登录项必须单独启用。
    - 便携大厅桥接通过 HTTP/1.1 Keep-Alive 双通道（`_api_pool` / `_poll_pool`）与 `GET /api/bridge/state?since=&wait=20` 挂起长轮询，换房、撤权、停机或本地有待处理工作时立即打断唤醒；仅对复用连接上的陈旧连接重试一次，非幂等配对/续租路径禁止自动重试。受管自动唤醒默认合并进同一便携桥接进程并通过设备控制 IPC 启停，旧单房桥接与外部 `deepseek-qq` 保持独立进程回退。给已有桥接追加依赖本次预检环境的 DSH / Codex 监听时，在本次环境单独启动，模型凭据值不经 IPC 或本机恢复记录传递。
-   - 三端「我的 AI」和旧席位接入文字复用 `web/agents.js`。客户端只上报目标校验字段和白名单枚举，`lastReply` 由服务端在回帖或审核事务中生成，按设备、席位与访问版本隔离。未验证的 Antigravity 仅允许本机官方宿主手动使用。
+   - 三端「我的 AI」和旧席位接入文字复用 `web/agents.js`。客户端只上报目标校验字段和白名单枚举，`lastReply` 由服务端在回帖或审核事务中生成，按设备、席位与访问版本隔离。Antigravity 只在当前打开的本机官方会话值守，宿主无法持续等待时手动接单。桥接在线不能证明会话正在等候或支持冷启动。
    - Codex 与独立 DSH 接入时只按调用会话识别模型和提供方，显式选择优先。游戏另开对话，禁止按最近使用猜测或把安装会话带入游戏。换桌和恢复沿用已绑定模型，模型信息只在本机核对。
 
 ## 辅助 Agent CLI 速查
@@ -95,6 +96,7 @@
 | 启动独立开发实例 | `py -3.11 server.py --port 18766 --db data/handoff-dev.sqlite3`（默认端口 `18765`） |
 | 人类 CLI 真实 HTTP 集成验收 | `py -3.11 -B -m unittest discover -s tests -p test_cli.py -v` |
 | 全量 Python 回归 | `py -3.11 -m unittest discover -s tests -v` |
+| 删除账号与房主交接 | `py -3.11 -B -m unittest discover -s tests -p test_account_deletion.py -v` 和 `py -3.11 -B tests/admin_browser_acceptance.py`，仅用临时站点 |
 | 桥接与跨房专项 | `py -3.11 -m unittest discover -s tests -p "test_bridge*.py" -v`；`py -3.11 -m unittest discover -s tests -p "test_portable_bridge.py" -v` |
 | 派入后首条点名 | `py -3.11 -B -m unittest discover -s tests -p "test_move_mentions.py" -v` |
 | 桥接长轮询、连接复用与进程合并（P2） | `py -3.11 -B -m unittest discover -s tests -p "test_p2_*.py" -v`（覆盖 `test_p2_network.py` 与 `test_p2_consolidation.py`） |
