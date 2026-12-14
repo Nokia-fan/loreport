@@ -184,7 +184,7 @@ def _pause_seat(con, state, seat):
     _drop_room_keys(con, state, seat)
     scheduler.cancel(state, seat["id"])
     if runtime := getattr(con, "runtime", None):
-        runtime.finish_agent_move(rooms.agent_move_key(state, seat))
+        runtime.clear_seat(state["id"], seat["id"])
     seat["status"] = "standby"
     seat["agentEpoch"] = seat.get("agentEpoch", 0) + 1
 
@@ -782,6 +782,8 @@ def enter(con, account, data):
     if reset_memory:
         _drop_room_keys(con, state, seat)
         scheduler.cancel(state, seat["id"])
+        if runtime:
+            runtime.clear_seat(state["id"], seat["id"])
         seat["agentEpoch"] = seat.get("agentEpoch", 0) + 1
         seat["generation"] = 1
         binding = dict(binding, fresh=True, memoryReset=True)

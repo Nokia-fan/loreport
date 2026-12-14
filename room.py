@@ -594,8 +594,11 @@ def project(con, room, seat, since=None, with_events=True):
                 activities = scheduler.seat_activities(room)
             item["status"] = activities.get(item["id"], item["status"])
         if item["kind"] == "ai":
-            rt_health = (runtime.seat_health(room["id"], item["id"])
-                         if runtime and item["status"] != "handover" else None)
+            rt_health = (
+                runtime.seat_health(room["id"], item["id"])
+                if runtime and item["status"] not in ("handover", "standby")
+                else None
+            )
             wp_health = wake_health.get(item["id"])
             merged = None
             if rt_health and wp_health:
@@ -664,6 +667,8 @@ def _handover_legacy(con, state, seat, admin):
     # queue. An older request must stay inactive even if the same admin returns.
     seat["agentEpoch"] = seat.get("agentEpoch", 0) + 1
     seat["status"] = "handover"
+    if runtime := getattr(con, "runtime", None):
+        runtime.clear_seat(state["id"], seat["id"])
 
 
 def remove_account(con, state, user_id, agent_ids):
@@ -734,6 +739,8 @@ def issue_key(con, room, seat, kind="credential", *, expires=None):
 
 def rotate_credential(con, room, seat):
     seat["status"] = "handover"
+    if runtime := getattr(con, "runtime", None):
+        runtime.clear_seat(room["id"], seat["id"])
     return issue_key(con, room, seat)
 
 
@@ -1386,11 +1393,15 @@ class Commands:
                             (r["id"], other["id"]),
                         )
                         other["status"] = "handover"
+                        if runtime := getattr(con, "runtime", None):
+                            runtime.clear_seat(r["id"], other["id"])
         else:
             scheduler.cancel(r, sid)
             con.execute("DELETE FROM keys WHERE room=? AND seat=?", (r["id"], sid))
             if subject.get("agentId"):
                 agent_accounts.detach_seat(con, r, subject)
+            if runtime := getattr(con, "runtime", None):
+                runtime.clear_seat(r["id"], sid)
         r["seats"].pop(sid, None)
         last_event = None
         for thread in r.get("threads", {}).values():

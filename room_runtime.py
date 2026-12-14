@@ -31,6 +31,18 @@ class RoomRuntime:
     def transaction(self, *, write=False):
         return RuntimeTransaction(self, write)
 
+    def _clear_seats(self, seats):
+        """Called under the runtime lock only after SQLite has committed."""
+        for bucket in (
+            self._presence,
+            self._seat_health,
+            self._receipts,
+            self._agent_moves,
+        ):
+            for key in list(bucket):
+                if key[:2] in seats:
+                    del bucket[key]
+
     def _forget_account(self, user_id, agent_ids, seats):
         """Called under the runtime lock only after SQLite has committed."""
         for rid, bucket in list(self._records.items()):
@@ -40,10 +52,7 @@ class RoomRuntime:
                     del bucket[record_id]
             if not bucket:
                 del self._records[rid]
-        for bucket in (self._presence, self._seat_health, self._receipts, self._agent_moves):
-            for key in list(bucket):
-                if key[:2] in seats:
-                    del bucket[key]
+        self._clear_seats(seats)
         for bucket in (self._agent_reports, self._agent_replies):
             for key in list(bucket):
                 if key[0] in agent_ids:
@@ -85,7 +94,20 @@ class RuntimeTransaction:
         self._agent_replies = {}
         self._agent_moves = {}
         self._seat_health = {}
+        self._cleared_seats = set()
         self._forgotten = []
+
+    def clear_seat(self, rid, sid):
+        self._require_write()
+        pair = (rid, sid)
+        with self._private_guard():
+            self._cleared_seats.add(pair)
+            self._presence.pop(pair, None)
+            self._seat_health.pop(pair, None)
+            for bucket in (self._receipts, self._agent_moves):
+                for key in list(bucket):
+                    if key[:2] == pair:
+                        del bucket[key]
 
     def forget_account(self, user_id, agent_ids, seats):
         self._require_write()
@@ -156,7 +178,12 @@ class RuntimeTransaction:
     def receipt(self, rid, sid, client_id):
         with self._private_guard():
             key = (rid, sid, client_id)
-            receipt = self._receipts.get(key) or self._runtime._receipts.get(key)
+            if key in self._receipts:
+                receipt = self._receipts[key]
+            elif (rid, sid) in self._cleared_seats:
+                receipt = None
+            else:
+                receipt = self._runtime._receipts.get(key)
             if receipt:
                 expires, signature, result = receipt
                 if expires > self._runtime.clock():
@@ -183,8 +210,10 @@ class RuntimeTransaction:
         runtime = self._runtime
         with runtime._lock:
             runtime._purge()
-            expires = max(self._presence.get(key, -1), runtime._presence.get(key, -1))
-            return expires >= runtime.monotonic()
+            pending = self._presence.get(key)
+            stored = None if key in self._cleared_seats else runtime._presence.get(key)
+            expires = max((v for v in (pending, stored) if v is not None), default=None)
+            return expires is not None and expires >= runtime.monotonic()
 
     def _agent_value(self, pending, stored, key):
         with self._private_guard():
@@ -224,7 +253,11 @@ class RuntimeTransaction:
             self._agent_moves[key] = (deadline, generation, None)
 
     def _agent_move(self, key):
-        return self._agent_moves.get(key) or self._runtime._agent_moves.get(key, (0, None, None))
+        if key in self._agent_moves:
+            return self._agent_moves[key]
+        if key[:2] in self._cleared_seats:
+            return 0, None, None
+        return self._runtime._agent_moves.get(key, (0, None, None))
 
     def agent_move_deadline(self, key, generation):
         with self._private_guard():
@@ -291,9 +324,17 @@ class RuntimeTransaction:
                     self._agent_moves[key] = (deadline, generation, None)
 
     def seat_health(self, rid, sid):
-        return self._agent_value(
-            self._seat_health, self._runtime._seat_health, (rid, sid)
-        )
+        key = (rid, sid)
+        with self._private_guard():
+            if key in self._seat_health:
+                value = self._seat_health[key]
+            elif key in self._cleared_seats:
+                value = None
+            else:
+                value = self._runtime._seat_health.get(key)
+            if value and value[0] > self._runtime.monotonic():
+                return deepcopy(value[1])
+        return None
 
     def save_seat_health(self, rid, sid, state, *, reason="", stage=None):
         self._require_write()
@@ -317,12 +358,15 @@ class RuntimeTransaction:
             or self._agent_replies
             or self._agent_moves
             or self._seat_health
+            or self._cleared_seats
             or self._forgotten
         ):
             return
         runtime = self._runtime
         with runtime._lock:
             runtime._purge()
+            if self._cleared_seats:
+                runtime._clear_seats(self._cleared_seats)
             for rid, records in self._records.items():
                 runtime._records[rid].update(records)
             runtime._receipts.update(self._receipts)
@@ -347,6 +391,7 @@ class RuntimeTransaction:
         self._agent_replies.clear()
         self._agent_moves.clear()
         self._seat_health.clear()
+        self._cleared_seats.clear()
         self._forgotten.clear()
         if self._locked:
             self._locked = False
