@@ -97,17 +97,30 @@ class RuntimeTransaction:
         self._cleared_seats = set()
         self._forgotten = []
 
-    def clear_seat(self, rid, sid):
+    def clear_seat(self, rid, sid, *, keep_receipt_for=None):
         self._require_write()
         pair = (rid, sid)
         with self._private_guard():
+            # Rotation can retain live receipts. Stage them with their original
+            # expiry, respecting any earlier writes or full clear in this transaction.
+            if keep_receipt_for is not None and pair not in self._cleared_seats:
+                for key, receipt in self._runtime._receipts.items():
+                    if key[:2] == pair:
+                        self._receipts.setdefault(key, receipt)
+            for key, (_, _, result) in list(self._receipts.items()):
+                if key[:2] != pair:
+                    continue
+                if keep_receipt_for is not None:
+                    record = self._record(rid, result["id"])
+                    if record and keep_receipt_for(record):
+                        continue
+                del self._receipts[key]
             self._cleared_seats.add(pair)
             self._presence.pop(pair, None)
             self._seat_health.pop(pair, None)
-            for bucket in (self._receipts, self._agent_moves):
-                for key in list(bucket):
-                    if key[:2] == pair:
-                        del bucket[key]
+            for key in list(self._agent_moves):
+                if key[:2] == pair:
+                    del self._agent_moves[key]
 
     def forget_account(self, user_id, agent_ids, seats):
         self._require_write()

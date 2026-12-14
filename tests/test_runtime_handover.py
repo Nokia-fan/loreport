@@ -125,10 +125,50 @@ class RuntimeHandoverIsolationTests(unittest.TestCase):
 
     def _connect_legacy(self, manager, rid, sid):
         credential = manager.action(rid, "seat.key", {"seat": sid})["credential"]
+        return self._connect_credential(credential)
+
+    def _connect_credential(self, credential):
         info = self.site.bridge.api("/api/bridge/identify", {"credential": credential})
         return self.site.bridge.api(
             "/api/bridge/connect", {"credential": credential, "manifest": info}
         )["lease"]
+
+    def test_same_admin_rotation_replays_private_receipts(self):
+        rid = self.rid
+        for mode, manager in (("seat.key", self.a), ("seat.pair", self.b)):
+            with self.subTest(mode=mode):
+                sid = self.a.action(rid, "seat.add", {"name": mode})["seat"]
+                if manager is self.b:
+                    self.a.action(rid, "seat.update", {"seat": sid, "admin": self.b_id})
+                lease = self._connect_legacy(manager, rid, sid)
+                request = manager.action(
+                    rid, "control.request", {"seat": sid, "operation": "memory.list"}
+                )["id"]
+                job = manager.action(
+                    rid, "chat.send", {"channel": "terminal/" + sid, "text": "Ping"}
+                )["id"]
+                actions = [
+                    {"op": "bridge.control_result", "id": "control:" + request,
+                     "data": {"request": request, "text": "OK"}},
+                    {"op": "bridge.reply", "id": "reply:" + job,
+                     "data": {"job": job, "text": "Pong"}},
+                ]
+                api = self.site.bridge.api
+                path = "/api/bridge/action"
+                results = [api(path, action, token=lease) for action in actions]
+                before = self.site.room_view(rid, manager)["controls"]
+
+                issued = manager.action(rid, mode, {"seat": sid})
+                if mode == "seat.pair":
+                    issued = api("/api/bridge/redeem", {"code": issued["code"]})
+                self.site.expect_http(401, self.site.state, lease)
+                renewed = self._connect_credential(issued["credential"])
+                for action, result in zip(actions, results):
+                    with self.subTest(op=action["op"]):
+                        self.assertEqual(api(path, action, token=renewed), result)
+                        changed = dict(action, data=dict(action["data"], text="Changed"))
+                        self.site.expect_http(400, api, path, changed, token=renewed)
+                self.assertEqual(self.site.room_view(rid, manager)["controls"], before)
 
     def _populate_delegated_legacy_runtime(
         self, name, *, fail_reason, client_id

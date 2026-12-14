@@ -740,7 +740,12 @@ def issue_key(con, room, seat, kind="credential", *, expires=None):
 def rotate_credential(con, room, seat):
     seat["status"] = "handover"
     if runtime := getattr(con, "runtime", None):
-        runtime.clear_seat(room["id"], seat["id"])
+        # A new credential may follow a cross-process handover. Only retries
+        # still visible to this seat under its current admin and epoch survive.
+        runtime.clear_seat(
+            room["id"], seat["id"],
+            keep_receipt_for=lambda record: _can_view_private(room, seat, record),
+        )
     return issue_key(con, room, seat)
 
 

@@ -4,13 +4,21 @@
 
 ## 当前交接点 · 2026-12-14（#10 会话内等候与 #11 删除账号，含 PR #12 审查修复）
 
-本轮从已合并 PR #9 的 `main`（`d54f9a4`）创建 `codex/antigravity-wait-admin-delete`，以同一份[草稿 PR #12](https://github.com/hedanbaomi/loreport/pull/12) 向 `main` 提交 [#10](https://github.com/hedanbaomi/loreport/issues/10) 和 [#11](https://github.com/hedanbaomi/loreport/issues/11) 的改动及后续审查修复。未部署，未操作现有站点的真实账号。
+本轮从已合并 PR #9 的 `main`（`d54f9a4`）创建 `codex/antigravity-wait-admin-delete`，以同一份 [PR #12](https://github.com/hedanbaomi/loreport/pull/12) 向 `main` 提交 [#10](https://github.com/hedanbaomi/loreport/issues/10) 和 [#11](https://github.com/hedanbaomi/loreport/issues/11) 的改动及后续审查修复。未部署，未操作现有站点的真实账号。
 
 - **Antigravity**　`web/agents.js` 统一三端首次接入、重连、复用和「配置点名唤醒」的复制要求。官方会话检查待办，复用已有等待，超时或排队后继续，只按原任务键回复。无法持续等待时明确告知用户。桥接在线、当前会话等候、关闭会话后能否启动分开说明。`bridge/device.py`、`web/agent-setup.md`、`bridge/README.md` 同步说明。保留默认公共闲聊策略。
 - **账号管理**　`web/admin.js`、`web/admin.css` 和 `admin.py` 共用删除预览、交接与提交校验。通过 `delete 账号名 --preview` 查看，交接房主仅允许选择已有真人主持。输入账号全名后按原 ID 及最新影响范围复核。新登录、新配对或归属变化要求重新确认。`storage.py` 的 `existing_only` 避免预览建库或迁移旧库。操作说明见 [README](README.md#删除账号)，接口见 [前端手册](docs/frontend-api.md#admin)。
 - **删除事务**　`agent_accounts.py` 先解除自有 AI 的绑定，避免退回大厅时重建席位。`room.py` 交还代管的旧 AI，更新控制代次，按历史事件 ID 保留私聊原有受众。保留共享房间、已归档角色和素材。撤销目标授权后刷新房间名单，避免改动其他 AI 在途回合的权限版本。`room_runtime.py` 在提交后清理内存，`server.py` 唤醒相关的网页和桥接长轮询。本机命令由独立进程提交，旧授权从提交起即无法通过校验，已挂起的轮询可能等到原超时才返回。
 
-**PR #12 审查修复（`420ff1d`、`8e47561`、`9444090`）**
+**PR #12 复审后的凭证换发修复（基于 `bf4425d`）**
+
+- 旧式 AI 通过 `seat.key` 换发凭证或兑换 `seat.pair` 配对码后，同一管理员重试已成功的 `bridge.control_result` 和终端 `bridge.reply` 曾收到 403。`room.rotate_credential` 现在通过 `_can_view_private` 核对席位、管理员及 `agentEpoch`。`room_runtime.py` 在事务中仅保留仍可见的有效回执，沿用原签名和到期时间。旧租约失效，在线状态和健康信息仍清理。交接、退席和重置仍完整清理。详见[桥接约定](bridge/README.md#服务端接口约定)。
+- 管理员删除账号的判断保持原样。临时站点上，大厅 AI 和旧式 AI 分别停发心跳 47 秒，租约和房主等既有条件仍满足。两种情况下管理员均可按原预览删除最后一名真人主持，房主可接任，AI 可重连。
+- Windows 临时 SQLite 和回环 HTTP 下，`py -3.11 -B -W default -m unittest tests.test_runtime_privacy tests.test_runtime_handover tests.test_account_deletion tests.test_admin tests.test_move_mentions -v` 通过 54/54。新增用例覆盖两种换发方式、修改参数被拒、跨代次隔离、回滚和原到期时间。连续换发后并发重试 8/8 返回原结果，私有记录数不变。A 交给 B 再交还 A 后，两项旧请求均被拒绝，新终端任务可复用旧操作 ID。
+- 在 Python 3.11.9、3.14.7 下运行 `python -B -W default -m unittest discover -s tests -v`，`BYOH_PREVIOUS_SOURCE` 指向 `git archive d54f9a4` 的临时导出。每版 633 项，625 通过、8 跳过、0 失败。跳过原生 QQ 3 项、符号链接权限 2 项、Linux 沙盒和 POSIX 差异 3 项。长轮询用例均通过，保留 1 秒阈值。
+- `py -3.11 -B -W default tests/agent_onboarding_browser.py` 通过 Chrome 配对验收 1/1。PR 涉及的 15 份 Python 文件通过 Ruff，`node --check` 检查了 `web/agents.js` 与 `web/admin.js`，`git diff --check` 通过。已执行 `codegraph sync`。本次未重跑官方 Antigravity App。
+
+**PR #12 前次审查修复（`420ff1d`、`8e47561`、`9444090`）**
 
 - **运行态席位隔离**（`room_runtime.py`、`room.py`、`agent_accounts.py`）　新增 `RoomRuntime._clear_seats` 与事务内只写方法 `RuntimeTransaction.clear_seat(rid, sid)`，提交时优先清除该席位的 `_presence`、`_seat_health`、`_receipts` 和 `_agent_moves`（回滚丢弃、保留同事务后续写入，且不清空 `_records` 以维持原主移交前经 `agentEpoch` 标为 `cancelled` 的终态记录）。在 `room._handover_legacy`（后台删除与 `seat.update(admin=...)` 移交）、`room.rotate_credential`（跨进程本机命令删除后经 `seat.key` 或 `seat.pair` + `/api/bridge/redeem` 直接重连）、`room.Commands._remove_seat`、`agent_accounts._pause_seat`（跨进程删除后大厅认领、大厅 AI 退至 `standby` 及 `reset_seat`）及 `agent_accounts.enter(..., resetMemory=True)` 调用 `clear_seat`；`room.project` 在 `handover` 与 `standby` 均屏蔽 `rt_health`。
 - **删除保底与过期会话过滤**（`admin.py`）　新增 `_valid_ai_host` 与 `server.py` 对齐租约校验（大厅 AI 须为 `agent_lease` 且通过 `agent_accounts.valid_lease`，旧 AI 须为 `lease`，并核验 `kind="ai"`、`scheduler.accepts_jobs`、所属与代管账号可用及未过期）。新增 `_active_owner`，`_room_impact` 仅在非删除房主、房间未战役归档且未站点归档、且剩余房主为房内可用真人席位时才把有效 AI KP 计入 `remaining_host`（可用真人 KP 不受限）。`_deletion_preview` 统计 `grants` 时对 `sessions` 过滤 `expires > int(time.time())`，避免其他用户登录或注册清理过期会话导致误报 409，`_delete_user` 仍全量清理目标账号的所有 `sessions`。
