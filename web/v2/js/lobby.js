@@ -5,6 +5,8 @@
 import { api, requestJson } from "./api.js";
 import { mountLobbyAgents } from "/agents.js";
 import { mountPersonalCards } from "/character-vault-ui.js";
+import { createMediaClient } from "/media-shared.js";
+import { createAvatarNode, openAvatarDialog, updateAvatarNode } from "/media-ui.js";
 import {
   RULESET_LIST,
   ROLE_LABELS,
@@ -30,7 +32,10 @@ export function mountLobbyView(root, { user, rooms, settings, initialTab = "camp
   let activeTab = initialTab === "agents" || initialTab === "cards" ? initialTab : "campaigns"; // "campaigns" | "cards" | "agents"
   let filterMode = "all";      // "all" | "active" | "archived" | "lounge"
   let currentRooms = Array.isArray(rooms) ? rooms : [];
+  let currentUser = user ? { ...user } : null;
+  let activeAvatarDialog = null;
   let theme = getStoredTheme();
+  const media = createMediaClient({ onAuthInvalid });
 
   const siteName = settings?.siteName || "幕间 BYOH";
 
@@ -104,6 +109,63 @@ export function mountLobbyView(root, { user, rooms, settings, initialTab = "camp
     },
   }, "退出");
 
+  const userAvatarNode = createAvatarNode({
+    url: currentUser?.avatar || null,
+    name: currentUser?.name || "",
+    fallbackText: currentUser?.name || "?",
+    kind: "human",
+    size: "xs",
+    testId: "lobby-user-avatar",
+  });
+
+  const userChipBtn = el(
+    "button",
+    {
+      type: "button",
+      class: "user-chip user-chip-btn",
+      title: "点击修改我的账号头像",
+      "aria-label": `账号 ${currentUser?.name || ""}，点击修改头像`,
+      "data-testid": "user-avatar-chip",
+      onClick: () => {
+        activeAvatarDialog = openAvatarDialog({
+          title: "我的账号头像",
+          subtitle: "仅本人可修改；在所有战役房间和名单中生效，不会改动历史消息。",
+          currentUrl: currentUser?.avatar || null,
+          fallbackText: currentUser?.name || "?",
+          kind: "human",
+          variant: "v2",
+          triggerEl: userChipBtn,
+          onAuthInvalid,
+          onUpload: (file, { requestId }) => media.uploadMyAvatar(file, { requestId }),
+          onReset: () => media.deleteMyAvatar(),
+          onSaved: (res, { action }) => {
+            const nextAvatar = res?.user ? res.user.avatar ?? null : res?.avatar ?? null;
+            const nextAvatarId = res?.user ? res.user.avatarId ?? null : res?.avatarId ?? null;
+            if (currentUser) {
+              currentUser = { ...currentUser, ...(res?.user || {}), avatar: nextAvatar, avatarId: nextAvatarId };
+            }
+            if (user) {
+              user.avatar = nextAvatar;
+              user.avatarId = nextAvatarId;
+            }
+            updateAvatarNode(userAvatarNode, {
+              url: nextAvatar,
+              name: currentUser?.name || "",
+              fallbackText: currentUser?.name || "?",
+              kind: "human",
+            });
+            toast(action === "reset" ? "已恢复默认头像" : "个人头像已更新", "ok");
+            if (typeof onRefreshMe === "function") {
+              void onRefreshMe().catch(() => {});
+            }
+          },
+        });
+      },
+    },
+    userAvatarNode,
+    el("span", { "data-testid": "lobby-username" }, currentUser?.name || "")
+  );
+
   const topbar = el(
     "header",
     { class: "topbar" },
@@ -124,12 +186,7 @@ export function mountLobbyView(root, { user, rooms, settings, initialTab = "camp
       { class: "topbar-right" },
       themeBtn,
       uiSwitcher,
-      el(
-        "div",
-        { class: "user-chip" },
-        el("span", { class: "user-avatar" }, (user?.name || "?").slice(0, 1).toUpperCase()),
-        el("span", { "data-testid": "lobby-username" }, user?.name || "")
-      ),
+      userChipBtn,
       logoutBtn
     )
   );
@@ -560,6 +617,10 @@ export function mountLobbyView(root, { user, rooms, settings, initialTab = "camp
       if (activeTab === "campaigns") renderMain();
     },
     destroy() {
+      if (activeAvatarDialog?.open) {
+        try { activeAvatarDialog.close(); } catch {}
+      }
+      activeAvatarDialog = null;
       destroyAgents?.();
       destroyVault?.();
     },

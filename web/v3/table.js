@@ -7,6 +7,8 @@ import { createCombatPanel } from "/v2/js/combat-panel.js";
 import { createStudioPanel } from "/v2/js/studio-panel.js";
 import { createScenesPanel } from "/v2/js/scenes-panel.js";
 import { createStageTimeline } from "/v2/js/timeline.js";
+import { mediaClient } from "/media-shared.js";
+import { closeAllMediaDialogs, createBackdropController, openBackdropDialog } from "/media-ui.js";
 import { partyPanel, soundDesk } from "./party.js";
 import { el, field, sheet, glyph, action, iconAction, toast, uid, handleForm } from "./ui.js";
 
@@ -148,6 +150,15 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
   let tool = compact.matches ? "messages" : "dice";
   const sound = soundDesk();
   const unfocus = modalSupport(page, bar);
+  const safeAuthInvalid = (err) => {
+    if (current()) onAuthInvalid?.(err);
+  };
+  const refreshRoomView = () => {
+    if (!current()) return;
+    poller.needFullSnapshot = true;
+    poller.poke();
+  };
+  let activeBackdropDialog = null;
 
   // Unread tracking across channels
   let unreadSeeded = false;
@@ -210,8 +221,9 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
     current,
     rooms,
     act,
+    onAuthInvalid: safeAuthInvalid,
     getActiveChannel: () => stage.getChannel(),
-    refresh: () => poller.poke(),
+    refresh: refreshRoomView,
     mention: (id) => {
       if (!view) return;
       if (stage.getChannel().startsWith("terminal/") || input.disabled) {
@@ -237,6 +249,9 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
   const stage = createStageTimeline({
     roomId,
     act,
+    variant: "v3",
+    onAuthInvalid: safeAuthInvalid,
+    onRefreshView: refreshRoomView,
     onOpenQuickDice: () => select("dice"),
     onChannelChange: (channel) => {
       if (view) {
@@ -257,8 +272,10 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
   const searchButton = search.parentNode.lastElementChild;
   searchButton.replaceChildren(glyph("look", 17));
   searchButton.setAttribute("aria-label", "搜索消息");
-  const quick = stage.el.querySelector(".composer-toolbar-right button");
-  quick.replaceChildren(glyph("die", 18), "检定");
+  const quick =
+    stage.el.querySelector('[data-testid="composer-quick-dice"]') ||
+    stage.el.querySelector(".composer-toolbar-right button");
+  if (quick) quick.replaceChildren(glyph("die", 18), "检定");
 
   const icUnread = el("span", { class: "channel-badge", "aria-hidden": "true", hidden: true }, "0");
   const oocUnread = el("span", { class: "channel-badge", "aria-hidden": "true", hidden: true }, "0");
@@ -290,6 +307,61 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
   });
   create.disabled = true;
 
+  function syncBackdropButton() {
+    if (!view) {
+      backdropBtn.disabled = true;
+      backdropBtn.classList.remove("has-backdrop");
+      return;
+    }
+    backdropBtn.hidden = Boolean(view.siteArchived);
+    backdropBtn.disabled = Boolean(view.siteArchived);
+    const active = Boolean(view.desktopBackground?.effective?.url);
+    backdropBtn.classList.toggle("has-backdrop", active);
+    backdropBtn.title = active ? "管理本团桌面背景（已启用自定义背景）" : "设置本团桌面背景";
+  }
+
+  function openBackdrop(triggerEl = backdropBtn) {
+    if (!current() || !view || view.siteArchived) return;
+    if (activeBackdropDialog?.open) activeBackdropDialog.close();
+    activeBackdropDialog = openBackdropDialog({
+      roomName: view.name || "当前战役",
+      desktopBackground: view.desktopBackground,
+      variant: "v3",
+      host: page,
+      triggerEl,
+      onAuthInvalid: safeAuthInvalid,
+      onUpload: (file, opts) => mediaClient.uploadRoomBackground(roomId, file, opts),
+      onReset: (opts) => mediaClient.resetRoomBackground(roomId, opts),
+      onChanged: (nextBg) => {
+        if (!current()) return;
+        if (view) view.desktopBackground = nextBg;
+        backdropCtrl.apply(nextBg);
+        syncBackdropButton();
+        refreshRoomView();
+      },
+    });
+    if (activeBackdropDialog) {
+      activeBackdropDialog.addEventListener(
+        "close",
+        () => {
+          activeBackdropDialog = null;
+        },
+        { once: true },
+      );
+    }
+  }
+
+  const backdropBtn = action(
+    el("span", { class: "backdrop-btn-label" }, "桌面背景"),
+    () => openBackdrop(backdropBtn),
+    "quiet backdrop-btn",
+    "photo",
+  );
+  backdropBtn.setAttribute("aria-label", "桌面背景");
+  backdropBtn.title = "设置本团桌面背景";
+  backdropBtn.dataset.testid = "v3-backdrop-btn";
+  backdropBtn.disabled = true;
+
   const controls = el(
     "div",
     { class: "chat-channels", role: "group", "aria-label": "切换频道" },
@@ -297,10 +369,16 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
     ooc,
     privateWrap,
     create,
+    backdropBtn,
     sound.resume,
     sound.controls,
   );
   const journal = el("section", { class: "journal-pane", "aria-label": "桌面记录" }, controls, stage.el);
+  const backdropCtrl = createBackdropController(journal, {
+    onLoadError: (msg) => {
+      if (current()) toast(msg || "桌面背景加载失败，已自动回退为默认纯色背景。", "warn");
+    },
+  });
   const work = el("section", { class: "work-pane", "aria-label": "跑团工具" });
   const dock = el("nav", { class: "tool-dock", "aria-label": "桌上工具" });
   const desk = el("div", { class: "play-table" }, party.root, journal, work, dock);
@@ -313,9 +391,8 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
       act,
       roomId,
       variant: "v3",
-      onAuthInvalid: (err) => {
-        if (current()) onAuthInvalid?.(err);
-      },
+      onAuthInvalid: safeAuthInvalid,
+      onRefreshView: refreshRoomView,
       actionId: () => uid("vault-import"),
       onQuickRollAttribute: (id, attribute) => {
         select("dice");
@@ -328,6 +405,10 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
       act,
       roomId,
       user,
+      variant: "v3",
+      onAuthInvalid: safeAuthInvalid,
+      onRefreshView: refreshRoomView,
+      onOpenBackdrop: () => openBackdrop(backdropBtn),
       onBringAgent: party.showAgents,
       manageAgentHref: "#agents",
       getActiveChannel: () => stage.getChannel(),
@@ -417,7 +498,8 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
   function syncChannel() {
     if (!view) return;
     const lounge = view.kind === "lounge";
-    ic.hidden = quick.hidden = lounge;
+    ic.hidden = lounge;
+    if (quick) quick.hidden = lounge;
     ic.disabled = false;
     ooc.disabled = false;
     create.disabled = view.siteArchived || view.me.role === "observer";
@@ -572,6 +654,7 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
     // Only close open modals/dialogs if role changed, permissions shrunk, or room became site-archived!
     if (view && (permissionsShrunk(view.me, snapshot.me) || (!view.siteArchived && snapshot.siteArchived))) {
       closeModal();
+      closeAllMediaDialogs();
       page.querySelectorAll("dialog[open]").forEach((d) => d.close());
     }
     if (!view && !snapshot.archived && snapshot.kind !== "lounge") {
@@ -590,6 +673,8 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
         ? "闲聊"
         : getRulesetMeta(view).shortLabel;
     party.update(view);
+    backdropCtrl.apply(view.desktopBackground);
+    syncBackdropButton();
     // Set the dock height before the timeline decides where the last message ends.
     syncDock();
     introduction.update(view, stage.getChannel());
@@ -607,13 +692,21 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
       alert.hidden = online;
     },
   });
+  const onAvatarUpdated = () => refreshRoomView();
+  window.addEventListener("loreport:avatar-updated", onAvatarUpdated);
   compact.addEventListener("change", syncDock);
   collapsed.addEventListener("change", syncDock);
   poller.start();
   return () => {
     poller.stop();
+    window.removeEventListener("loreport:avatar-updated", onAvatarUpdated);
+    if (activeBackdropDialog?.open) activeBackdropDialog.close();
+    activeBackdropDialog = null;
+    closeAllMediaDialogs();
+    backdropCtrl.destroy();
     panels.sheet.destroy?.();
-    stage.destroy();
+    panels.studio.destroy?.();
+    stage.destroy?.();
     compact.removeEventListener("change", syncDock);
     collapsed.removeEventListener("change", syncDock);
     sound.close();

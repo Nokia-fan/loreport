@@ -113,7 +113,8 @@ class AccountDeletionTests(unittest.TestCase):
         self.assertEqual(preview["characterCards"], 1)
         result = self.a.api(self.path, self.confirm(preview))
         self.assertEqual(result["counts"], {
-            "agents": 2, "characterCards": 1, "rooms": 3, "seats": len(affected), "memberships": 3, "returned": 0,
+            "agents": 2, "characterCards": 1, "avatars": 0, "backgrounds": 0,
+            "rooms": 3, "seats": len(affected), "memberships": 3, "returned": 0,
         })
         self.assertIsNone(self.b.api("/api/me")["user"])
         self.assertEqual([u["id"] for u in self.a.api("/api/admin/users")["items"]], [self.a_id])
@@ -148,6 +149,9 @@ class AccountDeletionTests(unittest.TestCase):
                 ("agent_seats", "agent,seat"), ("room_seats", "seat,owner,admin,agent_id"),
                 ("keys", "key,seat"), ("receipts", "seat"), ("sessions", "user"),
                 ("character_cards", "owner"), ("character_card_creations", "owner"),
+                ("avatar_assets", "owner_user"), ("background_assets", "owner_user"),
+                ("room_backgrounds", "user_id"),
+                ("room_attachments", "uploader_user,uploader_seat"),
             ):
                 ids = {value for row in con.execute(f"SELECT {columns} FROM {table}") for value in row}
                 self.assertFalse(ids.intersection({self.b_id, b, other["id"], *affected,
@@ -375,6 +379,208 @@ class AccountDeletionTests(unittest.TestCase):
         result = self.a.api(self.path, self.confirm(current_preview))
         self.assertEqual(result["counts"]["characterCards"], 1)
         self.assertEqual(self.a.api(f"{cards}/{survivor['id']}")["card"], survivor)
+
+    def test_account_deletion_cleans_personal_media_and_preserves_shared_campaign_media(self):
+        import base64
+        import io
+        from PIL import Image
+
+        def tiny_png(rgb):
+            buf = io.BytesIO()
+            Image.new("RGB", (24, 24), rgb).save(buf, format="PNG")
+            return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+        # User B creates personal avatar, AI avatar, personal room background,
+        # staged chat image, and bound chat image; also becomes KP temporarily to create an NPC avatar.
+        user_av = self.b.api("/api/me/avatar", {"data": tiny_png((200, 50, 50))})
+        ai_item = self.site.make_agent(name="AvatarAI")
+        ai_av = self.b.api(f"/api/agents/{ai_item['id']}/avatar", {"data": tiny_png((50, 200, 50))})
+        personal_bg = self.b.api(
+            f"/api/rooms/{self.rid}/background",
+            {"data": tiny_png((50, 50, 200)), "scope": "personal"},
+        )
+        shared_bg = self.a.api(
+            f"/api/rooms/{self.rid}/background",
+            {"data": tiny_png((120, 120, 40)), "scope": "room"},
+        )
+        staged_att = self.b.api(
+            f"/api/rooms/{self.rid}/attachments",
+            {"data": tiny_png((90, 90, 90)), "filename": "secret-unsent-clue.png"},
+        )["attachment"]
+        bound_att = self.b.api(
+            f"/api/rooms/{self.rid}/attachments",
+            {"data": tiny_png((180, 180, 10)), "filename": "shared-table-clue.png"},
+        )["attachment"]
+        self.b.action(
+            self.rid,
+            "chat.send",
+            {"channel": "ic", "text": "带图发言保留", "attachments": [bound_att["id"]]},
+        )
+        # User B as assistant with npc perm uploads an NPC avatar and speaks in IC
+        self.a.action(
+            self.rid,
+            "seat.update",
+            {"seat": self.b_seat, "role": "assistant", "permissions": ["npc"]},
+        )
+        npc = self.b.action(self.rid, "npc.save", {"name": "酒馆老板"})["npc"]
+        npc_av = self.b.api(
+            f"/api/rooms/{self.rid}/npcs/{npc['id']}/avatar",
+            {"data": tiny_png((140, 80, 180))},
+        )
+        self.b.action(
+            self.rid,
+            "chat.send",
+            {"channel": "ic", "text": "欢迎光临", "asNpc": npc["id"]},
+        )
+
+        # Preview counts owned avatars/backgrounds without leaking URLs/IDs/filenames
+        preview = self.a.api(self.path)
+        self.assertEqual(preview["avatars"], 2)  # user + agent (not shared NPC)
+        self.assertEqual(preview["backgrounds"], 1)
+        encoded_preview = encode(preview)
+        for secret in (
+            user_av["avatarId"],
+            ai_av["avatarId"],
+            personal_bg["desktopBackground"]["personal"]["assetId"],
+            "secret-unsent-clue.png",
+            "shared-table-clue.png",
+        ):
+            self.assertNotIn(secret, encoded_preview)
+
+        # Uploading a new personal background invalidates preview (409)
+        self.b.api(
+            f"/api/rooms/{self.rid}/background",
+            {"data": tiny_png((60, 70, 80)), "scope": "personal"},
+        )
+        self.site.expect_http(409, self.a.api, self.path, self.confirm(preview))
+
+        # Re-preview and delete account B
+        fresh = self.a.api(self.path)
+        result = self.a.api(self.path, self.confirm(fresh))
+        self.assertEqual(result["counts"]["avatars"], 2)
+        self.assertEqual(result["counts"]["backgrounds"], 1)
+
+        # Zero user_id or departed seat_id remains in any media table
+        with self.site.db.transaction() as con:
+            for table, cols in (
+                ("avatar_assets", "owner_user"),
+                ("background_assets", "owner_user"),
+                ("room_backgrounds", "user_id"),
+                ("room_attachments", "uploader_user,uploader_seat"),
+            ):
+                ids = {v for r in con.execute(f"SELECT {cols} FROM {table}") for v in r}
+                self.assertFalse(ids.intersection({self.b_id, self.b_seat}), table)
+            # Staged upload was deleted; bound chat image, NPC avatar, and shared room bg survive
+            self.assertIsNone(
+                con.execute(
+                    "SELECT 1 FROM room_attachments WHERE id=?", (staged_att["id"],)
+                ).fetchone()
+            )
+            self.assertIsNotNone(
+                con.execute(
+                    "SELECT 1 FROM room_attachments WHERE id=?", (bound_att["id"],)
+                ).fetchone()
+            )
+            self.assertIsNotNone(
+                con.execute(
+                    "SELECT 1 FROM avatar_assets WHERE id=?", (npc_av["avatarId"],)
+                ).fetchone()
+            )
+            self.assertIsNotNone(
+                con.execute(
+                    "SELECT 1 FROM background_assets WHERE id=?",
+                    (shared_bg["desktopBackground"]["shared"]["assetId"],),
+                ).fetchone()
+            )
+            # User and agent avatars were deleted
+            self.assertIsNone(
+                con.execute(
+                    "SELECT 1 FROM avatar_assets WHERE id=?", (user_av["avatarId"],)
+                ).fetchone()
+            )
+            self.assertIsNone(
+                con.execute(
+                    "SELECT 1 FROM avatar_assets WHERE id=?", (ai_av["avatarId"],)
+                ).fetchone()
+            )
+        # Surviving admin A can still fetch bound chat image, shared NPC avatar, and shared background
+        with self.a.client.open(self.site.origin + bound_att["url"], timeout=10) as r:
+            self.assertEqual(r.status, 200)
+        with self.a.client.open(self.site.origin + npc_av["avatar"], timeout=10) as r:
+            self.assertEqual(r.status, 200)
+        with self.a.client.open(
+            self.site.origin + shared_bg["desktopBackground"]["shared"]["url"],
+            timeout=10,
+        ) as r:
+            self.assertEqual(r.status, 200)
+
+    def test_account_deletion_reused_request_id_across_accounts_and_rejoin_no_integrity_error(self):
+        import base64
+        import io
+        from PIL import Image
+
+        def tiny_png(rgb):
+            buf = io.BytesIO()
+            Image.new("RGB", (24, 24), rgb).save(buf, format="PNG")
+            return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+        # User C joins the same room as B; both B and C upload bound chat images with identical requestId!
+        c = Player(self.site.origin)
+        c_id = self.site.auth(c, "SecondDeparting")["id"]
+        self.site.join(self.rid, c, self.a)
+        shared_req_id = "shared-upload-req-001"
+        att_b1 = self.b.api(
+            f"/api/rooms/{self.rid}/attachments",
+            {"data": tiny_png((10, 20, 30)), "filename": "b1.png", "requestId": shared_req_id},
+        )["attachment"]
+        self.b.action(
+            self.rid,
+            "chat.send",
+            {"channel": "ic", "text": "B首图", "attachments": [att_b1["id"]]},
+        )
+        # B leaves and rejoins the same room (getting a fresh seat ID) and reuses the SAME requestId!
+        self.b.action(self.rid, "room.leave", {})
+        self.site.join(self.rid, self.b, self.a)
+        att_b2 = self.b.api(
+            f"/api/rooms/{self.rid}/attachments",
+            {"data": tiny_png((40, 50, 60)), "filename": "b2.png", "requestId": shared_req_id},
+        )["attachment"]
+        self.b.action(
+            self.rid,
+            "chat.send",
+            {"channel": "ic", "text": "B重进图", "attachments": [att_b2["id"]]},
+        )
+        # C also uploads a bound image using the exact same requestId
+        att_c = c.api(
+            f"/api/rooms/{self.rid}/attachments",
+            {"data": tiny_png((70, 80, 90)), "filename": "c1.png", "requestId": shared_req_id},
+        )["attachment"]
+        c.action(
+            self.rid,
+            "chat.send",
+            {"channel": "ic", "text": "C图", "attachments": [att_c["id"]]},
+        )
+
+        # Delete BOTH B and C -> must NOT trigger UNIQUE constraint failure on room_attachments_req!
+        self.assertTrue(self.a.api(self.path, self.confirm())["deleted"])
+        c_path = f"/api/admin/users/{c_id}/delete"
+        c_preview = self.a.api(c_path)
+        self.assertTrue(
+            self.a.api(
+                c_path,
+                {"impact": c_preview["impact"], "confirmName": c_preview["user"]["name"]},
+            )["deleted"]
+        )
+        with self.site.db.transaction() as con:
+            rows = con.execute(
+                "SELECT id,uploader_user,uploader_seat,request_id FROM room_attachments WHERE room=?",
+                (self.rid,),
+            ).fetchall()
+            self.assertEqual({r["id"] for r in rows}, {att_b1["id"], att_b2["id"], att_c["id"]})
+            for row in rows:
+                self.assertEqual(row["uploader_user"], "")
+                self.assertEqual(row["uploader_seat"], "")
+                self.assertIsNone(row["request_id"])
 
     def test_local_preview_neither_creates_a_file_nor_upgrades_an_older_database(self):
         path = self.site.db.path.with_name("previous admin.sqlite3")

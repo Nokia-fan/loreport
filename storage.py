@@ -38,7 +38,7 @@ DEFAULT_SITE_NAME = "幕间"
 ACTIVE_ACCOUNT = "disabled=0 AND reset_required=0"
 BUSY_TIMEOUT = 12
 READ_POOL_SIZE = 16
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 _SECTION_BITS = {"game": 1, "scenes": 2, "modules": 4}
 _MISSING = object()
 _LOG = logging.getLogger(__name__)
@@ -109,12 +109,17 @@ def new_password(password):
 
 def public_user(row):
     role = row["site_role"]
-    return {
+    result = {
         "id": row["id"],
         "name": row["name"],
         "siteRole": role,
         "isAdmin": role == "admin",
     }
+    if "avatar_id" in row.keys():
+        aid = row["avatar_id"] or None
+        result["avatar"] = f"/api/avatars/{aid}" if aid else None
+        result["avatarId"] = aid
+    return result
 
 
 def active_user(con, user_id):
@@ -376,6 +381,8 @@ class Database:
                 _migrate_rooms(con)
             if version < 2:
                 _migrate_v2(con)
+            if version < 3:
+                _migrate_v3(con)
             con.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     def _enable_wal(self):
@@ -755,6 +762,117 @@ def _migrate_v2(con):
              card_id TEXT NOT NULL,
              PRIMARY KEY(owner,request_id)
            )"""
+    )
+
+
+def _migrate_v3(con):
+    """Add chat image attachments, avatars, and per-campaign desktop backgrounds."""
+    for table in ("users", "agent_accounts"):
+        columns = {c["name"] for c in con.execute(f"PRAGMA table_info({table})")}
+        if "avatar_id" not in columns:
+            con.execute(f"ALTER TABLE {table} ADD COLUMN avatar_id TEXT")
+    con.execute(
+        """CREATE TABLE IF NOT EXISTS room_attachments(
+             id TEXT PRIMARY KEY,
+             room TEXT NOT NULL,
+             event_id INTEGER,
+             ord INTEGER NOT NULL DEFAULT 0,
+             uploader_seat TEXT NOT NULL,
+             uploader_user TEXT NOT NULL,
+             request_id TEXT,
+             filename TEXT NOT NULL DEFAULT '',
+             mime TEXT NOT NULL,
+             width INTEGER NOT NULL,
+             height INTEGER NOT NULL,
+             size INTEGER NOT NULL,
+             sha256 TEXT NOT NULL,
+             body BLOB NOT NULL,
+             thumb_mime TEXT NOT NULL,
+             thumb_body BLOB NOT NULL,
+             created_at INTEGER NOT NULL
+           )"""
+    )
+    con.execute(
+        """CREATE INDEX IF NOT EXISTS room_attachments_event
+           ON room_attachments(room,event_id,ord)"""
+    )
+    con.execute(
+        """CREATE INDEX IF NOT EXISTS room_attachments_staged
+           ON room_attachments(room,uploader_seat,created_at)
+           WHERE event_id IS NULL"""
+    )
+    con.execute(
+        """CREATE UNIQUE INDEX IF NOT EXISTS room_attachments_req
+           ON room_attachments(room,uploader_seat,request_id)
+           WHERE request_id IS NOT NULL"""
+    )
+    con.execute(
+        """CREATE TABLE IF NOT EXISTS avatar_assets(
+             id TEXT PRIMARY KEY,
+             owner_user TEXT NOT NULL DEFAULT '',
+             scope TEXT NOT NULL CHECK(scope IN ('user','agent','npc')),
+             scope_room TEXT,
+             mime TEXT NOT NULL,
+             width INTEGER NOT NULL,
+             height INTEGER NOT NULL,
+             size INTEGER NOT NULL,
+             sha256 TEXT NOT NULL,
+             body BLOB NOT NULL,
+             created_at INTEGER NOT NULL
+           )"""
+    )
+    con.execute(
+        """CREATE INDEX IF NOT EXISTS avatar_assets_owner
+           ON avatar_assets(owner_user,scope)"""
+    )
+    con.execute(
+        """CREATE INDEX IF NOT EXISTS avatar_assets_room
+           ON avatar_assets(scope_room)
+           WHERE scope_room IS NOT NULL"""
+    )
+    con.execute(
+        """CREATE TABLE IF NOT EXISTS room_avatar_refs(
+             room TEXT NOT NULL,
+             avatar_id TEXT NOT NULL,
+             exposed INTEGER NOT NULL DEFAULT 1 CHECK(exposed IN (0,1)),
+             PRIMARY KEY(room,avatar_id)
+           )"""
+    )
+    con.execute(
+        """CREATE INDEX IF NOT EXISTS room_avatar_refs_avatar
+           ON room_avatar_refs(avatar_id)"""
+    )
+    con.execute(
+        """CREATE TABLE IF NOT EXISTS background_assets(
+             id TEXT PRIMARY KEY,
+             room TEXT NOT NULL,
+             owner_user TEXT NOT NULL DEFAULT '',
+             mime TEXT NOT NULL,
+             width INTEGER NOT NULL,
+             height INTEGER NOT NULL,
+             size INTEGER NOT NULL,
+             sha256 TEXT NOT NULL,
+             body BLOB NOT NULL,
+             created_at INTEGER NOT NULL
+           )"""
+    )
+    con.execute(
+        """CREATE INDEX IF NOT EXISTS background_assets_room_owner
+           ON background_assets(room,owner_user)"""
+    )
+    con.execute(
+        """CREATE TABLE IF NOT EXISTS room_backgrounds(
+             room TEXT NOT NULL,
+             user_id TEXT NOT NULL DEFAULT '',
+             mode TEXT NOT NULL CHECK(mode IN ('inherit','custom','none')),
+             asset_id TEXT,
+             updated_at INTEGER NOT NULL,
+             PRIMARY KEY(room,user_id)
+           )"""
+    )
+    con.execute(
+        """CREATE INDEX IF NOT EXISTS room_backgrounds_user
+           ON room_backgrounds(user_id)"""
     )
 
 

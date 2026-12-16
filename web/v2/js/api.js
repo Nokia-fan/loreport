@@ -4,6 +4,7 @@
 
 import { uid } from "./dom.js";
 import { withPairDeadline } from "/agents.js";
+import { mediaClient } from "/media-shared.js";
 
 export class ApiError extends Error {
   constructor(message, status, payload = null) {
@@ -136,6 +137,21 @@ export const api = {
 
   exportUrl: (rid, mode = "full") =>
     `/api/rooms/${encodeURIComponent(rid)}/export?mode=${encodeURIComponent(mode)}`,
+
+  // Media, Avatars & Per-Campaign Desktop Backgrounds
+  uploadRoomAttachment: (rid, file, opts) => mediaClient.uploadRoomAttachment(rid, file, opts),
+  uploadMyAvatar: (file, opts) => mediaClient.uploadMyAvatar(file, opts),
+  deleteMyAvatar: (opts) => mediaClient.deleteMyAvatar(opts),
+  uploadAgentAvatar: (agentId, file, opts) => mediaClient.uploadAgentAvatar(agentId, file, opts),
+  deleteAgentAvatar: (agentId, opts) => mediaClient.deleteAgentAvatar(agentId, opts),
+  uploadSeatAvatar: (rid, sid, file, opts) => mediaClient.uploadSeatAvatar(rid, sid, file, opts),
+  deleteSeatAvatar: (rid, sid, opts) => mediaClient.deleteSeatAvatar(rid, sid, opts),
+  uploadNpcAvatar: (rid, npcId, file, opts) => mediaClient.uploadNpcAvatar(rid, npcId, file, opts),
+  deleteNpcAvatar: (rid, npcId, opts) => mediaClient.deleteNpcAvatar(rid, npcId, opts),
+  uploadCardAvatar: (rid, cardId, file, opts) => mediaClient.uploadCardAvatar(rid, cardId, file, opts),
+  deleteCardAvatar: (rid, cardId, opts) => mediaClient.deleteCardAvatar(rid, cardId, opts),
+  uploadRoomBackground: (rid, file, opts) => mediaClient.uploadRoomBackground(rid, file, opts),
+  resetRoomBackground: (rid, opts) => mediaClient.resetRoomBackground(rid, opts),
 };
 
 /**

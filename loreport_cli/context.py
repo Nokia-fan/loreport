@@ -16,6 +16,7 @@ GROUPS = {
     "timeline": "edit",
     "seat": "add update key pair remove",
     "ai": "wake draft",
+    "npc": "save delete",
     "module": "save delete",
     "audio": "set effect",
     "control": "request",
@@ -26,7 +27,7 @@ GROUPS = {
     "scene": "create activate settings delete fog fog_reset token move approve draw undo_draw mark ping remove node edge",
 }
 OPS = {f"{category}.{op}" for category, names in GROUPS.items() for op in names.split()}
-SENSITIVE = {"room.archive", "room.leave", "invite.rotate", "module.delete", "timeline.edit",
+SENSITIVE = {"room.archive", "room.leave", "invite.rotate", "module.delete", "npc.delete", "timeline.edit",
              "scene.delete", "scene.remove", "scene.undo_draw", "scene.fog_reset",
              "game.unit_remove", "game.card_delete", "seat.key", "seat.pair", "seat.remove"}
 CONTROL_WRITES = {"memory.write", "persona.rollback", "host.write", "host.delete"}

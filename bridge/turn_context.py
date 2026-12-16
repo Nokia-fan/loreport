@@ -1,6 +1,6 @@
 """Bounded external turn views. The local wake transport keeps its own projection."""
 
-from . import client
+from . import client, media
 from . import wake_transports as wake
 
 DEFAULT_HISTORY = 12
@@ -362,7 +362,7 @@ def background(
     }
     trigger = visible.get(str(event.get("id")))
     if trigger and not wake._is_trigger_copy(
-        trigger, channel, event.get("id"), job.get("text")
+        trigger, channel, event.get("id"), job.get("text"), trigger_event=event
     ):
         trigger = None
     # Even a hidden or restricted event in the current window overrides
@@ -410,7 +410,19 @@ def external_card(context, *, allow_host_read=True):
         )
 
 
-def project(turn, args, *, local_documents=False):
+def _project_event_fields(item, delivery_map=None, *, include_media_paths=False):
+    reduced = wake._fields(item, EVENT_FIELDS)
+    attachments = media.sanitize_event_attachments(
+        item,
+        delivery_by_key=delivery_map,
+        include_paths=include_media_paths,
+    )
+    if attachments:
+        reduced["attachments"] = attachments
+    return reduced
+
+
+def project(turn, args, *, local_documents=False, include_media_paths=True):
     """Return a fresh view; never mutate the authority used by next_wake or reply."""
     history, detail = options(args)
     if "job" not in turn:
@@ -433,10 +445,14 @@ def project(turn, args, *, local_documents=False):
     )
     context = turn.get("context", {})
     snapshot = context.get("snapshot", {})
+    media_state = context.get("_media") if isinstance(context, dict) else None
+    delivery_map = media.delivery_lookup(media_state)
     channel, audience = _scope(job, snapshot)
     event = job.get("event") or {}
     if "event" in job:
-        job["event"] = wake._fields(event, EVENT_FIELDS)
+        job["event"] = _project_event_fields(
+            event, delivery_map, include_media_paths=include_media_paths
+        )
         if "text" in job and event.get("text") == job["text"]:
             job["event"].pop("text", None)
     view = wake._fields(
@@ -494,11 +510,15 @@ def project(turn, args, *, local_documents=False):
     for item in reversed(snapshot.get("events", [])):
         if not wake._safe_event(item, channel, audience):
             continue
-        if wake._is_trigger_copy(item, channel, event.get("id"), job.get("text")):
+        if wake._is_trigger_copy(
+            item, channel, event.get("id"), job.get("text"), trigger_event=event
+        ):
             continue
         if len(recent) >= history:
             continue
-        reduced = wake._fields(item, EVENT_FIELDS)
+        reduced = _project_event_fields(
+            item, delivery_map, include_media_paths=include_media_paths
+        )
         size = len(wake._encode(reduced))
         if size <= remaining:
             recent.append(reduced)
@@ -513,6 +533,11 @@ def project(turn, args, *, local_documents=False):
         external_card(compact)
     result = wake._fields(turn, ("key", "target"))
     result.update(job=job, context=compact)
+    summary = media.public_delivery_summary(
+        media_state, include_paths=include_media_paths
+    )
+    if summary is not None:
+        result["_mediaDelivery"] = summary
     if channel.startswith("terminal/"):
         # Only these two verified envelopes may carry a terminal channel.
         # Keep recursive secret and control filtering intact everywhere else.

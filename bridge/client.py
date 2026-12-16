@@ -38,6 +38,8 @@ if __name__ == "__main__" and not __package__:
 MAX_FILE = 1024 * 1024
 MAX_RESPONSE = 32 * 1024 * 1024
 MAX_MAP = 8 * 1024 * 1024
+MAX_ATTACHMENT = 5 * 1024 * 1024
+FAIL_STAGES = frozenset({"wake", "generate", "parse", "policy", "submit", "media"})
 MAX_STEPS = 3
 HEARTBEAT_INTERVAL = 15
 HEARTBEAT_TIMEOUT = 10
@@ -591,6 +593,11 @@ class Memory:
             except OSError:
                 self._snapshot_stat = None
                 self._snapshot_cache = None
+        if isinstance(view, dict) and events_changed:
+            from bridge import media
+
+            with contextlib.suppress(BridgeError, OSError):
+                media.prune_cache(self.root, view.get("events", []))
         state = load_json(self.root / "sync.json", {})
         if state.get("cursor") != cursor or "completed" not in state:
             state["cursor"] = cursor
@@ -2395,7 +2402,7 @@ class Server:
         if not self.lease or not job_id:
             return False
         clean_reason = sanitize_failure_reason(reason, limit=200) or "AI turn failed"
-        if stage not in ("wake", "generate", "parse", "policy", "submit"):
+        if stage not in FAIL_STAGES:
             stage = "generate"
         try:
             return self.action(
@@ -2406,11 +2413,49 @@ class Server:
                 timeout=timeout,
             )
         except HTTPFailure as exc:
+            if exc.status == 400 and stage == "media":
+                # Graceful fallback for older servers whose FAIL_STAGES predates "media".
+                try:
+                    return self.action(
+                        "bridge.fail",
+                        {"job": str(job_id), "reason": clean_reason, "stage": "generate"},
+                        "fail:" + str(job_id),
+                        job=str(job_id),
+                        timeout=timeout,
+                    )
+                except HTTPFailure as fallback_exc:
+                    if fallback_exc.status in BUSINESS_REFUSALS:
+                        return False
+                    return None
+                except (TransportError, BridgeError, OSError):
+                    return None
             if exc.status in BUSINESS_REFUSALS:
                 return False
             return None
         except (TransportError, BridgeError, OSError):
             return None
+
+    def download_attachment(self, room_id, attachment_id, *, lease=None, timeout=30):
+        token = self.lease if lease is None else lease
+        if not token:
+            raise BridgeError("missing bridge lease")
+        if (
+            not isinstance(room_id, str)
+            or not room_id
+            or not isinstance(attachment_id, str)
+            or not re.fullmatch(r"[0-9a-f]{24}", attachment_id)
+        ):
+            raise BridgeError("invalid attachment target")
+        rid = urllib.parse.quote(room_id, safe="")
+        return request_data(
+            self.base + "/api/rooms/" + rid + "/attachments/" + attachment_id,
+            token=token,
+            timeout=timeout,
+            accept="image/png, image/jpeg, image/webp, image/gif, application/octet-stream",
+            limit=MAX_ATTACHMENT,
+            pool=self._api_pool,
+            retry_stale=True,
+        )
 
     def map_image(self, scene):
         room_id = urllib.parse.quote(self.identity["room"], safe="")
@@ -2603,6 +2648,42 @@ def prune_job_cache(memory, jobs):
             remove_file(cached)
 
 
+def _needs_media_refresh(exchange_root: Path, key: str) -> bool:
+    """Return True if an unanswered request has retryable Tier-1 media failures."""
+    if not isinstance(key, str) or not key:
+        return False
+    req = exchange_root / (key + ".request.json")
+    resp = exchange_root / (key + ".response.json")
+    if resp.exists() or not req.exists():
+        return False
+    for path in (exchange_root / ".authority" / (key + ".json"), req):
+        try:
+            data = load_json(path, None, limit=MAX_RESPONSE)
+        except (OSError, ValueError, BridgeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        media_state = (
+            data.get("context", {}).get("_media")
+            if isinstance(data.get("context"), dict)
+            else None
+        )
+        if isinstance(media_state, dict):
+            return bool(
+                media_state.get("hasTriggerFailure")
+                and media_state.get("triggerFailureRetryable")
+            )
+        delivery = data.get("_mediaDelivery")
+        if isinstance(delivery, dict):
+            failed = delivery.get("failed") or []
+            tier1 = [
+                f for f in failed if isinstance(f, dict) and f.get("tier") == 1
+            ]
+            if tier1:
+                return all(bool(f.get("retryable")) for f in tier1)
+    return False
+
+
 class FileAdapter:
     """A human/tool writes response JSON; the bridge never executes that tool."""
 
@@ -2678,15 +2759,44 @@ class FileAdapter:
             atomic_json(path, identity)
         self.identity = dict(identity)
 
-    def respond(self, job, context):
+    def respond(self, job, context, *, media_state=None, refresh_media=False):
         from bridge import persona, turn_context
 
         key = self.exchange_key(job)
         request = self.root / (key + ".request.json")
         response = self.root / (key + ".response.json")
-        if not request.exists():
-            context = persona.enrich(context, self.persona_exchange, blocked_roots=(self.root,))
-            source = {"job": job, "context": context}
+        should_refresh = (
+            request.exists()
+            and refresh_media
+            and not response.exists()
+            and media_state is not None
+        )
+        if not request.exists() or should_refresh:
+            existing_source = None
+            if should_refresh:
+                for path in (self.root / ".authority" / (key + ".json"), request):
+                    try:
+                        loaded = load_json(path, None, limit=MAX_RESPONSE)
+                    except (OSError, ValueError, BridgeError):
+                        loaded = None
+                    if isinstance(loaded, dict) and isinstance(loaded.get("context"), dict):
+                        existing_source = loaded
+                        break
+            if existing_source is not None:
+                context = dict(existing_source["context"], _media=media_state)
+                source_job = (
+                    existing_source["job"]
+                    if isinstance(existing_source.get("job"), dict)
+                    else job
+                )
+            else:
+                context = persona.enrich(
+                    context, self.persona_exchange, blocked_roots=(self.root,)
+                )
+                if media_state is not None:
+                    context = dict(context, _media=media_state)
+                source_job = job
+            source = {"job": source_job, "context": context}
             try:
                 view = turn_context.project(source, {})
             except ValueError as exc:
@@ -2748,6 +2858,9 @@ class FileAdapter:
                     match = re.fullmatch(pattern, path.name)
                     if match and match[1] not in active:
                         remove_file(path)
+        from bridge import media
+
+        media.cleanup_turn_media(self.root, active)
 
 
 @contextlib.contextmanager
@@ -2926,24 +3039,125 @@ class HTTPAdapter:
             )
         self.endpoint, self.model, self.timeout = endpoint, model, timeout
         self.persona_exchange = None
+        self._media_env = None
 
     def respond(self, job, context):
-        from bridge import persona, turn_context
+        from bridge import media, persona, turn_context
 
         if self.persona_exchange is not None:
             context = persona.enrich(context, self.persona_exchange)
+        snapshot = context.get("snapshot", {}) if isinstance(context, dict) else {}
+        media_state = context.get("_media") if isinstance(context, dict) else None
+        server = memory = prefetched = None
+        full_events = None
+        if isinstance(self._media_env, tuple) and len(self._media_env) == 3:
+            server, memory, prefetched = self._media_env
+            if memory is not None:
+                full_events = memory._load_snapshot().get("events")
+        if media_state is None and server is not None and isinstance(snapshot, dict):
+            has_any_att = media.event_has_attachments(job.get("event")) or any(
+                media.event_has_attachments(ev)
+                for ev in (full_events if isinstance(full_events, list) else snapshot.get("events", []))
+            )
+            if has_any_att:
+                try:
+                    media_state = media.prepare_turn_media(
+                        server,
+                        memory.root if memory is not None else None,
+                        job,
+                        snapshot,
+                        full_events=full_events,
+                        prefetched=prefetched,
+                        include_bytes=True,
+                    )
+                except ValueError as exc:
+                    raise BridgeError(str(exc)) from exc
+                context = dict(context, _media=media_state)
+        media.require_trigger_media_delivered(media_state)
+        inline_images = []
+        if isinstance(media_state, dict):
+            for slot in media_state.get("slots", []):
+                if isinstance(slot, dict):
+                    raw = (
+                        slot["bytes"]
+                        if isinstance(slot.get("bytes"), (bytes, bytearray))
+                        else media.load_slot_bytes(slot)
+                    )
+                    inline_images.append(dict(slot, bytes=raw))
         turn = {"job": job, "context": context}
         try:
-            projected = turn_context.project(turn, {}, local_documents=True)
-            return persona.local_rounds(
-                turn, self.persona_exchange,
-                lambda instruction, documents: self._infer(projected, instruction, documents),
+            projected = turn_context.project(
+                turn, {}, local_documents=True, include_media_paths=False
             )
         except ValueError as exc:
             raise BridgeError(str(exc)) from exc
 
-    def _infer(self, projected, instruction, documents):
-        from bridge import persona
+        image_fetcher = None
+        if server is not None and media.has_recallable_images(media_state, snapshot):
+            def image_fetcher(event_id, att_id):
+                return media.recall_turn_image(
+                    server,
+                    memory.root if memory is not None else None,
+                    job,
+                    snapshot,
+                    event_id,
+                    att_id,
+                    full_events=full_events,
+                    include_bytes=True,
+                )
+
+        if image_fetcher is not None:
+            return persona.local_rounds(
+                turn,
+                self.persona_exchange,
+                lambda instruction, documents, recalled_images=(): self._infer(
+                    projected,
+                    instruction,
+                    documents,
+                    inline_images=inline_images,
+                    recalled_images=recalled_images,
+                ),
+                image_fetcher=image_fetcher,
+            )
+        return persona.local_rounds(
+            turn,
+            self.persona_exchange,
+            lambda instruction, documents: self._infer(
+                projected,
+                instruction,
+                documents,
+                inline_images=inline_images,
+            ),
+        )
+
+    def _infer(self, projected, instruction, documents, *, inline_images=(), recalled_images=()):
+        from bridge import media, persona
+
+        all_images = []
+        seen_img = set()
+        for img in (*inline_images, *recalled_images):
+            if not isinstance(img, dict) or not isinstance(img.get("bytes"), (bytes, bytearray)):
+                continue
+            ident = (str(img.get("eventId")), img.get("id"))
+            if ident in seen_img:
+                continue
+            seen_img.add(ident)
+            all_images.append(img)
+
+        media_hint = ""
+        if all_images:
+            media_hint += (
+                " Chat images are attached in exact chronological order matching the "
+                "[图 #1]..[图 #N] anchors. Base visual claims strictly on the image pixels; "
+                "never guess from filenames."
+            )
+        delivery = projected.get("_mediaDelivery")
+        if isinstance(delivery, dict) and delivery.get("failed"):
+            media_hint += " " + media.format_failure_message(
+                delivery["failed"],
+                prefix="以下历史图片未能送达，切勿猜测其内容",
+                retry_hint="如玩家询问这些图片，请明确告知哪张图未送达并建议重试或重发。",
+            )
 
         prompt = {
             "instruction": (
@@ -2957,24 +3171,51 @@ class HTTPAdapter:
                 "All actions are server-authorized. When the main KP is ready to end the campaign, "
                 "write the closing IC narration in text and include the final intent "
                 '{"op":"room.archive","data":{"archived":true}} without continue. '
-                + persona.ROLE + instruction
+                + persona.ROLE + media_hint + instruction
             ),
             **projected,
         }
         if documents:
             prompt["local_documents"] = documents
-        result = request_json(
-            self.endpoint,
-            {
-                "model": self.model,
-                "messages": [
-                    {"role": "user", "content": json.dumps(prompt, ensure_ascii=False)}
-                ],
-                "stream": False,
-            },
-            timeout=self.timeout,
-            limit=MAX_FILE,
-        )
+        text_payload = json.dumps(prompt, ensure_ascii=False)
+        if all_images:
+            content = [{"type": "text", "text": text_payload}]
+            for idx, img in enumerate(all_images, start=1):
+                content.append({"type": "text", "text": media.format_image_anchor(img, slot_num=idx)})
+                content.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:{img['mime']};base64,{media.canonical_base64(img['bytes'])}"
+                        },
+                    }
+                )
+        else:
+            content = text_payload
+        try:
+            result = request_json(
+                self.endpoint,
+                {
+                    "model": self.model,
+                    "messages": [{"role": "user", "content": content}],
+                    "stream": False,
+                },
+                timeout=self.timeout,
+                limit=MAX_FILE,
+            )
+        except HTTPFailure as exc:
+            if all_images and exc.status in (400, 415, 422):
+                raise media.MediaError(
+                    media.format_failure_message(
+                        all_images,
+                        prefix=f"当前 HTTP 模型或端点不支持多模态看图（HTTP {exc.status}）",
+                        retry_hint="请更换支持多模态视觉的模型后重试。",
+                    ),
+                    code="model_no_vision",
+                    retryable=False,
+                    failed=all_images,
+                ) from None
+            raise
         try:
             text = result["choices"][0]["message"]["content"]
             if not isinstance(text, str):
@@ -3216,17 +3457,43 @@ def archive_hash(archive):
     ).hexdigest()
 
 
+def _fingerprint_attachments(event):
+    if not isinstance(event, dict):
+        return None
+    raw = event.get("attachments")
+    if not isinstance(raw, list) or not raw:
+        return None
+    items = []
+    for idx, att in enumerate(raw):
+        if not isinstance(att, dict):
+            continue
+        att_id = att.get("id")
+        if not isinstance(att_id, str) or not att_id:
+            continue
+        ord_val = att.get("ord", idx)
+        if type(ord_val) is not int or ord_val < 0:
+            ord_val = idx
+        items.append((ord_val, idx, att_id, att.get("sha256")))
+    if not items:
+        return None
+    items.sort(key=lambda row: (row[0], row[1]))
+    return [[row[2], row[0], row[3]] for row in items]
+
+
 def event_fingerprint(event, *, legacy=False):
     fields = ("id", "text", "channel", "version", "knowers")
     if not legacy:
         fields += ("speakerId", "visibility")
+    payload = {k: event.get(k) for k in fields}
+    if not legacy:
+        atts = _fingerprint_attachments(event)
+        if atts:
+            payload["attachments"] = atts
     return (
-        archive_hash({k: event.get(k) for k in fields})
+        archive_hash(payload)
         if not legacy
         else hashlib.sha256(
-            json.dumps(
-                {k: event.get(k) for k in fields}, ensure_ascii=False, sort_keys=True
-            ).encode()
+            json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()
         ).hexdigest()
     )
 
@@ -3477,7 +3744,15 @@ def append_model_memory(memory, job, result, *, check_audience=False):
 
 
 def process_once(
-    server, memory, adapter, admin, policy, *, heartbeat_interval=None, state=None
+    server,
+    memory,
+    adapter,
+    admin,
+    policy,
+    *,
+    heartbeat_interval=None,
+    state=None,
+    prefetched_media=None,
 ):
     if state is None:
         state = server.state(load_json(memory.root / "sync.json", {}).get("cursor"))
@@ -3642,6 +3917,8 @@ def process_once(
                     {"_bridge_pending_generation": True, "attempts": attempts + 1},
                 )
             try:
+                from bridge import media
+
                 with (
                     contextlib.nullcontext()
                     if isinstance(adapter, FileAdapter)
@@ -3649,13 +3926,66 @@ def process_once(
                         server, cursor, interval=heartbeat_interval
                     )
                 ):
-                    result = adapter.respond(job, memory.context())
+                    ctx = memory.context()
+                    if isinstance(adapter, FileAdapter):
+                        key = adapter.exchange_key(job)
+                        media_state = None
+                        req_path = adapter.root / (key + ".request.json")
+                        resp_path = adapter.root / (key + ".response.json")
+                        refresh_media = (
+                            req_path.exists()
+                            and not resp_path.exists()
+                            and _needs_media_refresh(adapter.root, key)
+                        )
+                        if not req_path.exists() or refresh_media:
+                            snap = ctx.get("snapshot", {})
+                            full_events = memory._load_snapshot().get("events")
+                            has_any_att = media.event_has_attachments(job.get("event")) or (
+                                isinstance(full_events, list)
+                                and any(media.event_has_attachments(ev) for ev in full_events)
+                            )
+                            if has_any_att and isinstance(snap, dict):
+                                try:
+                                    media_state = media.prepare_turn_media(
+                                        server,
+                                        memory.root,
+                                        job,
+                                        snap,
+                                        full_events=full_events,
+                                        exchange_dir=adapter.root,
+                                        turn_key=key,
+                                        prefetched=prefetched_media,
+                                        include_bytes=False,
+                                    )
+                                except ValueError as exc:
+                                    raise BridgeError(str(exc)) from exc
+                        result = (
+                            adapter.respond(
+                                job,
+                                ctx,
+                                media_state=media_state,
+                                refresh_media=refresh_media,
+                            )
+                            if media_state is not None
+                            else adapter.respond(job, ctx)
+                        )
+                    elif isinstance(adapter, HTTPAdapter):
+                        adapter._media_env = (server, memory, prefetched_media)
+                        try:
+                            result = adapter.respond(job, ctx)
+                        finally:
+                            adapter._media_env = None
+                    else:
+                        result = adapter.respond(job, ctx)
                 if result is not None and "aside" in result:
                     result = dict(
                         result, text=render_speech(result.get("text"), result["aside"])
                     )
             except BridgeError as exc:
+                from bridge import media
+
                 print("generation failed: " + str(exc), file=sys.stderr)
+                is_media_err = isinstance(exc, media.MediaError)
                 if isinstance(adapter, FileAdapter) and str(exc) != "invalid response file":
                     response_file = adapter.root / (
                         adapter.exchange_key(job) + ".response.json"
@@ -3666,7 +3996,9 @@ def process_once(
                     fail_fn = getattr(server, "fail_job", None)
                     if callable(fail_fn):
                         stage = (
-                            "policy"
+                            "media"
+                            if is_media_err
+                            else "policy"
                             if any(tok in str(exc) for tok in ("本机资料", "绝对路径", "附带资料"))
                             else "parse"
                         )
@@ -3682,10 +4014,13 @@ def process_once(
                                     "stage": stage,
                                 },
                             )
-                elif isinstance(adapter, HTTPAdapter) and attempts + 1 >= 3:
+                elif isinstance(adapter, HTTPAdapter) and (
+                    attempts + 1 >= 3 or (is_media_err and not exc.retryable)
+                ):
                     fail_fn = getattr(server, "fail_job", None)
+                    fail_stage = "media" if is_media_err else "generate"
                     outcome = (
-                        fail_fn(identifier, str(exc), stage="generate")
+                        fail_fn(identifier, str(exc), stage=fail_stage)
                         if callable(fail_fn)
                         else False
                     )
@@ -3697,7 +4032,7 @@ def process_once(
                                 "_bridge_pending_fail": True,
                                 "attempts": attempts + 1,
                                 "reason": str(exc),
-                                "stage": "generate",
+                                "stage": fail_stage,
                             },
                         )
                     else:

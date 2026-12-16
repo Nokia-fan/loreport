@@ -14,7 +14,7 @@ from pathlib import Path
 if not __package__:  # Also supported as python integrations/mcp_stdio.py.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from bridge import client, persona, turn_context
+from bridge import client, media, persona, turn_context
 
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 TURN_KEY = re.compile(r"[0-9a-f]{64}")
@@ -107,6 +107,28 @@ STATUS_TOOL = {
     "name": "status",
     "description": "Check which room the lobby-paired Agent is serving and whether it is ready.",
     "inputSchema": {"type": "object", "additionalProperties": False},
+}
+READ_IMAGE_TOOL = {
+    "name": "read_image",
+    "description": "Read an authorized chat image from the current turn or an earlier visible event in the same room/thread.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "key": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            "eventId": {
+                "type": ["integer", "string"],
+                "description": "ID of a visible event containing the image",
+            },
+            "attachmentId": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{24}$",
+                "description": "24-hex attachment ID on that event",
+            },
+        },
+        "required": ["key", "eventId", "attachmentId"],
+        "additionalProperties": False,
+    },
+    "annotations": {"readOnlyHint": True, "openWorldHint": False},
 }
 
 
@@ -265,6 +287,87 @@ def next_wake(directory, *, key=None, skip=()):
     )
 
 
+def _read_local_image(directory, args, *, require_live=False):
+    from bridge import wake_transports
+
+    allowed_keys = {"key", "event", "eventId", "id", "attachmentId", "mediaId", "includeData"}
+    if set(args) - allowed_keys:
+        raise ValueError("invalid read_image arguments")
+    key = args.get("key")
+    if not valid_turn_key(key):
+        raise ValueError("invalid turn key")
+    event_id = args.get("eventId") if "eventId" in args else args.get("event")
+    if type(event_id) not in (int, str) or not str(event_id).strip():
+        raise ValueError("invalid event id")
+    att_id = (
+        args.get("attachmentId")
+        if "attachmentId" in args
+        else args.get("mediaId")
+        if "mediaId" in args
+        else args.get("id")
+    )
+    if not media.valid_attachment_id(att_id):
+        raise ValueError("invalid attachment id")
+    include_data = args.get("includeData", False)
+    if type(include_data) is not bool:
+        raise ValueError("includeData must be a boolean")
+    req = directory / (key + ".request.json")
+    if key not in active(directory, require_live=require_live) or not regular(req):
+        raise ValueError("turn not active")
+    source = _source(directory, key)
+    job = source.get("job", {})
+    snapshot = source.get("context", {}).get("snapshot", {})
+    channel, audience = turn_context._scope(job, snapshot)
+    target_ev_id = str(event_id)
+    matched = None
+    for ev in [*(snapshot.get("events", []) or []), job.get("event")]:
+        if isinstance(ev, dict) and str(ev.get("id")) == target_ev_id:
+            matched = dict(ev)
+            matched.setdefault("channel", channel)
+            break
+    if matched is None or matched.get("hidden"):
+        raise ValueError("event not found or hidden")
+    if not wake_transports._safe_event(matched, channel, audience):
+        raise ValueError("image is not visible to this turn")
+    media_state = source.get("context", {}).get("_media")
+    slot = None
+    if isinstance(media_state, dict):
+        for item in media_state.get("slots", []):
+            if (
+                isinstance(item, dict)
+                and str(item.get("eventId")) == target_ev_id
+                and item.get("id") == att_id
+            ):
+                slot = item
+                break
+    if slot is None:
+        raise ValueError("image is not materialized in this file exchange; use the lobby bridge to recall older images")
+    raw = media.load_slot_bytes(slot)
+    result = {
+        k: slot[k]
+        for k in (
+            "eventId",
+            "id",
+            "ord",
+            "name",
+            "mime",
+            "width",
+            "height",
+            "size",
+            "sha256",
+            "channel",
+            "sender",
+            "text",
+            "localPath",
+            "relPath",
+        )
+        if k in slot
+    }
+    if include_data:
+        result["data"] = media.canonical_base64(raw)
+    return result
+
+
 def tool(directory, name, args, *, require_live=False):
     if not isinstance(args, dict):
         raise ValueError("tool arguments must be an object")
@@ -282,6 +385,8 @@ def tool(directory, name, args, *, require_live=False):
             if time.monotonic() >= until:
                 return {"waiting": True}
             time.sleep(0.25)
+    if name == "read_image":
+        return _read_local_image(directory, args, require_live=require_live)
     if name != "reply":
         raise ValueError("unknown tool")
     key = args.get("key")
@@ -365,12 +470,95 @@ def tool(directory, name, args, *, require_live=False):
     return {"queued": True}
 
 
+def _mcp_content(tool_name, answer, invoke):
+    if tool_name == "read_image" and isinstance(answer, dict):
+        b64 = answer.get("data")
+        mime = media.normalize_mime(answer.get("mime"))
+        if not isinstance(b64, str) or not b64:
+            raw = media.load_slot_bytes(answer)
+            b64 = media.canonical_base64(raw)
+            mime = media.sniff_image_mime(raw) or mime
+        if mime is None or not b64:
+            raise ValueError("image payload unavailable or unsupported format")
+        meta = {k: v for k, v in answer.items() if k != "data"}
+        return [
+            {"type": "text", "text": json.dumps(meta, ensure_ascii=False)},
+            {"type": "text", "text": media.format_image_anchor(meta, slot_num=1)},
+            {"type": "image", "data": b64, "mimeType": mime},
+        ]
+    content = [{"type": "text", "text": json.dumps(answer, ensure_ascii=False)}]
+    if tool_name != "next_turn" or not isinstance(answer, dict):
+        return content
+    delivery = answer.get("_mediaDelivery")
+    if not isinstance(delivery, dict):
+        return content
+    turn_key = answer.get("key")
+    failed = list(delivery.get("failed") or [])
+    for slot in delivery.get("slots", []):
+        if not isinstance(slot, dict):
+            continue
+        b64 = None
+        mime = media.normalize_mime(slot.get("mime"))
+        try:
+            raw = media.load_slot_bytes(slot)
+            b64 = media.canonical_base64(raw)
+            mime = media.sniff_image_mime(raw) or mime
+        except (media.MediaError, OSError, ValueError):
+            if isinstance(turn_key, str) and valid_turn_key(turn_key):
+                try:
+                    recalled = invoke(
+                        "read_image",
+                        {
+                            "key": turn_key,
+                            "eventId": slot.get("eventId"),
+                            "attachmentId": slot.get("id"),
+                            "includeData": True,
+                        },
+                    )
+                    if isinstance(recalled, dict) and isinstance(recalled.get("data"), str):
+                        b64 = recalled["data"]
+                        mime = media.normalize_mime(recalled.get("mime")) or mime
+                except (OSError, ValueError, TypeError, KeyError, client.BridgeError):
+                    b64 = None
+        if b64 and mime:
+            content.append({"type": "text", "text": media.format_image_anchor(slot)})
+            content.append({"type": "image", "data": b64, "mimeType": mime})
+        else:
+            failed.append(
+                {
+                    "eventId": slot.get("eventId"),
+                    "id": slot.get("id"),
+                    "ord": slot.get("ord", 0),
+                    **({"name": slot["name"]} if slot.get("name") else {}),
+                    "code": "download_failed",
+                    "error": "本地图片读取失败，可重试 next_turn 或调用 read_image",
+                }
+            )
+    if failed:
+        content.append(
+            {
+                "type": "text",
+                "text": media.format_failure_message(
+                    failed,
+                    prefix="以下聊天图片未能送达，请勿猜测其内容",
+                    retry_hint="请告知玩家具体哪张图未送达，并可重试 next_turn 或调用 read_image。",
+                ),
+            }
+        )
+    return content
+
+
 def serve(directory, source, sink, *, require_live=False, dispatch=None):
     def seat_dispatch(name, args):
         return tool(directory, name, args, require_live=require_live)
 
     invoke = dispatch or seat_dispatch
-    tools = [*TOOLS, STATUS_TOOL] if dispatch else TOOLS
+    if dispatch:
+        tools = [*TOOLS, STATUS_TOOL, READ_IMAGE_TOOL]
+    elif require_live:
+        tools = [*TOOLS, READ_IMAGE_TOOL]
+    else:
+        tools = TOOLS
     initialized = False
     for raw in source:
         message = {}
@@ -400,16 +588,13 @@ def serve(directory, source, sink, *, require_live=False, dispatch=None):
                 result = {"tools": tools}
             elif initialized and method == "tools/call":
                 try:
-                    answer = invoke(params.get("name"), params.get("arguments", {}))
-                    result = {
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": json.dumps(answer, ensure_ascii=False),
-                            }
-                        ]
-                    }
-                except (OSError, ValueError, TypeError, KeyError) as exc:
+                    tool_name = params.get("name")
+                    call_args = params.get("arguments", {})
+                    if tool_name == "read_image" and isinstance(call_args, dict):
+                        call_args = dict(call_args, includeData=True)
+                    answer = invoke(tool_name, call_args)
+                    result = {"content": _mcp_content(tool_name, answer, invoke)}
+                except (OSError, ValueError, TypeError, KeyError, client.BridgeError) as exc:
                     result = {
                         "isError": True,
                         "content": [{"type": "text", "text": str(exc)}],
@@ -451,7 +636,7 @@ if __name__ == "__main__":
     if marker.is_file():
 
         def dispatch(name, payload):
-            if name not in ("next_turn", "reply", "status"):
+            if name not in ("next_turn", "reply", "status", "read_image"):
                 raise ValueError("unknown tool")
             return portable.exchange_tool(directory, name, payload)
 

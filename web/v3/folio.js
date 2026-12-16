@@ -2,6 +2,8 @@ import { api } from "/v2/js/api.js";
 import { createUiSwitcher, handleUiQueryOverride, parseRoomIdFromLocation } from "/v2/js/contract.js";
 import { closeModal } from "/v2/js/dom.js";
 import { guardVaultHashNavigation } from "/character-vault-ui.js";
+import { mediaClient, sanitizeMediaUrl } from "/media-shared.js";
+import { closeAllMediaDialogs, createAvatarNode, openAvatarDialog, updateAvatarNode } from "/media-ui.js";
 import { el, glyph, action, field, sheet, handleForm, toast } from "./ui.js";
 import { playCase } from "./case.js";
 import { welcome } from "./welcome.js";
@@ -154,9 +156,99 @@ async function logOut() {
   await show();
 }
 
-function profile(user) {
+function profile(user, { accountBtn, current } = {}) {
   const { dialog, area } = sheet("我的账号");
-  area.append(el("p", { class: "profile-name" }, user.name));
+  const avatarNode = createAvatarNode({
+    url: user.avatar || null,
+    name: user.name || "",
+    fallbackText: user.name || "",
+    kind: "human",
+    size: "lg",
+    testId: "v3-profile-avatar",
+  });
+
+  function syncUserAvatar(nextUrl, nextAvatarId = null) {
+    const safeUrl = sanitizeMediaUrl(nextUrl);
+    user.avatar = safeUrl;
+    user.avatarId = safeUrl ? (nextAvatarId ?? user.avatarId ?? null) : null;
+    updateAvatarNode(avatarNode, {
+      url: safeUrl,
+      name: user.name || "",
+      fallbackText: user.name || "",
+      kind: "human",
+    });
+    if (accountBtn?.isConnected) {
+      updateAvatarNode(accountBtn, {
+        url: safeUrl,
+        name: user.name || "",
+        fallbackText: user.name || "",
+        kind: "human",
+      });
+    }
+    resetBtn.hidden = !safeUrl;
+    window.dispatchEvent(new CustomEvent("loreport:avatar-updated", { detail: { user } }));
+  }
+
+  const changeBtn = action(
+    "更换头像",
+    () => {
+      openAvatarDialog({
+        title: "我的头像",
+        subtitle: "头像将用于大厅、房间名单与之后发送的新消息，不影响已发送的历史消息。",
+        currentUrl: user.avatar || null,
+        fallbackText: user.name || "",
+        kind: "human",
+        allowReset: true,
+        variant: "v3",
+        host: page,
+        triggerEl: changeBtn,
+        onAuthInvalid: handleAuthExpired,
+        onUpload: (file, opts) => mediaClient.uploadMyAvatar(file, opts),
+        onReset: () => mediaClient.deleteMyAvatar(),
+        onSaved: (res, meta) => {
+          if (current && !current()) return;
+          const nextUrl = res?.avatar ?? res?.user?.avatar ?? null;
+          const nextId = res?.avatarId ?? res?.user?.avatarId ?? null;
+          syncUserAvatar(nextUrl, nextId);
+          toast(meta?.action === "reset" ? "已恢复默认头像" : "头像已更新", "ok");
+        },
+      });
+    },
+    "outline",
+    "photo",
+  );
+  changeBtn.dataset.testid = "v3-profile-avatar-edit";
+
+  const resetBtn = action(
+    "恢复默认",
+    async () => {
+      if (resetBtn.disabled || !user.avatar) return;
+      resetBtn.disabled = true;
+      try {
+        const res = await mediaClient.deleteMyAvatar();
+        if (current && !current()) return;
+        syncUserAvatar(res?.avatar ?? res?.user?.avatar ?? null, res?.avatarId ?? res?.user?.avatarId ?? null);
+        toast("已恢复默认头像", "ok");
+      } catch (err) {
+        if (err?.status === 401) {
+          if (dialog.open) dialog.close();
+          handleAuthExpired(err);
+          return;
+        }
+        toast(err?.message || "恢复默认头像失败", "error");
+      } finally {
+        if (resetBtn.isConnected) resetBtn.disabled = false;
+      }
+    },
+    "quiet",
+  );
+  resetBtn.dataset.testid = "v3-profile-avatar-reset";
+  resetBtn.hidden = !user.avatar;
+
+  area.append(
+    el("div", { class: "profile-head" }, avatarNode, el("p", { class: "profile-name" }, user.name)),
+    el("div", { class: "profile-avatar-actions" }, changeBtn, resetBtn),
+  );
   if (user.isAdmin) area.append(el("a", { class: "text-link", href: "/admin" }, "站点管理", glyph("go")));
   area.append(action("退出登录", logOut, "outline", "enter"));
   dialog.showModal();
@@ -173,6 +265,7 @@ function leaveRoom() {
 
 function handleAuthExpired(err) {
   // Preserve current hash (#room/<id>, #agents, or #cards) so re-login returns directly!
+  closeAllMediaDialogs();
   const msg = err?.message || "登录状态已失效，请重新登录。";
   return show().then(() => toast(msg, "error"));
 }
@@ -182,6 +275,7 @@ async function show(intent = "") {
   const current = () => run === navigation;
   cleanup?.();
   cleanup = null;
+  closeAllMediaDialogs();
   closeModal();
   document.querySelector("#toast-layer").replaceChildren();
   page.replaceChildren(el("p", { class: "waiting", role: "status" }, "正在打开幕间…"));
@@ -225,9 +319,19 @@ async function show(intent = "") {
         }
       }
     } else {
-      const account = action(Array.from(user.name)[0], () => profile(user), "avatar");
+      const account = createAvatarNode({
+        url: user.avatar || null,
+        name: user.name || "",
+        fallbackText: user.name || "",
+        kind: "human",
+        size: "md",
+        interactive: true,
+        title: user.name,
+        className: "avatar",
+        testId: "v3-user-avatar",
+      });
       account.setAttribute("aria-label", "我的账号");
-      account.title = user.name;
+      account.addEventListener("click", () => profile(user, { accountBtn: account, current }));
       nav.append(account);
       if (roomId) {
         const { mountTable } = await import("./table.js");
@@ -277,6 +381,7 @@ if (!handleUiQueryOverride("v3")) {
     navigation++;
     cleanup?.();
     cleanup = null;
+    closeAllMediaDialogs();
     closeModal();
     page.replaceChildren();
     bar.replaceChildren();

@@ -158,6 +158,50 @@ function makePrompt(link, binding, material) {
   return Buffer.byteLength(text) <= MAX_PROMPT ? text : null;
 }
 
+function blockingTurnImages(material) {
+  if (!object(material)) return [];
+  const found = [];
+  const seen = new Set();
+  const push = (eventId, att) => {
+    if (!object(att) || typeof att.id !== 'string' || !att.id) return;
+    const key = `${eventId ?? '?'}:${att.id}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    found.push({
+      eventId: eventId ?? '?',
+      id: att.id,
+      ord: Number.isSafeInteger(att.ord) && att.ord >= 0 ? att.ord : 0,
+      ...(typeof att.name === 'string' && att.name ? { name: att.name } : {}),
+    });
+  };
+  const jobEvent = material.job?.event;
+  if (Array.isArray(jobEvent?.attachments)) {
+    for (const att of jobEvent.attachments) push(jobEvent.id, att);
+  }
+  const mediaCtx = material.context?.media;
+  if (object(mediaCtx)) {
+    if (Array.isArray(mediaCtx.slots)) {
+      for (const slot of mediaCtx.slots) {
+        if (slot?.tier === 1) push(slot.eventId, slot);
+      }
+    }
+    if (Array.isArray(mediaCtx.failed)) {
+      for (const item of mediaCtx.failed) {
+        if (item?.tier === 1) push(item.eventId, item);
+      }
+    }
+  }
+  return found;
+}
+
+function formatUnsupportedImages(images) {
+  const details = images
+    .slice(0, 6)
+    .map((img) => `event ${img.eventId} 第 ${img.ord + 1} 张（${img.name || img.id}）`)
+    .join('；');
+  return `DeepSeek QQ 共享会话不支持传图，未送达图片：${details}。请切换支持看图的接入路径后重试。`;
+}
+
 function newTurn(turn, complete) {
   return { turn, complete, firstUser: null, ordinary: false, game: false, request: null, originTime: null, text: '', oversized: false };
 }
@@ -394,6 +438,9 @@ export function createTableHost({ stateDir, resolveBinding, prompt, allowReply, 
     if (!running || loopGeneration !== generation) return;
     if (next?.ok === false) return;
     if (next?.ok === true && next.turn === null) {
+      if (object(next.mediaUnsupported) && typeof next.mediaUnsupported.reason === 'string' && next.mediaUnsupported.reason) {
+        report(next.mediaUnsupported.reason);
+      }
       for (const entry of entries.values()) {
         if (!entry.closed && entry.revision === link.revision) settle(entry);
       }
@@ -447,6 +494,12 @@ export function createTableHost({ stateDir, resolveBinding, prompt, allowReply, 
       entry = { id, revision: latest.revision, session: current.sessionId, role: digest(current.role),
         created, deadline: created + turnTimeoutMs, closed: false, admission: 'pending' };
       entries.set(id, entry);
+    }
+    const blockedImages = blockingTurnImages(turn.material);
+    if (blockedImages.length > 0) {
+      report(formatUnsupportedImages(blockedImages));
+      settle(entry);
+      return;
     }
     const text = makePrompt(latest, current, turn.material);
     if (!text) {

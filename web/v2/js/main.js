@@ -4,6 +4,7 @@
 
 import { api } from "./api.js";
 import { guardVaultHashNavigation } from "/character-vault-ui.js";
+import { closeAllMediaDialogs } from "/media-ui.js";
 import { mountAuthView } from "./auth.js";
 import {
   applyTheme,
@@ -37,6 +38,7 @@ function getLobbyTabFromHash() {
 
 function unmountCurrentView() {
   closeModal();
+  closeAllMediaDialogs();
   if (state.activeView && typeof state.activeView.destroy === "function") {
     state.activeView.destroy();
   }

@@ -7,6 +7,18 @@
 import { api } from "./api.js";
 import { agentAddress, legacyAiSeatNote } from "/agents.js";
 import {
+  createMediaClient,
+  isPersistedNpcId,
+  normalizeDesktopBackground,
+  normalizeNpcIdentities,
+} from "/media-shared.js";
+import {
+  createAvatarNode,
+  openAvatarDialog,
+  openBackdropDialog,
+  openNpcManagerDialog,
+} from "/media-ui.js";
+import {
   ROLE_LABELS,
   RULESET_LIST,
   getSeatStatusMeta,
@@ -107,15 +119,31 @@ function parseTemplateStatuses(text) {
   return list;
 }
 
-export function createStudioPanel({ roomId, user, act, onBringAgent, manageAgentHref, getActiveChannel, audioControl, onLeaveRoom }) {
+export function createStudioPanel({
+  roomId,
+  user,
+  act,
+  onBringAgent,
+  manageAgentHref,
+  getActiveChannel,
+  audioControl,
+  onLeaveRoom,
+  variant = "v2",
+  onAuthInvalid = null,
+  onOpenBackdrop = null,
+  onRefreshView = null,
+}) {
   let currentView = null;
   let lastSeatsDigest = "";
   let lastModulesDigest = "";
   let lastSettingsDigest = "";
+  let lastBackdropDigest = "";
   let lastAudioDigest = "";
   let lastExportDigest = "";
   let settingsDirty = false;
   let settingsRemoteNotice = null;
+  let activeDialog = null;
+  const media = createMediaClient({ onAuthInvalid });
 
   const root = el("div", {
     style: { display: "flex", flexDirection: "column", gap: "14px" },
@@ -126,10 +154,11 @@ export function createStudioPanel({ roomId, user, act, onBringAgent, manageAgent
   const seatsHost = el("div", { style: { display: "flex", flexDirection: "column", gap: "14px" } });
   const modulesHost = el("div", { style: { display: "flex", flexDirection: "column", gap: "14px" } });
   const settingsHost = el("div", { style: { display: "flex", flexDirection: "column", gap: "14px" } });
+  const backdropHost = el("div", { style: { display: "flex", flexDirection: "column", gap: "14px" } });
   const audioHost = el("div", { style: { display: "flex", flexDirection: "column", gap: "14px" } });
   const exportHost = el("div", { style: { display: "flex", flexDirection: "column", gap: "14px" } });
 
-  root.append(seatsHost, modulesHost, settingsHost, audioHost, exportHost);
+  root.append(seatsHost, modulesHost, settingsHost, backdropHost, audioHost, exportHost);
 
   async function runGuarded(btn, fn) {
     if (btn && btn.disabled) return;
@@ -629,14 +658,53 @@ export function createStudioPanel({ roomId, user, act, onBringAgent, manageAgent
               el(
                 "div",
                 { style: { display: "flex", alignItems: "center", gap: "7px", minWidth: "0", flexWrap: "wrap" } },
+                createAvatarNode({
+                  url: s.avatar || null,
+                  name: s.name,
+                  fallbackText: s.name,
+                  kind: "human",
+                  size: "xs",
+                }),
                 el("strong", { class: "truncate", style: { fontSize: "13px" } }, s.name),
                 el("span", { class: "badge" }, ROLE_LABELS[s.role] || s.role),
                 isRoomOwner ? el("span", { class: "badge badge-accent" }, "房主") : null,
                 isSelf ? el("span", { class: "badge badge-ok" }, "我") : null
               ),
-              canManage
-                ? el("button", { type: "button", class: "btn-xs", onClick: () => openSeatManageModal(s) }, isSelf && !(isKp || isOwner) ? "改名" : "管理")
-                : null
+              el(
+                "div",
+                { style: { display: "flex", gap: "5px", alignItems: "center", flexWrap: "wrap" } },
+                isSelf && !view.siteArchived
+                  ? el("button", {
+                      type: "button",
+                      class: "btn-xs btn-soft",
+                      "data-testid": "studio-self-avatar-btn",
+                      onClick: (event) => {
+                        activeDialog = openAvatarDialog({
+                          title: "我的头像",
+                          subtitle: "更改后立即应用于你在本团的新消息与大厅个人资料（历史消息快照不变）。",
+                          currentUrl: s.avatar || null,
+                          fallbackText: s.name,
+                          kind: "human",
+                          variant,
+                          triggerEl: event.currentTarget,
+                          onAuthInvalid,
+                          onUpload: (file, { requestId }) => media.uploadMyAvatar(file, { requestId }),
+                          onReset: () => media.deleteMyAvatar(),
+                          onSaved: (res, { action }) => {
+                            if (user) {
+                              user.avatar = res?.user ? (res.user.avatar ?? null) : (res?.avatar ?? null);
+                            }
+                            toast(action === "reset" ? "已恢复默认头像" : "已更新我的头像", "ok");
+                            onRefreshView?.();
+                          },
+                        });
+                      },
+                    }, s.avatar ? "更换头像" : "设置头像")
+                  : null,
+                canManage
+                  ? el("button", { type: "button", class: "btn-xs", onClick: () => openSeatManageModal(s) }, isSelf && !(isKp || isOwner) ? "改名" : "管理")
+                  : null
+              )
             )
           )
         );
@@ -699,6 +767,13 @@ export function createStudioPanel({ roomId, user, act, onBringAgent, manageAgent
                 "div",
                 { style: { display: "flex", alignItems: "center", gap: "7px", minWidth: "0" } },
                 el("span", { class: `agent-status-dot${meta.dotClass ? ` ${meta.dotClass}` : ""}`, title: meta.title }),
+                createAvatarNode({
+                  url: s.avatar || null,
+                  name: s.name,
+                  fallbackText: s.name,
+                  kind: "ai",
+                  size: "xs",
+                }),
                 el("strong", { class: "truncate", style: { fontSize: "13px" } }, s.name),
                 el("span", { class: "badge" }, ROLE_LABELS[s.role] || s.role)
               ),
@@ -713,6 +788,39 @@ export function createStudioPanel({ roomId, user, act, onBringAgent, manageAgent
               wakeBtn,
               (isKp || isOwner || isAiAdmin) && !view.siteArchived
                 ? el("button", { type: "button", class: "btn-xs", onClick: () => openSeatManageModal(s) }, "设置")
+                : null,
+              isAiAdmin && !view.siteArchived
+                ? el("button", {
+                    type: "button",
+                    class: "btn-xs btn-soft",
+                    "data-testid": `studio-ai-avatar-btn-${s.id}`,
+                    onClick: (event) => {
+                      activeDialog = openAvatarDialog({
+                        title: `AI 头像 · ${s.name}`,
+                        subtitle: s.agentId
+                          ? "更改后将在大厅「我的 AI」及该 AI 入桌后的新消息中生效（历史消息快照不变）。"
+                          : "为本桌旧式 AI 席位设置独立头像。",
+                        currentUrl: s.avatar || null,
+                        fallbackText: s.name,
+                        kind: "ai",
+                        variant,
+                        triggerEl: event.currentTarget,
+                        onAuthInvalid,
+                        onUpload: (file, { requestId }) =>
+                          s.agentId
+                            ? media.uploadAgentAvatar(s.agentId, file, { requestId })
+                            : media.uploadSeatAvatar(roomId, s.id, file, { requestId }),
+                        onReset: () =>
+                          s.agentId
+                            ? media.deleteAgentAvatar(s.agentId)
+                            : media.deleteSeatAvatar(roomId, s.id),
+                        onSaved: (_res, { action }) => {
+                          toast(action === "reset" ? "已恢复 AI 默认头像" : "已更新 AI 头像", "ok");
+                          onRefreshView?.();
+                        },
+                      });
+                    },
+                  }, s.avatar ? "更换头像" : "设置头像")
                 : null,
               isAiAdmin && !s.agentId
                 ? el("button", {
@@ -746,17 +854,53 @@ export function createStudioPanel({ roomId, user, act, onBringAgent, manageAgent
 
   function renderModulesSection(view) {
     const writable = isRoomWritable(view);
+    const isLounge = view.kind === "lounge";
     const canModules = hasPerm(view, "modules") && writable;
     const canCards = hasPerm(view, "cards") && writable;
     const canCombat = hasPerm(view, "combat") && writable;
+    const canNpc = (hasPerm(view, "npc") || hasPerm(view, "combat")) && writable && !isLounge;
     const modules = view.modules || [];
+    const npcIdentities = normalizeNpcIdentities(view);
 
-    const digest = JSON.stringify({ modules, canModules, canCards, canCombat });
+    const digest = JSON.stringify({ modules, npcIdentities, canModules, canCards, canCombat, canNpc });
     if (digest === lastModulesDigest) return;
     lastModulesDigest = digest;
 
     clear(modulesHost);
-    if (!canModules && !modules.length) return;
+    if (!canModules && !modules.length && !canNpc) return;
+
+    const openNpcMgr = (triggerEl) => {
+      const handle = openNpcManagerDialog({
+        roomId: roomId || view.id || "",
+        npcs: normalizeNpcIdentities(currentView || view),
+        canManage: canNpc,
+        client: media,
+        variant,
+        triggerEl,
+        onAuthInvalid,
+        onSaveNpc: (payload) => act("npc.save", payload),
+        onDeleteNpc: (npc) => act("npc.delete", { id: npc.id }),
+        onChanged: () => onRefreshView?.(),
+      });
+      activeDialog = handle?.dialog || null;
+    };
+
+    const headButtons = el("div", { style: { display: "flex", gap: "5px", flexWrap: "wrap" } });
+    if (canNpc) {
+      headButtons.append(
+        el("button", {
+          type: "button",
+          class: "btn-xs btn-soft",
+          "data-testid": "studio-npc-avatars-btn",
+          onClick: (e) => openNpcMgr(e.currentTarget),
+        }, "管理 NPC 头像")
+      );
+    }
+    if (canModules) {
+      headButtons.append(
+        el("button", { type: "button", class: "btn-xs btn-soft", onClick: () => openModuleModal(null) }, "+ 新建")
+      );
+    }
 
     const modCard = el(
       "div",
@@ -764,15 +908,72 @@ export function createStudioPanel({ roomId, user, act, onBringAgent, manageAgent
       el(
         "div",
         { class: "tool-card-head" },
-        el("h3", { class: "tool-card-title" }, `📜 模组与模板 (${modules.length})`),
-        canModules ? el("button", { type: "button", class: "btn-xs btn-soft", onClick: () => openModuleModal(null) }, "+ 新建") : null
+        el("h3", { class: "tool-card-title" }, `📜 模组与 NPC (${modules.length})`),
+        headButtons.childNodes.length ? headButtons : null
       )
     );
     if (!modules.length) {
-      modCard.append(el("div", { class: "field-hint" }, "尚未录入模组资料或 NPC 模板。"));
+      modCard.append(el("div", { class: "field-hint" }, "尚未录入模组资料或 NPC 模板。点击上方「管理 NPC 头像」可直接创建 NPC 身份并配置头像。"));
     } else {
       for (const m of modules) {
-        const spawnBtn = (canModules && canCards && (m.kind === "npc" || m.kind === "monster"))
+        const isNpcModule = m.kind === "npc" || m.kind === "monster";
+        const persistedNpc = isNpcModule
+          ? npcIdentities.find(
+              (n) =>
+                n.source === "npc" &&
+                isPersistedNpcId(n.id) &&
+                (n.moduleId === m.id || n.name === m.name)
+            ) || null
+          : null;
+        const matchedNpc =
+          persistedNpc ||
+          (isNpcModule
+            ? npcIdentities.find((n) => n.moduleId === m.id || n.name === m.name) || null
+            : null);
+
+        const npcAvatarBtn = (canNpc && isNpcModule)
+          ? el("button", {
+              type: "button",
+              class: "btn-xs btn-soft",
+              "data-testid": "studio-module-npc-avatar-btn",
+              onClick: (event) => {
+                const rid = roomId || currentView?.id || "";
+                let resolvedNpcId = persistedNpc?.id || "";
+                const ensureNpcId = async () => {
+                  if (isPersistedNpcId(resolvedNpcId)) return resolvedNpcId;
+                  const saved = await act("npc.save", { name: m.name, moduleId: m.id });
+                  const createdId = saved?.id || saved?.npc?.id || "";
+                  if (!isPersistedNpcId(createdId)) throw new Error("服务端未返回有效 NPC 身份 ID");
+                  resolvedNpcId = createdId;
+                  return createdId;
+                };
+                activeDialog = openAvatarDialog({
+                  title: `NPC 头像 · ${m.name}`,
+                  subtitle: "设置后将在扮演发言与 NPC 列表中生效，不影响历史消息快照。",
+                  currentUrl: matchedNpc?.avatar || null,
+                  fallbackText: m.name,
+                  kind: "npc",
+                  variant,
+                  triggerEl: event.currentTarget,
+                  onAuthInvalid,
+                  onUpload: async (file, { requestId }) => {
+                    const id = await ensureNpcId();
+                    return media.uploadNpcAvatar(rid, id, file, { requestId });
+                  },
+                  onReset: async () => {
+                    const id = await ensureNpcId();
+                    return media.deleteNpcAvatar(rid, id);
+                  },
+                  onSaved: (_res, { action }) => {
+                    toast(action === "reset" ? "已恢复 NPC 默认头像" : "已更新 NPC 头像", "ok");
+                    onRefreshView?.();
+                  },
+                });
+              },
+            }, matchedNpc?.avatar ? "更换头像" : "设置头像")
+          : null;
+
+        const spawnBtn = (canModules && canCards && isNpcModule)
           ? el("button", {
               type: "button",
               class: "btn-xs btn-soft",
@@ -803,7 +1004,7 @@ export function createStudioPanel({ roomId, user, act, onBringAgent, manageAgent
             }, "删除")
           : null;
 
-        const statSummary = (m.kind === "npc" || m.kind === "monster") && m.core && Object.keys(m.core).length
+        const statSummary = isNpcModule && m.core && Object.keys(m.core).length
           ? `数值：${Object.entries(m.core).slice(0, 6).map(([k, v]) => `${k} ${v}`).join(" · ")}${Object.keys(m.core).length > 6 ? "…" : ""}`
           : "";
 
@@ -814,7 +1015,20 @@ export function createStudioPanel({ roomId, user, act, onBringAgent, manageAgent
             el(
               "div",
               { class: "tool-card-head" },
-              el("strong", { style: { fontSize: "12.5px" } }, m.name),
+              el(
+                "div",
+                { style: { display: "flex", alignItems: "center", gap: "8px", minWidth: "0" } },
+                isNpcModule
+                  ? createAvatarNode({
+                      url: matchedNpc?.avatar || null,
+                      name: m.name,
+                      fallbackText: m.name,
+                      kind: "npc",
+                      size: "sm",
+                    })
+                  : null,
+                el("strong", { style: { fontSize: "12.5px" } }, m.name)
+              ),
               el("span", { class: "badge" }, m.kind || "module")
             ),
             statSummary ? el("div", { class: "field-hint font-mono" }, statSummary) : null,
@@ -823,6 +1037,7 @@ export function createStudioPanel({ roomId, user, act, onBringAgent, manageAgent
               "div",
               { style: { display: "flex", gap: "5px", flexWrap: "wrap" } },
               canModules ? el("button", { type: "button", class: "btn-xs", onClick: () => openModuleModal(m) }, "查看/编辑") : null,
+              npcAvatarBtn,
               spawnBtn,
               delBtn
             )
@@ -1218,6 +1433,58 @@ export function createStudioPanel({ roomId, user, act, onBringAgent, manageAgent
     });
   }
 
+  function renderBackdropSection(view) {
+    const bg = normalizeDesktopBackground(view.desktopBackground);
+    const digest = JSON.stringify({ siteArchived: view.siteArchived, bg });
+    if (digest === lastBackdropDigest) return;
+    lastBackdropDigest = digest;
+
+    clear(backdropHost);
+    if (view.siteArchived) return;
+
+    const statusLabel =
+      bg.effective.source === "personal"
+        ? "当前生效：我的本团背景"
+        : bg.effective.source === "room"
+          ? "当前生效：全团共享背景"
+          : "当前生效：默认纯色桌面";
+
+    backdropHost.append(
+      el(
+        "div",
+        { class: "tool-card" },
+        el(
+          "div",
+          { class: "tool-card-head" },
+          el("h3", { class: "tool-card-title" }, "🖼 本团桌面背景"),
+          el("button", {
+            type: "button",
+            class: "btn-xs btn-soft",
+            "data-testid": "studio-backdrop-btn",
+            onClick: (event) => {
+              if (typeof onOpenBackdrop === "function") {
+                onOpenBackdrop(event.currentTarget);
+                return;
+              }
+              const rid = roomId || currentView?.id || "";
+              activeDialog = openBackdropDialog({
+                roomName: currentView?.name || "当前战役",
+                desktopBackground: currentView?.desktopBackground,
+                variant,
+                triggerEl: event.currentTarget,
+                onAuthInvalid,
+                onUpload: (file, opts) => media.uploadRoomBackground(rid, file, opts),
+                onReset: (opts) => media.resetRoomBackground(rid, opts),
+                onChanged: () => onRefreshView?.(),
+              });
+            },
+          }, "设置桌面背景")
+        ),
+        el("div", { class: "field-hint" }, `${statusLabel}。仅影响当前战役聊天桌面，绝不影响战术地图或迷雾。`)
+      )
+    );
+  }
+
   return {
     el: root,
     newModule() {
@@ -1229,8 +1496,15 @@ export function createStudioPanel({ roomId, user, act, onBringAgent, manageAgent
       renderSeatsSection(view);
       renderModulesSection(view);
       renderSettingsSection(view);
+      renderBackdropSection(view);
       renderAudioSection(view);
       renderExportSection(view);
+    },
+    destroy() {
+      if (activeDialog?.open) {
+        try { activeDialog.close(); } catch {}
+      }
+      activeDialog = null;
     },
   };
 }

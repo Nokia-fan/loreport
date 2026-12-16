@@ -95,6 +95,7 @@ class AgentDownloadTest(unittest.TestCase):
                         "integrations/deepseek_qq/host.mjs",
                         "integrations/deepseek_qq/qq-bridge.patch",
                         "bridge/client.py",
+                        "bridge/media.py",
                         "integrations/__init__.py",
                         "integrations/mcp_stdio.py",
                     },

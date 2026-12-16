@@ -31,10 +31,10 @@ POST_PATHS = AUTH_PATHS | {
 }
 ROOM_ID = r"[0-9a-f]{1,64}"
 POST_ROUTE = re.compile(
-    rf"/api/(?:rooms/{ROOM_ID}/action|agents/[0-9a-f]{{24}}/(?:pair|room|disconnect))"
+    rf"/api/(?:rooms/{ROOM_ID}/(?:action|attachments)|agents/[0-9a-f]{{24}}/(?:pair|room|disconnect))"
 )
 GET_ROUTE = re.compile(
-    rf"/api/rooms/{ROOM_ID}(?:/(?:export|maps/[0-9a-f]{{1,64}}|audio/[0-9a-f]{{64}}))?"
+    rf"/api/rooms/{ROOM_ID}(?:/(?:export|maps/[0-9a-f]{{1,64}}|audio/[0-9a-f]{{64}}|attachments/[0-9a-f]{{24}}))?"
 )
 ROOM_DOCUMENT = re.compile(rf"/api/rooms/{ROOM_ID}(?:/export)?")
 PROFILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
@@ -710,6 +710,16 @@ class Client:
     def post(self, path, data):
         return self._request("POST", path, data=data)
 
+    def post_bytes(self, path, body, *, content_type="application/octet-stream", extra_headers=None, timeout=None):
+        return self._request(
+            "POST",
+            path,
+            raw_body=body,
+            content_type=content_type,
+            extra_headers=extra_headers,
+            timeout=timeout,
+        )
+
     def _session(self):
         with self._session_lock:
             if self._token is _UNCAPTURED:
@@ -727,7 +737,19 @@ class Client:
             self.profile._set_session(account, token, expires)
             self._token = token
 
-    def _request(self, method, path, *, query=None, data=None, binary=False, timeout=None):
+    def _request(
+        self,
+        method,
+        path,
+        *,
+        query=None,
+        data=None,
+        raw_body=None,
+        content_type=None,
+        extra_headers=None,
+        binary=False,
+        timeout=None,
+    ):
         if not isinstance(path, str):
             raise CLIError("不支持该人类接口路径", 2)
         if method == "GET":
@@ -745,15 +767,32 @@ class Client:
             target = path + ("?" + urlencode(query, doseq=True) if query else "")
             body = None
             if method == "POST":
-                if not isinstance(data, dict):
-                    raise ValueError
-                body = json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+                if raw_body is not None:
+                    if not isinstance(raw_body, (bytes, bytearray)):
+                        raise ValueError
+                    body = bytes(raw_body)
+                else:
+                    if not isinstance(data, dict):
+                        raise ValueError
+                    body = json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
         except (TypeError, ValueError, OverflowError, UnicodeError, RecursionError):
             raise CLIError("HTTP 请求参数无效", 2) from None
         token = None if path in AUTH_PATHS or path == "/api/password-reset" else self._session()
         headers = {"Accept": "*/*" if binary else "application/json", "Connection": "close"}
         if method == "POST":
-            headers.update({"Content-Type": "application/json", "Origin": self.profile.origin})
+            headers.update({
+                "Content-Type": content_type if raw_body is not None else "application/json",
+                "Origin": self.profile.origin,
+            })
+        if isinstance(extra_headers, dict):
+            for key, value in extra_headers.items():
+                if (
+                    not isinstance(key, str)
+                    or not isinstance(value, str)
+                    or any(ch in key or ch in value for ch in ("\r", "\n"))
+                ):
+                    raise CLIError("HTTP 请求头无效", 2)
+                headers[key] = value
         if token is not None:
             headers["Cookie"] = f"byoh={token}"
         origin = urlsplit(self.profile.origin)

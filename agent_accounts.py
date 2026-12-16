@@ -132,10 +132,13 @@ def public_agent(con, account):
         runtime and key and seat and seat["status"] == "standby"
         and runtime.agent_move(rooms.agent_move_key(state, seat))[0]
     )
+    aid = (account["avatar_id"] if "avatar_id" in account.keys() else None) or None
     return {
         "id": account["id"],
         "name": account["name"],
         "persona": account["persona"],
+        "avatar": f"/api/avatars/{aid}" if aid else None,
+        "avatarId": aid,
         "activeRoom": state["id"] if state else None,
         "activeSeat": seat["id"] if seat else None,
         "role": seat["role"] if seat else None,
@@ -304,6 +307,7 @@ def create(con, user, data):
             raise ValueError("同一请求 ID 的参数已改变")
         return public_agent(con, owned(con, prior["agent"], user["id"])), set()
     persona = uid()
+    avatar_id = None
     if rid:
         state = load_room(con, rid)
         seat = rooms.target(state, sid)
@@ -316,14 +320,27 @@ def create(con, user, data):
             "只有同时持有和管理的旧 AI 席位可以认领",
         )
         name, persona = seat["name"], seat["persona"]
+        legacy_avatar = seat.get("avatarId")
+        if (
+            isinstance(legacy_avatar, str)
+            and legacy_avatar
+            and con.execute(
+                "SELECT 1 FROM avatar_assets WHERE id=? AND scope='agent' AND owner_user=?",
+                (legacy_avatar, user["id"]),
+            ).fetchone()
+            is not None
+        ):
+            avatar_id = legacy_avatar
     aid = uid()
     con.execute(
-        "INSERT INTO agent_accounts(id,owner,name,persona) VALUES(?,?,?,?)",
-        (aid, user["id"], name, persona),
+        "INSERT INTO agent_accounts(id,owner,name,persona,avatar_id) VALUES(?,?,?,?,?)",
+        (aid, user["id"], name, persona, avatar_id),
     )
     account = owned(con, aid, user["id"])
     changed = set()
     if rid:
+        if avatar_id is not None:
+            seat.pop("avatarId", None)
         _bind(con, account, state, seat)
         _pause_seat(con, state, seat)
         save(con, state)

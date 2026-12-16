@@ -1,0 +1,1222 @@
+/* ==========================================================================
+   Loreport Shared Media Styles — Chat Images, Lightbox, Avatars, Portrayal & Backdrops
+   Adapts cleanly across Classic (/), Studio V2 (/v2/), Desk V3 (/v3/), and My AI.
+   ========================================================================== */
+
+.lp-dialog,
+.lp-attach-strip,
+.lp-msg-attachments,
+.lp-portrayal,
+.lp-avatar,
+.lp-agent-identity {
+  --m-bg: var(--bg-surface, var(--white, var(--c-canvas, #faf9f5)));
+  --m-surface: var(--bg-surface-card, var(--paper, var(--c-surface-soft, #f5f0e8)));
+  --m-card: var(--bg-surface-elevated, var(--white, #ffffff));
+  --m-input: var(--bg-input, var(--white, #ffffff));
+  --m-hover: var(--bg-surface-hover, var(--lichen, var(--c-surface-card, #efe9de)));
+  --m-ink: var(--ink-primary, var(--dark, var(--c-ink, #141413)));
+  --m-ink-2: var(--ink-secondary, var(--pine, var(--c-body, #3d3d3a)));
+  --m-muted: var(--ink-muted, var(--subtle, var(--c-muted, #6c6a64)));
+  --m-border: var(--border-default, var(--hairline, var(--c-hairline, #dcd5cc)));
+  --m-accent: var(--accent, var(--pine, var(--c-primary, #cc785c)));
+  --m-accent-strong: var(--accent-strong, var(--dark, var(--c-primary-active, #a9583e)));
+  --m-accent-soft: var(--accent-soft, var(--lichen, rgba(204, 120, 92, 0.14)));
+  --m-accent-ink: var(--ink-inverse, #ffffff);
+  --m-danger: var(--status-danger, #c43c2c);
+  --m-danger-soft: var(--status-danger-soft, rgba(196, 60, 44, 0.14));
+  --m-npc: var(--role-npc, #8c5a2b);
+  --m-npc-soft: rgba(168, 112, 54, 0.16);
+  --m-ai: var(--channel-ooc, #3a7ca5);
+  --m-ai-soft: rgba(58, 124, 165, 0.16);
+  --m-radius: var(--radius-md, var(--r-lg, 12px));
+  --m-radius-sm: var(--radius-sm, var(--r-md, 8px));
+  --m-font: var(--font-sans, var(--sans, system-ui, -apple-system, sans-serif));
+  box-sizing: border-box;
+  font-family: var(--m-font);
+}
+
+.lp-dialog *,
+.lp-dialog *::before,
+.lp-dialog *::after,
+.lp-attach-strip *,
+.lp-msg-attachments *,
+.lp-portrayal * {
+  box-sizing: border-box;
+}
+
+.lp-dialog [hidden],
+.lp-attach-strip [hidden],
+.lp-msg-attachments [hidden],
+.lp-portrayal [hidden],
+.lp-backdrop-layer[hidden] {
+  display: none !important;
+}
+
+.lp-dialog[data-variant="classic"] {
+  --m-bg: var(--c-canvas, #faf9f5);
+  --m-surface: var(--c-surface-soft, #f5f0e8);
+  --m-card: var(--c-surface-elevated, #ffffff);
+  --m-input: #ffffff;
+  --m-hover: var(--c-surface-card, #efe9de);
+  --m-ink: var(--c-ink, #141413);
+  --m-ink-2: var(--c-body, #3d3d3a);
+  --m-muted: var(--c-muted, #6c6a64);
+  --m-border: var(--c-hairline, #e6dfd8);
+  --m-accent: var(--c-primary, #cc785c);
+  --m-accent-strong: var(--c-primary-active, #a9583e);
+  --m-accent-soft: rgba(204, 120, 92, 0.14);
+  --m-accent-ink: #ffffff;
+}
+
+.lp-dialog[data-variant="v3"] {
+  --m-bg: var(--white, #fffefa);
+  --m-surface: var(--paper, #f6f5ed);
+  --m-card: var(--white, #fffefa);
+  --m-input: var(--white, #fffefa);
+  --m-ink: var(--dark, #12211d);
+  --m-ink-2: var(--pine, #123c36);
+  --m-muted: var(--subtle, #5d6a64);
+  --m-border: var(--hairline, #d5d9ce);
+  --m-accent: var(--pine, #123c36);
+  --m-accent-strong: #1c574d;
+  --m-accent-soft: var(--lichen, #e2e9dd);
+  --m-accent-ink: #ffffff;
+}
+
+.lp-sr-file-input {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  padding: 0 !important;
+  margin: -1px !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+}
+
+/* ---- Shared Buttons & Form Primitives (scoped inside .lp-* to beat base.css) ---- */
+.lp-dialog button.lp-btn,
+.lp-dialog a.lp-btn,
+.lp-attach-strip button.lp-btn,
+.lp-portrayal button.lp-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 6px 12px;
+  border-radius: var(--m-radius-sm);
+  border: 1px solid var(--m-border);
+  background: var(--m-surface);
+  color: var(--m-ink);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.25;
+  text-decoration: none;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
+}
+
+.lp-dialog button.lp-btn-sm,
+.lp-dialog a.lp-btn-sm {
+  min-height: 30px;
+  padding: 5px 10px;
+  font-size: 12.5px;
+}
+
+.lp-dialog button.lp-btn-xs,
+.lp-attach-strip button.lp-btn-xs,
+.lp-portrayal button.lp-btn-xs {
+  min-height: 24px;
+  padding: 3px 8px;
+  font-size: 12px;
+}
+
+.lp-dialog button.lp-btn-primary {
+  background: var(--m-accent);
+  border-color: var(--m-accent);
+  color: var(--m-accent-ink);
+}
+
+.lp-dialog button.lp-btn-primary:hover:not(:disabled) {
+  background: var(--m-accent-strong);
+  border-color: var(--m-accent-strong);
+}
+
+.lp-dialog button.lp-btn-soft,
+.lp-attach-strip button.lp-btn-soft,
+.lp-portrayal button.lp-btn-soft {
+  background: var(--m-accent-soft);
+  border-color: transparent;
+  color: var(--m-ink);
+}
+
+.lp-dialog button.lp-btn-soft:hover:not(:disabled),
+.lp-attach-strip button.lp-btn-soft:hover:not(:disabled),
+.lp-portrayal button.lp-btn-soft:hover:not(:disabled) {
+  background: var(--m-hover);
+  border-color: var(--m-border);
+}
+
+.lp-dialog button.lp-btn-ghost,
+.lp-portrayal button.lp-btn-ghost {
+  background: transparent;
+  border-color: var(--m-border);
+  color: var(--m-ink-2);
+}
+
+.lp-dialog button.lp-btn-ghost:hover:not(:disabled),
+.lp-portrayal button.lp-btn-ghost:hover:not(:disabled) {
+  background: var(--m-hover);
+}
+
+.lp-dialog button.lp-btn-danger-soft {
+  background: var(--m-danger-soft);
+  border-color: transparent;
+  color: var(--m-danger);
+}
+
+.lp-dialog button.lp-btn-danger-soft:hover:not(:disabled) {
+  border-color: var(--m-danger);
+}
+
+.lp-dialog button.lp-btn-ghost-dark,
+.lp-dialog a.lp-btn-ghost-dark {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.22);
+  color: #f7f7f5;
+}
+
+.lp-dialog button.lp-btn-ghost-dark:hover:not(:disabled),
+.lp-dialog a.lp-btn-ghost-dark:hover {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.lp-dialog button.lp-btn:disabled,
+.lp-attach-strip button.lp-btn:disabled,
+.lp-portrayal button.lp-btn:disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
+.lp-dialog input.lp-input {
+  width: 100%;
+  min-width: 0;
+  min-height: 34px;
+  padding: 6px 10px;
+  border-radius: var(--m-radius-sm);
+  border: 1px solid var(--m-border);
+  background: var(--m-input);
+  color: var(--m-ink);
+  font-size: 13px;
+}
+
+.lp-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--m-muted);
+}
+
+.lp-alert {
+  padding: 8px 10px;
+  border-radius: var(--m-radius-sm);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.lp-alert-error {
+  background: var(--m-danger-soft);
+  border: 1px solid var(--m-danger);
+  color: var(--m-danger);
+}
+
+.lp-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--m-accent-soft);
+  color: var(--m-ink-2);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.lp-empty {
+  padding: 18px 14px;
+  text-align: center;
+  border-radius: var(--m-radius-sm);
+  border: 1px dashed var(--m-border);
+  color: var(--m-muted);
+  font-size: 13px;
+}
+
+/* ==========================================================================
+   1. Unified Avatar Component
+   ========================================================================== */
+
+.lp-avatar {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  overflow: hidden;
+  padding: 0;
+  border: 1px solid var(--m-border);
+  background: var(--m-accent-soft);
+  color: var(--m-ink);
+  font-weight: 600;
+  line-height: 1;
+  user-select: none;
+  vertical-align: middle;
+}
+
+.lp-avatar-circle {
+  border-radius: 999px;
+}
+
+.lp-avatar-rounded {
+  border-radius: 8px;
+}
+
+.lp-avatar-xs {
+  width: 22px;
+  height: 22px;
+  font-size: 11px;
+}
+
+.lp-avatar-sm {
+  width: 26px;
+  height: 26px;
+  font-size: 12px;
+}
+
+.lp-avatar-md {
+  width: 36px;
+  height: 36px;
+  font-size: 14px;
+}
+
+.lp-avatar-lg {
+  width: 48px;
+  height: 48px;
+  font-size: 18px;
+}
+
+.lp-avatar-xl {
+  width: 104px;
+  height: 104px;
+  font-size: 36px;
+}
+
+.lp-avatar-ai {
+  background: var(--m-ai-soft);
+  color: var(--m-ai);
+  border-color: rgba(58, 124, 165, 0.35);
+}
+
+.lp-avatar-npc {
+  background: var(--m-npc-soft);
+  color: var(--m-npc);
+  border-color: rgba(168, 112, 54, 0.42);
+}
+
+.lp-avatar-system {
+  background: var(--m-surface);
+  color: var(--m-muted);
+}
+
+.lp-avatar-interactive {
+  cursor: pointer;
+  transition: transform 0.12s ease, box-shadow 0.14s ease, border-color 0.14s ease;
+}
+
+.lp-avatar-interactive:hover {
+  border-color: var(--m-accent);
+  box-shadow: 0 0 0 2px var(--m-accent-soft);
+}
+
+.lp-avatar-fallback {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+}
+
+.lp-avatar.has-img .lp-avatar-fallback {
+  opacity: 0;
+}
+
+.lp-avatar-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+/* My AI lobby row avatar alignment */
+.lp-agent-identity {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.lp-agent-identity-text {
+  min-width: 0;
+}
+
+/* ==========================================================================
+   2. Composer Pre-Send Attachment Strip & Drag-Drop Highlight
+   ========================================================================== */
+
+.lp-drag-over {
+  outline: 2px dashed var(--accent, var(--pine, var(--c-primary, #cc785c))) !important;
+  outline-offset: -3px;
+}
+
+.lp-attach-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  margin-bottom: 6px;
+  border-radius: var(--m-radius-sm);
+  border: 1px solid var(--m-border);
+  background: var(--m-surface);
+  max-width: 100%;
+  min-width: 0;
+}
+
+.lp-attach-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  max-width: 100%;
+}
+
+.lp-attach-card {
+  position: relative;
+  width: 72px;
+  height: 72px;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--m-border);
+  background: var(--m-card);
+  flex: 0 0 auto;
+}
+
+.lp-attach-card.is-error {
+  border-color: var(--m-danger);
+}
+
+.lp-attach-thumb-btn {
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.lp-attach-thumb-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.lp-attach-placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  color: var(--m-muted);
+  font-size: 13px;
+}
+
+.lp-attach-order {
+  position: absolute;
+  left: 4px;
+  bottom: 4px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: rgba(15, 18, 24, 0.76);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  text-align: center;
+  pointer-events: none;
+}
+
+.lp-attach-remove {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  z-index: 3;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(15, 18, 24, 0.78);
+  color: #ffffff;
+  font-size: 14px;
+  line-height: 20px;
+  text-align: center;
+  cursor: pointer;
+}
+
+.lp-attach-remove:hover:not(:disabled) {
+  background: var(--m-danger);
+}
+
+.lp-attach-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 4px;
+  font-size: 11px;
+  color: #ffffff;
+  text-align: center;
+}
+
+.lp-attach-overlay.is-uploading {
+  background: rgba(15, 18, 24, 0.58);
+}
+
+.lp-attach-overlay.is-error {
+  background: rgba(138, 26, 18, 0.84);
+}
+
+.lp-attach-err-label {
+  font-weight: 600;
+}
+
+.lp-attach-retry-btn {
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.65);
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.lp-attach-retry-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.3);
+}
+
+.lp-attach-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--m-muted);
+}
+
+.lp-attach-summary.is-error {
+  color: var(--m-danger);
+}
+
+.lp-attach-summary-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.lp-spinner {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  border-top-color: #ffffff;
+  animation: lp-spin 0.75s linear infinite;
+}
+
+@keyframes lp-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ==========================================================================
+   3. Message Timeline Image Attachments Grid
+   ========================================================================== */
+
+.lp-msg-attachments {
+  display: grid;
+  gap: 6px;
+  margin-top: 6px;
+  max-width: min(100%, 440px);
+  min-width: 0;
+}
+
+.lp-msg-attachments[data-count="1"] {
+  grid-template-columns: minmax(0, 1fr);
+  max-width: min(100%, 340px);
+}
+
+.lp-msg-attachments[data-count="2"],
+.lp-msg-attachments[data-count="3"],
+.lp-msg-attachments[data-count="4"] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.lp-msg-attachments[data-count="5"],
+.lp-msg-attachments[data-count="6"] {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.lp-msg-thumb-btn {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 76px;
+  max-height: 280px;
+  padding: 0;
+  border-radius: 9px;
+  overflow: hidden;
+  border: 1px solid var(--m-border);
+  background: var(--m-surface);
+  cursor: zoom-in;
+}
+
+.lp-msg-attachments:not([data-count="1"]) .lp-msg-thumb-btn {
+  aspect-ratio: 4 / 3;
+  max-height: 168px;
+}
+
+.lp-msg-thumb-btn.is-failed {
+  cursor: pointer;
+  border-style: dashed;
+  border-color: var(--m-danger);
+}
+
+.lp-msg-thumb-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.lp-msg-attachments[data-count="1"] .lp-msg-thumb-img {
+  object-fit: contain;
+  background: rgba(0, 0, 0, 0.04);
+}
+
+.lp-msg-thumb-fallback {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 10px 8px;
+  text-align: center;
+  color: var(--m-danger);
+  font-size: 12px;
+}
+
+.lp-msg-thumb-fallback-hint {
+  color: var(--m-muted);
+  font-size: 11px;
+}
+
+/* Compact mode (V2 left-rail idle chat) */
+.lp-msg-attachments.is-compact {
+  max-width: 100%;
+  gap: 4px;
+  grid-template-columns: repeat(auto-fill, minmax(56px, 72px));
+}
+
+.lp-msg-attachments.is-compact .lp-msg-thumb-btn {
+  min-height: 54px;
+  max-height: 72px;
+  aspect-ratio: 1 / 1;
+  border-radius: 6px;
+}
+
+/* ==========================================================================
+   4. Host NPC Portrayal Switcher
+   ========================================================================== */
+
+.lp-portrayal {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.lp-portrayal-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.lp-portrayal-label {
+  font-size: 12px;
+  color: var(--m-muted);
+  white-space: nowrap;
+}
+
+.lp-portrayal select.lp-portrayal-select {
+  min-width: 110px;
+  max-width: 220px;
+  height: 28px;
+  padding: 2px 8px;
+  border-radius: var(--m-radius-sm);
+  border: 1px solid var(--m-border);
+  background: var(--m-input);
+  color: var(--m-ink);
+  font-size: 12.5px;
+}
+
+.lp-portrayal.is-npc-active select.lp-portrayal-select {
+  border-color: var(--m-npc);
+  background: var(--m-npc-soft);
+}
+
+.lp-portrayal-banner {
+  padding: 5px 9px;
+  border-radius: var(--m-radius-sm);
+  background: var(--m-npc-soft);
+  border: 1px solid rgba(168, 112, 54, 0.42);
+  color: var(--m-ink);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+/* ==========================================================================
+   5. Shared Modals (Avatar / NPC Manager / Desktop Background / Lightbox)
+   ========================================================================== */
+
+dialog.lp-dialog {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--m-ink);
+  max-width: min(94vw, 560px);
+  width: min(94vw, 540px);
+  max-height: 92dvh;
+  overflow: visible;
+}
+
+dialog.lp-dialog::backdrop {
+  background: rgba(10, 12, 16, 0.64);
+  backdrop-filter: blur(3px);
+}
+
+.lp-dialog-card {
+  display: flex;
+  flex-direction: column;
+  max-height: 90dvh;
+  border-radius: var(--m-radius);
+  border: 1px solid var(--m-border);
+  background: var(--m-bg);
+  color: var(--m-ink);
+  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.36);
+  overflow: hidden;
+}
+
+.lp-dialog-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--m-border);
+  background: var(--m-surface);
+}
+
+.lp-dialog-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--m-ink);
+}
+
+.lp-dialog-sub {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--m-muted);
+}
+
+.lp-dialog-x {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--m-muted);
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+
+.lp-dialog-x:hover {
+  background: var(--m-hover);
+  color: var(--m-ink);
+}
+
+.lp-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.lp-dialog-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--m-border);
+  background: var(--m-surface);
+}
+
+.lp-dialog-foot-left,
+.lp-dialog-foot-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.lp-dialog-foot-right {
+  margin-left: auto;
+}
+
+/* Avatar Dropzone */
+.lp-avatar-dropzone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 20px 14px;
+  border-radius: var(--m-radius);
+  border: 1.5px dashed var(--m-border);
+  background: var(--m-surface);
+  text-align: center;
+}
+
+.lp-dropzone-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+/* NPC Manager List */
+.lp-npc-create-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.lp-npc-create-form input.lp-input {
+  flex: 1 1 200px;
+}
+
+.lp-npc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.lp-npc-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--m-radius-sm);
+  border: 1px solid var(--m-border);
+  background: var(--m-surface);
+  min-width: 0;
+}
+
+.lp-npc-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.lp-npc-name {
+  font-size: 13.5px;
+  color: var(--m-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lp-npc-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: flex-end;
+}
+
+/* Desktop Background Modal */
+.lp-backdrop-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.lp-bg-effective-banner {
+  padding: 8px 10px;
+  border-radius: var(--m-radius-sm);
+  background: var(--m-accent-soft);
+  color: var(--m-ink);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.lp-bg-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: var(--m-radius-sm);
+  border: 1px solid var(--m-border);
+  background: var(--m-surface);
+}
+
+.lp-bg-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.lp-bg-card-head h4 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--m-ink);
+}
+
+.lp-bg-preview-box {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  max-height: 156px;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--m-border);
+  background: var(--m-card);
+  padding: 10px;
+  text-align: center;
+}
+
+.lp-bg-preview-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.lp-bg-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* ==========================================================================
+   6. Lightbox Modal
+   ========================================================================== */
+
+dialog.lp-dialog.lp-lightbox {
+  max-width: min(96vw, 1200px);
+  width: min(96vw, 1140px);
+  max-height: 94dvh;
+}
+
+dialog.lp-dialog.lp-lightbox::backdrop {
+  background: rgba(8, 10, 14, 0.86);
+  backdrop-filter: blur(4px);
+}
+
+.lp-lightbox-shell {
+  display: flex;
+  flex-direction: column;
+  height: min(90dvh, 840px);
+  border-radius: var(--m-radius);
+  overflow: hidden;
+  background: #101319;
+  color: #f4f5f7;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.lp-lightbox-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+  background: rgba(255, 255, 255, 0.05);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.lp-lightbox-info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13px;
+}
+
+.lp-lightbox-counter {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.lp-lightbox-name {
+  font-weight: 500;
+  max-width: 340px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lp-lightbox-meta {
+  color: rgba(244, 245, 247, 0.72);
+  font-size: 12px;
+}
+
+.lp-lightbox-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.lp-lightbox-body {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.lp-lightbox-stage {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  padding: 14px;
+}
+
+.lp-lightbox-stage.is-zoomed {
+  overflow: auto;
+  align-items: flex-start;
+  justify-content: flex-start;
+}
+
+.lp-lightbox-img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 4px;
+  user-select: none;
+}
+
+.lp-lightbox-stage.is-zoomed .lp-lightbox-img {
+  max-width: none;
+  max-height: none;
+  margin: auto;
+}
+
+.lp-lightbox-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+  color: #f4f5f7;
+  padding: 20px;
+}
+
+.lp-lightbox-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 4;
+  width: 40px;
+  height: 56px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(16, 19, 25, 0.72);
+  color: #ffffff;
+  font-size: 26px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.lp-lightbox-nav:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.lp-lightbox-nav:disabled {
+  opacity: 0.28;
+  cursor: not-allowed;
+}
+
+.lp-lightbox-prev {
+  left: 10px;
+}
+
+.lp-lightbox-next {
+  right: 10px;
+}
+
+/* ==========================================================================
+   7. Per-Campaign Desktop Background Layer & Readability Scrim
+   Strictly isolated to the chat stage container (never bleeds into map/scenes)
+   ========================================================================== */
+
+.lp-backdrop-host {
+  position: relative;
+  isolation: isolate;
+}
+
+.lp-backdrop-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  border-radius: inherit;
+}
+
+.lp-backdrop-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+  transform: scale(1.01);
+}
+
+.lp-backdrop-scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    180deg,
+    rgba(250, 249, 245, 0.74) 0%,
+    rgba(250, 249, 245, 0.68) 50%,
+    rgba(250, 249, 245, 0.78) 100%
+  );
+}
+
+[data-theme="dark"] .lp-backdrop-scrim,
+.room-main-terminal .lp-backdrop-scrim {
+  background: linear-gradient(
+    180deg,
+    rgba(13, 17, 24, 0.76) 0%,
+    rgba(13, 17, 24, 0.68) 50%,
+    rgba(13, 17, 24, 0.82) 100%
+  );
+}
+
+#desk .lp-backdrop-scrim {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 254, 250, 0.78) 0%,
+    rgba(255, 254, 250, 0.72) 50%,
+    rgba(255, 254, 250, 0.82) 100%
+  );
+}
+
+.lp-backdrop-host[data-has-backdrop="1"] > :not(.lp-backdrop-layer) {
+  position: relative;
+  z-index: 1;
+}
+
+/* ==========================================================================
+   8. Mobile Responsiveness (320px - 820px zero horizontal overflow)
+   ========================================================================== */
+
+@media (max-width: 640px) {
+  dialog.lp-dialog {
+    width: min(96vw, 520px);
+    max-width: 96vw;
+  }
+
+  .lp-attach-card {
+    width: 62px;
+    height: 62px;
+  }
+
+  .lp-msg-attachments[data-count="5"],
+  .lp-msg-attachments[data-count="6"] {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .lp-portrayal select.lp-portrayal-select {
+    max-width: 100%;
+    flex: 1 1 130px;
+  }
+
+  .lp-npc-row {
+    flex-wrap: wrap;
+  }
+
+  .lp-npc-row-actions {
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  .lp-lightbox-nav {
+    width: 34px;
+    height: 46px;
+    font-size: 22px;
+  }
+}

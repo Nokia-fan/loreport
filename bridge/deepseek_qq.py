@@ -10,7 +10,7 @@ import secrets
 import sys
 from pathlib import Path
 
-from . import client, portable, qq_install, wake, wake_transports
+from . import client, media, portable, qq_install, wake, wake_transports
 
 MAX_CARD_BYTES = 64 * 1024
 MAX_REQUEST = 128 * 1024
@@ -259,6 +259,64 @@ def table_reply(value):
     return result
 
 
+def _blocking_turn_images(turn):
+    """Collect images on this public turn that QQ Bridge cannot deliver to the model."""
+    job = turn.get("job") if isinstance(turn, dict) else None
+    context = turn.get("context") if isinstance(turn, dict) else None
+    if not isinstance(job, dict) or not isinstance(context, dict):
+        return []
+    found = []
+    seen = set()
+
+    def add_item(ev_id, att, *, error=None):
+        att_id = att.get("id")
+        if not att_id:
+            return
+        pair = (str(ev_id), att_id)
+        if pair in seen:
+            return
+        seen.add(pair)
+        row = {
+            "eventId": ev_id,
+            "id": att_id,
+            "ord": att.get("ord", 0),
+            **({"name": att["name"]} if att.get("name") else {}),
+            "error": error or "QQ 共享会话不支持传图",
+        }
+        found.append(row)
+
+    event = job.get("event") if isinstance(job.get("event"), dict) else {}
+    for att in media.sanitize_event_attachments(event):
+        add_item(event.get("id"), att)
+
+    media_state = context.get("_media")
+    for item in media.has_unseen_images(media_state):
+        add_item(item.get("eventId"), item, error=item.get("error"))
+
+    # Also check raw snapshot events after the AI's last reply in case _media was absent.
+    snapshot = context.get("snapshot") if isinstance(context.get("snapshot"), dict) else {}
+    if not found and isinstance(snapshot.get("events"), list):
+        channel = job.get("channel")
+        me = snapshot.get("me") if isinstance(snapshot.get("me"), dict) else {}
+        my_seat = job.get("seat") or me.get("id")
+        public_events = [
+            ev
+            for ev in snapshot["events"]
+            if isinstance(ev, dict)
+            and wake_transports._safe_event(ev, channel, None)
+            and ev.get("channel") in ("ic", "system", channel)
+        ][-media.AUTO_IMAGE_WINDOW :]
+        last_ai = -1
+        if isinstance(my_seat, str) and my_seat:
+            for idx, ev in enumerate(public_events):
+                if ev.get("seat") == my_seat and ev.get("channel") == channel:
+                    last_ai = idx
+        for ev in public_events[last_ai + 1 :]:
+            for att in media.sanitize_event_attachments(ev):
+                add_item(ev.get("id"), att)
+    return found
+
+
 class TableSession:
     def __init__(self, link, config, exchange, *, on_status=None):
         self.link = link
@@ -267,6 +325,7 @@ class TableSession:
         self.offered = None
         self.on_status = on_status
         self.room_changed = False
+        self._failed_media_keys = set()
 
     def _set_status(self, status, *, reason=None, enabled=True):
         if callable(self.on_status):
@@ -328,6 +387,31 @@ class TableSession:
                 self.offered = None
                 return {"ok": True, "turn": None}
             key, material = projected
+            blocking_images = _blocking_turn_images(turn)
+            if blocking_images:
+                reason = media.format_failure_message(
+                    blocking_images,
+                    prefix="DeepSeek QQ 共享会话不支持传图，已拒绝对未送达图片进行猜答；未送达图片",
+                    retry_hint="请切换支持多模态看图的独立 DSH、Codex CLI、MCP 或 CLI 接入后重试该回合。",
+                )
+                self.offered = None
+                if turn["key"] not in self._failed_media_keys:
+                    fail_fn = getattr(self.exchange, "fail", None)
+                    if callable(fail_fn):
+                        reported = fail_fn(turn, reason, stage="media")
+                        if reported is not None:
+                            if len(self._failed_media_keys) >= 128:
+                                self._failed_media_keys.clear()
+                            self._failed_media_keys.add(turn["key"])
+                return {
+                    "ok": True,
+                    "turn": None,
+                    "mediaUnsupported": {
+                        "key": key,
+                        "reason": reason,
+                        "images": blocking_images,
+                    },
+                }
             cards = read_cards(self.config)
             if cards:
                 material["cards"] = cards

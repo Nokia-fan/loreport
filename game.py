@@ -61,6 +61,7 @@ def hot_summary(state):
     """Keep turn guards and chat identity independent of the full game payload."""
     current = state.get("current")
     proxy = state.get("proxy")
+    cards = state.get("cards", {})
     current_unit = proxy_speaker = None
     for unit in state.get("initiative", []):
         if unit["id"] == current and current_unit is None:
@@ -71,10 +72,26 @@ def hot_summary(state):
                 "hidden": unit.get("hidden", False),
             }
         if proxy and unit["id"] == proxy.get("unit") and not unit.get("hidden"):
-            proxy_speaker = {"seat": proxy.get("seat"), "name": unit["name"]}
+            card_id = unit.get("card")
+            npc_card = cards.get(card_id) if card_id else None
+            proxy_speaker = {
+                "seat": proxy.get("seat"),
+                "name": unit["name"],
+                "card": card_id,
+                "avatarId": (npc_card.get("avatarId") or None)
+                if isinstance(npc_card, dict) and npc_card.get("npc")
+                else None,
+            }
     character_names = {}
-    for card in state.get("cards", {}).values():
-        if not card.get("npc") and card.get("seat") is not None:
+    npc_cards = {}
+    for cid, card in cards.items():
+        if card.get("npc"):
+            npc_cards[cid] = {
+                "name": card["name"],
+                "avatarId": card.get("avatarId") or None,
+                "public": bool(card.get("public", False)),
+            }
+        elif card.get("seat") is not None:
             character_names.setdefault(card["seat"], card["name"])
     return {
         "mode": state.get("mode"),
@@ -86,6 +103,7 @@ def hot_summary(state):
         "currentUnit": current_unit,
         "proxySpeaker": proxy_speaker,
         "characterNames": character_names,
+        "npcCards": npc_cards,
     }
 
 
@@ -2354,6 +2372,9 @@ def project(room, seat):
         }
         if card.get("npc"):
             result["public"] = bool(card.get("public", False))
+            aid = card.get("avatarId") or None
+            result["avatar"] = f"/api/avatars/{aid}" if aid else None
+            result["avatarId"] = aid
         if _read_card(seat, card):
             result.update(
                 core=copy.deepcopy(card["core"]),

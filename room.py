@@ -438,6 +438,8 @@ def public_event(event):
     }
     if event["hidden"]:
         result["text"] = ""
+        if "attachments" in result:
+            result["attachments"] = []
     if event.get("audience") is not None:
         result["knowers"] = list(event["audience"])
     return result
@@ -572,13 +574,18 @@ def agent_move_key(room, seat):
 
 def project(con, room, seat, since=None, with_events=True):
     import agent_accounts
+    import media
 
     runtime = getattr(con, "runtime", None)
     wake_health = agent_accounts.room_wake_health(con, room)
+    avatars = media.seat_avatars(con, room)
     seatlist = []
     activities = None
     for member in room["seats"].values():
         item = dict(member)
+        aid = avatars.get(item["id"])
+        item["avatar"] = media.avatar_url(aid)
+        item["avatarId"] = aid
         if (
             item["kind"] == "ai"
             and item["status"] not in ("handover", "waiting", "standby")
@@ -626,7 +633,12 @@ def project(con, room, seat, since=None, with_events=True):
         seatlist.append(item)
     ruleset = room_ruleset(room)
     settings = dict(room["settings"], ruleset=ruleset)
-    return {
+    me_item = dict(seat)
+    me_aid = avatars.get(seat["id"])
+    me_item["avatar"] = media.avatar_url(me_aid)
+    me_item["avatarId"] = me_aid
+    can_npc = can(seat, "npc") or can(seat, "combat")
+    projected = {
         "id": room["id"],
         "name": room["name"],
         "owner": room["owner"],
@@ -638,7 +650,7 @@ def project(con, room, seat, since=None, with_events=True):
         "invite": room["invite"]
         if human(seat) and (seat["owner"] == room["owner"] or seat["role"] == "kp")
         else "",
-        "me": dict(seat),
+        "me": me_item,
         "seats": seatlist,
         "settings": settings,
         "events": events(con, room, seat, since) if with_events else [],
@@ -650,13 +662,17 @@ def project(con, room, seat, since=None, with_events=True):
         "drafts": scheduler.project(room, seat),
         "controls": private_view(con, room, seat),
         "modules": list(room["modules"].values()) if can(seat, "modules") else [],
-        "npcAliases": npc_aliases(room) if can(seat, "npc") or can(seat, "combat") else [],
+        "npcAliases": npc_aliases(room) if can_npc else [],
+        "npcIdentities": media.build_npc_identities(room) if can_npc else [],
         "audio": room["audio"],
         **cached_campaign_projection(
             con, room, seat,
             lambda: {"game": game.project(room, seat), "scenes": scenes.project(room, seat)},
         ),
     }
+    if human(seat):
+        projected["desktopBackground"] = media.project_background(con, room, seat)
+    return projected
 
 
 def _handover_legacy(con, state, seat, admin):
@@ -749,13 +765,37 @@ def rotate_credential(con, room, seat):
     return issue_key(con, room, seat)
 
 
+_UNSET = object()
+
+
 class Commands:
     def __init__(self, con, room, seat):
         self.con, self.room, self.seat = con, room, seat
 
-    def record(self, seat, channel, text, audience=None, identity=None, portrayal=None):
+    def record(
+        self,
+        seat,
+        channel,
+        text,
+        audience=None,
+        identity=None,
+        portrayal=None,
+        *,
+        attachments=None,
+        avatar_id=_UNSET,
+        as_npc=None,
+    ):
         if channel.strip().startswith("terminal/"):
             raise ValueError("终端消息不进入公共记录")
+        import media
+
+        eff_portrayal = portrayal or ("system" if channel == "system" else "persona")
+        if channel == "system" or eff_portrayal == "system":
+            resolved_avatar = None
+        elif avatar_id is _UNSET:
+            resolved_avatar = media.resolve_seat_avatar_id(self.con, seat)
+        else:
+            resolved_avatar = avatar_id or None
         event = {
             "channel": channel,
             "text": text,
@@ -764,13 +804,18 @@ class Commands:
             "speakerId": seat["owner"] if human(seat) else seat["id"],
             "kind": seat["kind"],
             "identity": identity or seat["name"],
-            "portrayal": portrayal or ("system" if channel == "system" else "persona"),
+            "portrayal": eff_portrayal,
+            "avatar": media.avatar_url(resolved_avatar),
             "at": int(time.time() * 1000),
             "version": 1,
             "revision": self.room["revision"] + 1,
             "hidden": False,
             "audience": audience,
         }
+        if attachments:
+            event["attachments"] = attachments
+        if as_npc:
+            event["asNpc"] = as_npc
         if hasattr(audience, "acl"):
             event["acl"] = audience.acl
         row = self.con.execute(
@@ -778,17 +823,35 @@ class Commands:
             (self.room["id"], event["revision"], encode(event)),
         ).fetchone()
         event["id"] = row["id"]
+        if resolved_avatar:
+            is_exposed = not (eff_portrayal == "npc" and audience is not None)
+            media.record_room_avatar_ref(
+                self.con, self.room["id"], resolved_avatar, exposed=is_exposed
+            )
         return event
 
     def emit(self, text, audience=None):
         return self.record(self.seat, "system", text, audience, "系统")
 
     def chat(
-        self, seat, channel, text, mentions=(), identity=None, portrayal=None, *, result=None
+        self,
+        seat,
+        channel,
+        text,
+        mentions=(),
+        identity=None,
+        portrayal=None,
+        *,
+        result=None,
+        attachments=None,
+        avatar_id=_UNSET,
+        as_npc=None,
     ):
         room = self.room
         allow(channel_access(room, seat, channel, True))
         if channel.startswith("terminal/"):
+            if attachments:
+                raise ValueError("终端通道不支持图片附件")
             ai = target(room, channel[9:])
             item = {
                 "id": "local-" + uid(),
@@ -820,6 +883,14 @@ class Commands:
         if channel == "ic" and (room.get("archived") or room.get("kind") == "lounge"):
             raise ValueError("请到场外频道继续交流")
         scheduler.check_chat(room, seat, channel, text)
+        described = []
+        att_ids = []
+        if attachments:
+            import media
+
+            described, att_ids = media.validate_and_describe_attachments(
+                self.con, room["id"], seat["id"], attachments
+            )
         if channel == "ic" and portrayal is None:
             game_state = combat_state(room)
             proxy = game_state.get("proxySpeaker")
@@ -834,7 +905,43 @@ class Commands:
                 else game_state.get("characterNames", {}).get(seat["id"], seat["name"])
             )
             portrayal = "npc" if proxy else "host" if host else "character"
-        event = self.record(seat, channel, text, audience, identity, portrayal)
+            if proxy and avatar_id is _UNSET:
+                avatar_id = proxy.get("avatarId")
+                if not avatar_id and room.get("npcs"):
+                    matched = next(
+                        (
+                            entry
+                            for entry in room["npcs"].values()
+                            if (
+                                proxy.get("card")
+                                and entry.get("cardId") == proxy["card"]
+                            )
+                            or entry.get("name") == proxy["name"]
+                        ),
+                        None,
+                    )
+                    if matched:
+                        avatar_id = matched.get("avatarId")
+                        as_npc = as_npc or matched["id"]
+                if not as_npc and proxy.get("card"):
+                    as_npc = f"card:{proxy['card']}"
+        event = self.record(
+            seat,
+            channel,
+            text,
+            audience,
+            identity,
+            portrayal,
+            attachments=described or None,
+            avatar_id=avatar_id,
+            as_npc=as_npc,
+        )
+        if att_ids:
+            import media
+
+            media.bind_attachments(
+                self.con, room["id"], seat["id"], event["id"], att_ids
+            )
         named = named_seats(room, channel, text, mentions)
         eligible, connecting = {}, {}
         runtime = getattr(self.con, "runtime", None)
@@ -921,7 +1028,7 @@ class Commands:
             )
             return {}
         if (room.get("archived") or room.get("kind") == "lounge") and op.startswith(
-            ("game.", "scene.", "module.", "timeline.")
+            ("game.", "scene.", "module.", "timeline.", "npc.")
         ):
             raise PermissionError("当前只开放场外交流和档案查阅")
         if op.startswith("game."):
@@ -940,6 +1047,28 @@ class Commands:
 
                 payload = character_library.prepare_import(con, room, s, d)
             res = game.apply(room, s, op, payload, self.emit)
+            if op in (
+                "game.card_visibility",
+                "game.unit",
+                "game.unit_batch",
+                "game.spawn_template",
+            ):
+                import media
+
+                media.sync_exposed_card_avatars(con, room)
+            elif op == "game.card_delete" and isinstance(res, dict) and res.get("deleted"):
+                for entry in (room.get("npcs") or {}).values():
+                    if entry.get("cardId") == res["deleted"]:
+                        entry.pop("cardId", None)
+            elif (
+                op == "game.card_rename"
+                and isinstance(res, dict)
+                and res.get("card")
+                and res.get("name")
+            ):
+                for entry in (room.get("npcs") or {}).values():
+                    if entry.get("cardId") == res["card"]:
+                        entry["name"] = res["name"]
             g = room.get("game", {})
             after = (
                 g.get("mode"),
@@ -1038,25 +1167,111 @@ class Commands:
             return scenes.apply(room, s, op, d, self.emit) or {}
         if op == "chat.send":
             ch = string(d.get("channel", "ic"), "频道", 100)
-            text = string(d.get("text"), "消息", 16000)
+            raw_attachments = d.get("attachments")
+            if raw_attachments is not None and not isinstance(raw_attachments, list):
+                raise ValueError("图片附件列表格式无效")
+            has_attachments = bool(raw_attachments)
+            if has_attachments:
+                allow(human(s), "当前身份不能发送图片附件")
+            raw_text = d.get("text")
+            if raw_text is None and has_attachments:
+                raw_text = ""
+            text = string(raw_text, "消息", 16000, empty=has_attachments)
             identity = None
             portrayal = None
-            if ch == "ic" and (alias := d.get("as")):
+            avatar_id = _UNSET
+            as_npc = None
+            raw_as = d.get("as")
+            raw_as_npc = d.get("asNpc")
+            if raw_as_npc is not None and raw_as_npc != "":
+                if not isinstance(raw_as_npc, str) or len(raw_as_npc) > 120:
+                    raise ValueError("NPC 身份参数无效")
+                allow(
+                    ch == "ic" or ch.startswith("dm/"),
+                    "仅场内与私聊频道支持 NPC 扮演发言",
+                )
+            if (ch == "ic" or ch.startswith("dm/")) and (raw_as or raw_as_npc):
+                import media
+
                 game_state = combat_state(room)
-                options = []
-                if game_state.get("mode") == "combat":
+                if ch == "ic" and game_state.get("mode") == "combat":
                     proxy = game_state.get("proxySpeaker")
-                    if proxy and proxy["seat"] == s["id"]:
-                        options = [proxy["name"]]
-                elif can(s, "npc") or can(s, "combat"):
-                    options = npc_aliases(room)
-                allow(alias in options, "无权以该单位发言")
-                identity = alias
-                portrayal = "npc"
+                    allow(proxy and proxy["seat"] == s["id"], "无权以该单位发言")
+                    matched_proxy = False
+                    if raw_as_npc:
+                        proxy_card = proxy.get("card")
+                        if proxy_card and raw_as_npc in (
+                            f"card:{proxy_card}",
+                            proxy_card,
+                        ):
+                            matched_proxy = True
+                        else:
+                            entry = (room.get("npcs") or {}).get(raw_as_npc)
+                            if entry and (
+                                (proxy_card and entry.get("cardId") == proxy_card)
+                                or entry.get("name") == proxy["name"]
+                            ):
+                                matched_proxy = True
+                    elif raw_as == proxy["name"]:
+                        matched_proxy = True
+                    allow(matched_proxy, "无权以该单位发言")
+                    identity = proxy["name"]
+                    portrayal = "npc"
+                    avatar_id = proxy.get("avatarId")
+                    if not avatar_id and room.get("npcs"):
+                        npc_entry = next(
+                            (
+                                entry
+                                for entry in room["npcs"].values()
+                                if (
+                                    proxy.get("card")
+                                    and entry.get("cardId") == proxy["card"]
+                                )
+                                or entry.get("name") == proxy["name"]
+                            ),
+                            None,
+                        )
+                        if npc_entry:
+                            avatar_id = npc_entry.get("avatarId")
+                            as_npc = npc_entry["id"]
+                    if not as_npc and proxy.get("card"):
+                        as_npc = f"card:{proxy['card']}"
+                else:
+                    allow(can(s, "npc") or can(s, "combat"), "无权以该单位发言")
+                    identities = media.build_npc_identities(room)
+                    matched = None
+                    if raw_as_npc:
+                        matched = next(
+                            (
+                                item
+                                for item in identities
+                                if item["id"] == raw_as_npc
+                                or (item.get("cardId") and item["cardId"] == raw_as_npc)
+                            ),
+                            None,
+                        )
+                    elif raw_as:
+                        matched = next(
+                            (item for item in identities if item["name"] == raw_as),
+                            None,
+                        )
+                    allow(matched is not None, "无权以该单位发言")
+                    identity = matched["name"]
+                    portrayal = "npc"
+                    avatar_id = matched.get("avatarId")
+                    as_npc = matched["id"]
             result = {}
             event = self.chat(
-                s, ch, text, d.get("mentions", []), identity, portrayal,
+                s,
+                ch,
+                text,
+                d.get("mentions", []),
+                identity,
+                portrayal,
                 result=result,
+                attachments=raw_attachments if has_attachments else None,
+                avatar_id=avatar_id,
+                as_npc=as_npc,
             )
             return {"id": event["id"], **result}
         if op == "thread.create":
@@ -1070,6 +1285,12 @@ class Commands:
                 )
             ):
                 raise ValueError("请选择私聊对象")
+            raw_attachments = d.get("attachments")
+            if raw_attachments is not None and not isinstance(raw_attachments, list):
+                raise ValueError("图片附件列表格式无效")
+            has_attachments = bool(raw_attachments)
+            if has_attachments:
+                allow(human(s), "当前身份不能发送图片附件")
             tid = uid()
             room["threads"][tid] = {
                 "id": tid,
@@ -1078,8 +1299,17 @@ class Commands:
             }
             channel = "dm/" + tid
             result = {"id": tid, "channel": channel}
-            if d.get("text"):
-                self.chat(s, channel, string(d["text"], "首条私聊", 16000), result=result)
+            if d.get("text") or has_attachments:
+                raw_text = d.get("text")
+                if raw_text is None and has_attachments:
+                    raw_text = ""
+                self.chat(
+                    s,
+                    channel,
+                    string(raw_text, "首条私聊", 16000, empty=has_attachments),
+                    result=result,
+                    attachments=raw_attachments if has_attachments else None,
+                )
             return result
         if op == "timeline.edit":
             allow(can(s, "chat"))
@@ -1117,7 +1347,11 @@ class Commands:
                 event.pop("restoredFrom", None)
                 event["hidden"] = True
             else:
-                new_text = string(d.get("text"), "修订内容", 16000)
+                has_att = bool(event.get("attachments"))
+                raw_text = d.get("text")
+                if raw_text is None and has_att:
+                    raw_text = ""
+                new_text = string(raw_text, "修订内容", 16000, empty=has_att)
                 con.execute(
                     "INSERT INTO corrections VALUES(?,?,?)",
                     (event["id"], event["version"], encode(event)),
@@ -1277,6 +1511,59 @@ class Commands:
                 apply_staged,
             )
             return {}
+        if op.startswith("npc."):
+            import media
+
+            allow(can(s, "npc") or can(s, "combat"), "需要主持或 NPC 权限")
+            npcs = room.setdefault("npcs", {})
+            if op == "npc.save":
+                nid = d.get("id")
+                if nid is not None and nid != "":
+                    if not isinstance(nid, str) or nid not in npcs:
+                        raise LookupError("NPC 身份不存在")
+                    existing = npcs[nid]
+                else:
+                    if len(npcs) >= media.MAX_NPCS_PER_ROOM:
+                        raise ValueError("房间 NPC 身份数量已达上限")
+                    nid = uid()
+                    existing = {"id": nid, "avatarId": None}
+                name = string(d.get("name", existing.get("name")), "NPC 名称", 80)
+                card_id = d.get("cardId", existing.get("cardId"))
+                npc_cards = combat_state(room).get("npcCards") or {}
+                if card_id is not None and card_id != "":
+                    if not isinstance(card_id, str) or card_id not in npc_cards:
+                        raise ValueError("关联的 NPC 角色卡不存在")
+                else:
+                    card_id = None
+                module_id = d.get("moduleId", existing.get("moduleId"))
+                if module_id is not None and module_id != "":
+                    module_id = string(module_id, "关联模组 ID", 80)
+                else:
+                    module_id = None
+                entry = {
+                    "id": nid,
+                    "name": name,
+                    "avatarId": existing.get("avatarId"),
+                }
+                if card_id:
+                    entry["cardId"] = card_id
+                    if not entry["avatarId"] and npc_cards[card_id].get("avatarId"):
+                        entry["avatarId"] = npc_cards[card_id]["avatarId"]
+                if module_id:
+                    entry["moduleId"] = module_id
+                npcs[nid] = entry
+                card_info = npc_cards.get(card_id) if card_id else None
+                return {"id": nid, "npc": media.public_npc(entry, card_info=card_info)}
+            if op == "npc.delete":
+                nid = d.get("id")
+                if not isinstance(nid, str) or nid not in npcs:
+                    raise LookupError("NPC 身份不存在")
+                removed = npcs.pop(nid)
+                media.prune_orphan_avatar(
+                    con, removed.get("avatarId"), current_room=room
+                )
+                return {"deleted": nid}
+            raise ValueError("未知 NPC 操作")
         if op.startswith("module."):
             allow(can(s, "modules"))
             if op == "module.save":
@@ -1387,6 +1674,10 @@ class Commands:
 
         r, con = self.room, self.con
         sid = subject["id"]
+        con.execute(
+            "DELETE FROM room_attachments WHERE room=? AND uploader_seat=? AND event_id IS NULL",
+            (r["id"], sid),
+        )
         if human(subject):
             if runtime := getattr(con, "runtime", None):
                 runtime.cancel_move_mentions(r["id"], sender_id=sid)

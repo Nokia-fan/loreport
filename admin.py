@@ -13,6 +13,7 @@ from pathlib import Path
 
 import agent_accounts
 import character_library
+import media
 import room as rooms
 import scheduler
 from storage import (
@@ -345,10 +346,13 @@ def _deletion_preview(con, actor, row):
             (user_id,),
         )
     ]
+    media_counts, media_fingerprint = media.preview_owned(con, user_id)
     plan = {
         "user": _user_item(row),
         "agents": agents,
         "characterCards": len(character_cards),
+        "avatars": media_counts["avatars"],
+        "backgrounds": media_counts["backgrounds"],
         "rooms": affected,
         "blockers": blockers,
     }
@@ -371,6 +375,7 @@ def _deletion_preview(con, actor, row):
     plan["impact"] = digest(encode([
         actor.get("id"), plan, identities, memberships,
         [tuple(a) for a in accounts], [r[0] for r in grants], character_cards,
+        media_fingerprint,
     ]))
     return plan
 
@@ -429,6 +434,7 @@ def _delete_user(con, actor, user_id, data):
             (removed if entry["action"] == "remove" else returned).add(pair)
         rooms.remove_account(con, state, user_id, agent_ids)
         save(con, state)
+    deleted_media = media.delete_owned(con, user_id, removed_seats=removed)
     if con.runtime:
         con.runtime.forget_account(user_id, agent_ids, removed)
     con.execute("DELETE FROM sessions WHERE user=?", (user_id,))
@@ -438,6 +444,8 @@ def _delete_user(con, actor, user_id, data):
     counts = {
         "agents": len(agent_ids),
         "characterCards": deleted_cards,
+        "avatars": deleted_media["avatars"],
+        "backgrounds": deleted_media["backgrounds"],
         "rooms": len(plan["rooms"]),
         "memberships": memberships,
         "seats": len(removed),
@@ -754,6 +762,7 @@ def _show_impact(plan):
     print(f'目标账号 {encode(user["name"])}  ID {user["id"]}')
     print(
         f'名下大厅 AI 共 {len(plan["agents"])} 个，个人角色卡 {plan.get("characterCards", 0)} 张，'
+        f'头像 {plan.get("avatars", 0)} 个，桌面背景 {plan.get("backgrounds", 0)} 项，'
         f'涉及 {len(plan["rooms"])} 个房间。'
     )
     for agent in plan["agents"]:

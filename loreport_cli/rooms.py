@@ -1,11 +1,83 @@
 """Accounts, rooms, public speech and private threads."""
 import argparse
 import getpass
+from pathlib import Path
+import re
 import sys
+from urllib.parse import quote
 import warnings
 
 from .common import add_payload, input_text, optional_room, payload, read_text, select
 from .errors import CLIError
+
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_IMAGES_PER_MESSAGE = 6
+ATTACHMENT_ID = re.compile(r"^[0-9a-f]{24}$")
+
+
+def _sniff_image_mime(raw):
+    if len(raw) >= 24 and raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if len(raw) >= 4 and raw[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if len(raw) >= 14 and raw[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _upload_images(ctx, rid, paths):
+    if not paths:
+        return []
+    if len(paths) > MAX_IMAGES_PER_MESSAGE:
+        raise CLIError(f"单条消息最多附加 {MAX_IMAGES_PER_MESSAGE} 张图片", 2)
+    uploaded = []
+    for idx, raw_path in enumerate(paths):
+        file_path = Path(raw_path)
+        try:
+            with file_path.open("rb") as fh:
+                body = fh.read(MAX_IMAGE_BYTES + 1)
+        except OSError as exc:
+            raise CLIError(f"无法读取图片文件：{raw_path}", 2) from exc
+        if not body:
+            raise CLIError(f"图片文件为空：{raw_path}", 2)
+        if len(body) > MAX_IMAGE_BYTES:
+            raise CLIError(f"图片文件超过 5 MiB 限制：{raw_path}", 2)
+        mime = _sniff_image_mime(body)
+        if mime is None:
+            raise CLIError(f"不支持的图片格式（仅支持 PNG/JPEG/WebP/GIF）：{raw_path}", 2)
+        headers = {
+            "X-Filename": quote(file_path.name, safe=""),
+            "X-Request-Id": ctx.request_id(f"att:{idx}"),
+        }
+        try:
+            response = ctx.client.post_bytes(
+                f"/api/rooms/{rid}/attachments",
+                body,
+                content_type=mime,
+                extra_headers=headers,
+            )
+        except CLIError as exc:
+            if exc.retryable and not ctx.options.action_id:
+                raise CLIError(
+                    f"{exc}；如需重试，请保留相同参数并传 --action-id {ctx._action_id}",
+                    exc.code,
+                    retryable=True,
+                ) from exc
+            raise
+        attachment = response.get("attachment") if isinstance(response, dict) else None
+        att_id = attachment.get("id") if isinstance(attachment, dict) else None
+        if not isinstance(att_id, str) or not ATTACHMENT_ID.fullmatch(att_id):
+            raise CLIError("服务器未返回有效的图片附件 ID")
+        uploaded.append(att_id)
+    return uploaded
+
+
+def _message_text(value, stdin, has_images):
+    if has_images and value is None and not stdin:
+        return ""
+    return input_text(value, stdin)
 
 
 def hidden_input(prompt):
@@ -99,8 +171,11 @@ def room(ctx, a):
 
 def send(ctx, a):
     view = ctx.view()
-    text = input_text(a.text, a.stdin)
+    images = getattr(a, "image", None) or []
+    text = _message_text(a.text, a.stdin, bool(images))
     data = {"channel": a.channel, "text": text}
+    if images:
+        data["attachments"] = _upload_images(ctx, view["id"], images)
     if a.mention:
         data["mentions"] = list(dict.fromkeys(ctx.seat(view, name) for name in a.mention))
     if a.alias:
@@ -110,7 +185,8 @@ def send(ctx, a):
 
 def dm(ctx, a):
     view = ctx.view()
-    text = input_text(a.text, a.stdin)
+    images = getattr(a, "image", None) or []
+    text = _message_text(a.text, a.stdin, bool(images))
     rid = view["id"]
     target = a.target
     threads = view["threads"]
@@ -136,7 +212,10 @@ def dm(ctx, a):
                 channel = result.get("channel")
                 if not channel:
                     raise CLIError("当前席位无法读取私聊")
-    return ctx.action(rid, "chat.send", {"channel": channel, "text": text})
+    data = {"channel": channel, "text": text}
+    if images:
+        data["attachments"] = _upload_images(ctx, rid, images)
+    return ctx.action(rid, "chat.send", data)
 
 
 def edit(ctx, a):
@@ -193,6 +272,7 @@ def register(add):
         p = add(cmd, send, "发送消息")
         p.add_argument("text", nargs="?")
         p.add_argument("--stdin", action="store_true")
+        p.add_argument("--image", action="append", default=[], metavar="FILE", help="附加本地图片（最多 6 张，可重复）")
         if cmd == "chat send":
             p.add_argument("--channel", default=channel)
         else:
@@ -203,6 +283,7 @@ def register(add):
     p.add_argument("target")
     p.add_argument("text", nargs="?")
     p.add_argument("--stdin", action="store_true")
+    p.add_argument("--image", action="append", default=[], metavar="FILE", help="附加本地图片（最多 6 张，可重复）")
     p = add("timeline edit", edit, "修订、隐藏或恢复一条事件")
     optional_room(p)
     p.add_argument("event", type=int)

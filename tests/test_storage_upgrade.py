@@ -551,6 +551,103 @@ class SQLiteUpgradeTests(unittest.TestCase):
                 con.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION
             )
 
+    def test_v2_to_v3_upgrade_adds_media_tables_and_columns_without_advancing_rooms_and_existing_only_blocks(
+        self,
+    ):
+        # Construct a genuine v2 database: no avatar_id on users/agent_accounts, no v3 media tables.
+        initial = self.connect()
+        room = fixture()
+        with initial.transaction(True) as con:
+            insert_room(con, room, room["invite"])
+            for table in (
+                "room_attachments",
+                "avatar_assets",
+                "room_avatar_refs",
+                "background_assets",
+                "room_backgrounds",
+            ):
+                con.execute(f"DROP TABLE {table}")
+            # Recreate users & agent_accounts without avatar_id to match true v2 schema.
+            con.execute(
+                """CREATE TABLE users_v2(
+                     id TEXT PRIMARY KEY, name TEXT UNIQUE COLLATE NOCASE,
+                     salt BLOB, password BLOB,
+                     site_role TEXT NOT NULL DEFAULT 'member' CHECK(site_role IN ('member','admin')),
+                     disabled INTEGER NOT NULL DEFAULT 0 CHECK(disabled IN (0,1)),
+                     reset_required INTEGER NOT NULL DEFAULT 0 CHECK(reset_required IN (0,1))
+                   )"""
+            )
+            con.execute("DROP TABLE users")
+            con.execute("ALTER TABLE users_v2 RENAME TO users")
+            con.execute(
+                """CREATE TABLE agent_accounts_v2(
+                     id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL,
+                     persona TEXT NOT NULL, active_room TEXT,
+                     generation INTEGER NOT NULL DEFAULT 0, token_hash TEXT UNIQUE
+                   )"""
+            )
+            con.execute("DROP TABLE agent_accounts")
+            con.execute("ALTER TABLE agent_accounts_v2 RENAME TO agent_accounts")
+            con.execute("PRAGMA user_version=2")
+        initial.close()
+
+        # existing_only=True must reject an un-upgraded v2 database without modifying a byte.
+        before_bytes = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "数据库版本不匹配"):
+            Database(self.path, existing_only=True)
+        self.assertEqual(self.path.read_bytes(), before_bytes)
+
+        # Normal open upgrades v2 -> v3 cleanly without bumping room revision.
+        upgraded = self.connect()
+        with upgraded.transaction() as con:
+            self.assertEqual(
+                con.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION
+            )
+            self.assertEqual(con.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(dict(load_room(con, "room")), room)
+            for table in ("users", "agent_accounts"):
+                cols = {c["name"] for c in con.execute(f"PRAGMA table_info({table})")}
+                self.assertIn("avatar_id", cols)
+            tables = {
+                row[0]
+                for row in con.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            self.assertTrue(
+                {
+                    "room_attachments",
+                    "avatar_assets",
+                    "room_avatar_refs",
+                    "background_assets",
+                    "room_backgrounds",
+                }.issubset(tables)
+            )
+            indexes = {
+                row[0]
+                for row in con.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index'"
+                )
+            }
+            self.assertTrue(
+                {
+                    "room_attachments_event",
+                    "room_attachments_staged",
+                    "room_attachments_req",
+                    "avatar_assets_owner",
+                    "avatar_assets_room",
+                    "room_avatar_refs_avatar",
+                    "background_assets_room_owner",
+                    "room_backgrounds_user",
+                }.issubset(indexes)
+            )
+        readonly = Database(self.path, existing_only=True)
+        self.addCleanup(readonly.close)
+        with readonly.transaction() as con:
+            self.assertEqual(
+                con.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION
+            )
+
 
 class RoomTransactionAdapterTests(unittest.TestCase):
     def test_room_workflows_use_public_transaction_methods(self):

@@ -743,15 +743,32 @@ label span {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  padding: 5px 12px;
+  padding: 4px 11px 4px 6px;
+  border: 1px solid transparent;
   border-radius: var(--r-pill);
   background: var(--c-surface-card);
   color: var(--c-ink);
   font-weight: 500;
-  max-width: 180px;
+  max-width: 210px;
+  min-width: 0;
+  white-space: nowrap;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.account-avatar-trigger {
+  cursor: pointer;
+}
+
+.account-avatar-trigger:hover {
+  background: var(--c-surface-strong);
+  border-color: var(--c-primary);
+}
+
+.account-name-text {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
 }
 
 .header-account .text-button,
@@ -910,6 +927,15 @@ label span {
 .vault-entry:hover:not(:disabled) {
   background: var(--c-surface-card);
   border-color: var(--c-primary);
+}
+
+.avatar-entry {
+  gap: 8px;
+}
+
+.avatar-entry > span:last-child {
+  color: var(--c-ink);
+  font-size: 14px;
 }
 
 .lounge-entry span {
@@ -1214,9 +1240,10 @@ label span {
   min-width: 0;
 }
 
-/* Neutralize Classic global tag rules inside shared personal vault UI */
+/* Neutralize Classic global tag rules inside shared personal vault & media UI */
 .vault-shell input,
-.vault-dialog input {
+.vault-dialog input,
+.lp-dialog input {
   height: auto;
 }
 
@@ -1586,13 +1613,18 @@ label span {
   }
 
   .account-name {
-    max-width: 72px;
-    padding: 4px 7px;
+    max-width: 96px;
+    padding: 3px 7px 3px 4px;
     font-size: 11px;
+    gap: 5px;
+  }
+
+  .header-account:has(.lobby-admin-link) .account-name-text {
+    display: none;
   }
 
   .header-account:has(.lobby-admin-link) .account-name {
-    display: none;
+    padding: 3px;
   }
 
   .ui-switcher {

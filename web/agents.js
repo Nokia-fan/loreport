@@ -1,3 +1,6 @@
+import { mediaClient } from "./media-shared.js";
+import { createAvatarNode, openAvatarDialog, updateAvatarNode } from "./media-ui.js";
+
 const lobbyRoomId = "0".repeat(24);
 const lobbyRoom = { id: "lounge", name: "团友闲聊", type: "lounge" };
 const roles = [
@@ -65,16 +68,18 @@ const hostNotes = {
 const autoHost = "下载校验后，用安装包绝对路径替换 BUNDLE，执行 python BUNDLE detect。使用我正在对话的宿主，按指南运行对应 doctor。若当前宿主不明确、无法使用或只能手动接单，请说明选项并让我选择，不要自行切换产品、模型或安装额外程序。";
 const sessionModelInstructions = "沿用收到这段文字的当前会话模型。请直接在本会话操作，游戏对话由桥接隔离，不传入安装记录或会话 ID。";
 export const legacyModelInstructions = sessionModelInstructions + "若用 Codex 自动接单，按指南加 --from-current-session。";
+const multimodalImageHint = "如回合含聊天图片，MCP 会自动附带图像；CLI 接单请直接读取 attachments[*].localPath 看图后再答，切勿凭文件名猜测。";
 const antigravityWait = [
   "配对、恢复或复用成功后，立即在当前打开的本机官方 Antigravity 会话检查积压，并持续等候这个席位的回合，无需我再次提醒。沿用已有桥接和权限，无需另写脚本、搭建 Webhook 或安装插件。",
   "同一 exchange 已有等待任务就复用。队列为空时，优先用宿主支持的后台等待方式执行 python BUNDLE next-turn --exchange EXCHANGE_PATH --wait 30，或用等效的 MCP 等待（next_turn({\"wait\":30})）。等待超时或返回 waiting: true 时继续等。不要在报告连接成功或查到空队列后结束值班。",
   "只处理幕间实际派发给这个席位的任务，普通闲聊不触发额外回复。沿用当前会话模型，按任务原有的 key 调用 reply，核对回执后继续等下一轮。收到 queued:true 即可继续等候，勿重复生成或提交。看不到服务端结果时只报告「已排队，发表未确认」。收到我的停止要求或授权失效时立即停止等待。",
+  multimodalImageHint,
   "请分别报告桥接是否在线、当前会话是否正在等待。wake-status 只检查独立监听，显示 stopped 也要继续会话内等候。关闭会话后不能自动冷启动。如果宿主无法持续等待，请明确说明只能手动接单。",
 ].join("\n");
 const antigravityAutoWait = `如果收到本段的是本机官方 Antigravity，请在会话中执行下面的接单要求。\n${antigravityWait}`;
 function hostSessionInstructions(host, existing = false) {
   if (host === "qq") return "继续使用所绑定 QQ 会话原有的模型。";
-  if (host === "other") return "手动接单时请沿用收到这段文字的当前会话模型。";
+  if (host === "other") return `手动接单时请沿用收到这段文字的当前会话模型。${multimodalImageHint}`;
   if (host === "antigravity") return antigravityWait;
   const format = host === "codex" ? "模型名和 --codex-provider 提供方" : host === "dsh" ? "提供方/模型" : "格式见指南";
   const native = host === "auto" ? "使用 Codex 或独立 DSH 时，" : "";
@@ -239,6 +244,7 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
   let loading = false;
   let revision = 0;
   let pairing = null;
+  let activeAvatarDialog = null;
   let pairingTimer;
   let pollTimer;
   let redrawPending = false;
@@ -332,12 +338,27 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
       const form = find("form", row);
       return form?.dataset.dirty ? [[row.dataset.agent, {room: form.elements.room.value, role: form.elements.role.value}]] : [];
     }));
-    list.replaceChildren(...agents.map(agent => element("article", {class: "lobby-agent-row", "data-agent": agent.id},
-      element("div", {class: "lobby-agent-head"},
-        element("div", {}, element("h3", {}, agent.name), element("p", {"data-agent-status": ""}, statusText(agent))),
-        element("div", {class: "lobby-agent-controls"}, button("连接 Agent", "data-agent-pair"), button("主人格卡", "data-agent-persona", {hidden: !agent.paired}), button("配置点名唤醒", "data-agent-wake", {hidden: !agent.paired}), button("连接 QQ 会话", "data-agent-qq", {hidden: !agent.paired}), button("重置此桌记忆", "data-agent-reset-seat", {hidden: !canResetSeat(agent)}), button("断开设备", "data-agent-disconnect", {hidden: !canDisconnect(agent)}))),
-      element("p", {"data-agent-details": ""}, agentStatusDetails(agent)),
-      element("form", {class: "lobby-agent-move"}, label("目标房间", element("select", {name: "room"}, targets.map(room => element("option", {value: room.id}, room.name)))), label("新席位的跑团职能", element("select", {name: "role"})), element("button", {type: "submit"}, "派往房间")))),
+    list.replaceChildren(...agents.map(agent => {
+      const avatarBtn = createAvatarNode({
+        url: agent.avatar || null,
+        name: agent.name,
+        fallbackText: agent.name,
+        kind: "ai",
+        size: "md",
+        interactive: true,
+        title: `设置 ${agent.name} 的头像`,
+        testId: "agent-avatar-btn",
+      });
+      avatarBtn.setAttribute("data-agent-avatar", "");
+      return element("article", {class: "lobby-agent-row", "data-agent": agent.id},
+        element("div", {class: "lobby-agent-head"},
+          element("div", {class: "lp-agent-identity"},
+            avatarBtn,
+            element("div", {class: "lp-agent-identity-text"}, element("h3", {}, agent.name), element("p", {"data-agent-status": ""}, statusText(agent)))),
+          element("div", {class: "lobby-agent-controls"}, button("连接 Agent", "data-agent-pair"), button("设置头像", "data-agent-avatar", {"data-testid": "agent-avatar-edit"}), button("主人格卡", "data-agent-persona", {hidden: !agent.paired}), button("配置点名唤醒", "data-agent-wake", {hidden: !agent.paired}), button("连接 QQ 会话", "data-agent-qq", {hidden: !agent.paired}), button("重置此桌记忆", "data-agent-reset-seat", {hidden: !canResetSeat(agent)}), button("断开设备", "data-agent-disconnect", {hidden: !canDisconnect(agent)}))),
+        element("p", {"data-agent-details": ""}, agentStatusDetails(agent)),
+        element("form", {class: "lobby-agent-move"}, label("目标房间", element("select", {name: "room"}, targets.map(room => element("option", {value: room.id}, room.name)))), label("新席位的跑团职能", element("select", {name: "role"})), element("button", {type: "submit"}, "派往房间")));
+    }),
       element("p", {class: "lobby-agent-empty"}, agents.length ? "换房沿用当前连接，回到旧团会恢复原席位和职能。" : "登记并配对一次，即可在团友闲聊和你已加入的战役之间换房。"));
     for (const row of list.children) {
       const agent = agents.find((item) => item.id === row.dataset.agent);
@@ -362,6 +383,15 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
     for (const row of list.children) {
       const agent = agents.find((item) => item.id === row.dataset.agent);
       if (!agent) continue;
+      const avatarNode = find(".lp-avatar[data-agent-avatar]", row);
+      if (avatarNode) {
+        updateAvatarNode(avatarNode, {
+          url: agent.avatar || null,
+          name: agent.name,
+          fallbackText: agent.name,
+          kind: "ai",
+        });
+      }
       find("[data-agent-status]", row).textContent = statusText(agent);
       find("[data-agent-details]", row).textContent = agentStatusDetails(agent);
       find("[data-agent-disconnect]", row).hidden = !canDisconnect(agent);
@@ -718,10 +748,45 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
   root.addEventListener("input", (event) => {
     if (event.target.matches("[data-master-card]")) pairing?.updateInstructions?.();
   }, { signal });
+  function openAgentAvatar(agent, triggerEl) {
+    if (activeAvatarDialog?.open) {
+      try {
+        activeAvatarDialog.close();
+      } catch {
+        // ignore
+      }
+    }
+    activeAvatarDialog = openAvatarDialog({
+      title: `AI 头像 · ${agent.name}`,
+      subtitle: "每只 AI 拥有独立头像，带入房间或离开后重新入桌都会保留。",
+      currentUrl: agent.avatar || null,
+      fallbackText: agent.name,
+      kind: "ai",
+      triggerEl,
+      onAuthInvalid,
+      onUpload: (file, { requestId }) => mediaClient.uploadAgentAvatar(agent.id, file, { requestId }),
+      onReset: () => mediaClient.deleteAgentAvatar(agent.id),
+      onSaved: (res, { action }) => {
+        if (signal.aborted) return;
+        revision++;
+        const nextAgent = res?.agent
+          ? res.agent
+          : { id: agent.id, avatar: res?.avatar ?? null, avatarId: res?.avatarId ?? null };
+        updateAgent(nextAgent);
+        const msg = action === "reset" ? `已恢复「${agent.name}」的默认头像。` : `已更新「${agent.name}」的头像。`;
+        feedback.textContent = msg;
+        notify?.(msg, "success");
+      },
+    });
+  }
+
   root.addEventListener("click", (event) => {
     const button = event.target.closest("button");
     if (!button) return;
-    if (button.matches("[data-agent-pair]")) {
+    if (button.matches("[data-agent-avatar]")) {
+      const agent = agents.find((item) => item.id === button.closest("[data-agent]")?.dataset.agent);
+      if (agent) openAgentAvatar(agent, button);
+    } else if (button.matches("[data-agent-pair]")) {
       const agent = agents.find((item) => item.id === button.closest("[data-agent]").dataset.agent);
       if (agent) openPairing(agent);
     } else if (button.matches("[data-agent-persona]")) {
@@ -777,6 +842,14 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
     controller.abort();
     clearInterval(pollTimer);
     closePairing();
+    if (activeAvatarDialog?.open) {
+      try {
+        activeAvatarDialog.close();
+      } catch {
+        // ignore
+      }
+    }
+    activeAvatarDialog = null;
     root.replaceChildren();
   }
   feedback.textContent = "正在加载…";

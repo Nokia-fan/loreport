@@ -9,6 +9,8 @@ import { hasPerm, isRoomWritable, normalizeRuleset } from "./contract.js";
 import { clear, el, openModal, toast, uid } from "./dom.js";
 import { describeVaultImportChange, replacedCardEdits, resolvePendingCardTitle } from "/character-vault.js";
 import { openImportFromVaultDialog } from "/character-vault-ui.js";
+import { createMediaClient, normalizeNpcIdentities } from "/media-shared.js";
+import { createAvatarNode, openAvatarDialog } from "/media-ui.js";
 
 const COC_VITALS = [
   { res: "hp", label: "HP 体力", cls: "hp", aliases: ["HP", "生命", "体力"], maxAliases: ["HP_MAX", "HP上限", "最大HP", "HPMax", "MAXHP"] },
@@ -126,6 +128,7 @@ export function createSheetPanel({
   roomId = "",
   variant = "v2",
   onAuthInvalid = null,
+  onRefreshView = null,
   actionId = null,
 }) {
   let currentView = null;
@@ -134,6 +137,16 @@ export function createSheetPanel({
   let lastRenderDigest = "";
   let lastRequestsDigest = "";
   let activeVaultDialog = null;
+  let activeAvatarDialog = null;
+  const media = createMediaClient({ onAuthInvalid });
+
+  const resolveCardAvatar = (card) => {
+    if (!card || !card.npc) return null;
+    if (card.avatar) return card.avatar;
+    const npcs = normalizeNpcIdentities(currentView);
+    const match = npcs.find((n) => n.cardId === card.id || n.name === card.name);
+    return match?.avatar || null;
+  };
 
   const root = el("div", {
     style: { display: "flex", flexDirection: "column", gap: "12px" },
@@ -851,7 +864,34 @@ export function createSheetPanel({
         );
       }
     }
+    const npcAvatarUrl = card.npc ? resolveCardAvatar(card) : null;
     if (card.npc && isCardAdmin && writable) {
+      const avBtn = el("button", {
+        type: "button",
+        class: "btn-xs btn-soft",
+        "data-testid": "sheet-npc-avatar-btn",
+        onClick: () => {
+          const rid = roomId || currentView?.id || "";
+          activeAvatarDialog = openAvatarDialog({
+            title: `NPC 头像 · ${card.name || card.id}`,
+            subtitle: "设置后该 NPC 将自动出现在聊天扮演切换器中，仅影响之后的新发言。",
+            currentUrl: npcAvatarUrl,
+            fallbackText: card.name || "N",
+            kind: "npc",
+            variant,
+            triggerEl: avBtn,
+            onAuthInvalid,
+            onUpload: (file, { requestId }) => media.uploadCardAvatar(rid, card.id, file, { requestId }),
+            onReset: () => media.deleteCardAvatar(rid, card.id),
+            onSaved: (_res, { action }) => {
+              toast(action === "reset" ? "已恢复 NPC 默认头像" : "已更新 NPC 头像", "ok");
+              onRefreshView?.();
+            },
+          });
+        },
+      }, npcAvatarUrl ? "更换头像" : "设置头像");
+      headerActions.append(avBtn);
+
       if (card.public === true || card.public === false) {
         const nextPub = !card.public;
         const visBtn = el("button", {
@@ -926,7 +966,21 @@ export function createSheetPanel({
       el(
         "div",
         { class: "tool-card-head" },
-        el("h3", { class: "tool-card-title" }, card.name || card.id),
+        el(
+          "div",
+          { style: { display: "flex", alignItems: "center", gap: "9px", minWidth: "0" } },
+          card.npc
+            ? createAvatarNode({
+                url: npcAvatarUrl,
+                name: card.name || card.id,
+                fallbackText: card.name || "N",
+                kind: "npc",
+                size: "md",
+                testId: "sheet-npc-avatar",
+              })
+            : null,
+          el("h3", { class: "tool-card-title" }, card.name || card.id)
+        ),
         el("div", { style: { display: "flex", gap: "5px", flexWrap: "wrap" } }, headerBadges)
       ),
       card.appearance
@@ -1401,6 +1455,7 @@ export function createSheetPanel({
       const digest = JSON.stringify({
         rs: normalizeRuleset(view),
         card: activeCard,
+        npcAvatar: activeCard?.npc ? resolveCardAvatar(activeCard) : null,
         writable,
         isAdmin: hasPerm(view, "cards"),
       });
@@ -1413,6 +1468,10 @@ export function createSheetPanel({
     destroy() {
       activeVaultDialog?.close();
       activeVaultDialog = null;
+      if (activeAvatarDialog?.open) {
+        try { activeAvatarDialog.close(); } catch {}
+      }
+      activeAvatarDialog = null;
     },
   };
 }
