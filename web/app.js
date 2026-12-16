@@ -1,6 +1,6 @@
 import { mergeEvents } from "./lobby-events.js";
 import { mountLobbyAgents, withPairDeadline } from "./agents.js";
-import { mountPersonalCards } from "./character-vault-ui.js";
+import { guardVaultHashNavigation, mountPersonalCards } from "./character-vault-ui.js";
 
 const app = document.querySelector("#app");
 const notices = document.querySelector("#notices");
@@ -898,7 +898,9 @@ if (adminPath) {
     }
     if (epoch === routeEpoch) await route();
   });
-  window.addEventListener("hashchange", route);
+  window.addEventListener("hashchange", (event) => {
+    if (guardVaultHashNavigation(event)) void route();
+  });
   window.addEventListener("pagehide", () => {
     stopLobbyAgents();
     stopLobbyVault();

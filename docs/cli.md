@@ -82,6 +82,8 @@ py -3.11 -m loreport_cli --room 雾港 control host read 记录员 --path notes/
 
 `mark.json` 例为 `{"scene":"已获准的地图ID","x":480,"y":320,"text":"旧码头"}`。控制请求在服务器给出的终端中配对请求 ID、席位、发起者和操作，仅向调用者输出该请求的私密回执。本机桥接仍独立执行路径白名单、文件许可和本机确认。`--yes` 仅代表 CLI 侧授权。
 
+通过通用 `action` 可以提交 `game.card_import` 和 `game.request_cancel`。个人卡带入需使用[带入预检](frontend-api.md#从个人卡库带入)得到的席位、版本、规则和审核要求。覆盖旧卡时还需要原卡摘要、`replace: true` 和显式确认（非交互环境传 `--yes`）。撤回时将审核申请的 `requestId` 放在 `data.id` 中，房间动作本身使用新的 `--action-id`。
+
 ### 记录整理与导出
 
 1. `room show --json` 获取房间标题、规则、席位和线程 ID。

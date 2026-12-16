@@ -1135,7 +1135,11 @@ def _apply_library_import(
     exclude_request_id=None,
     requester_seat_id=None,
 ):
+    from room import room_ruleset
+
     _validate_library_import(change)
+    if "targetRuleset" in change and change["targetRuleset"] != room_ruleset(room):
+        raise ValueError("战役规则已变化，请驳回申请并让玩家重新预览带入")
     target_sid = change["seat"]
     target_seat = room.get("seats", {}).get(target_sid)
     if target_seat is None or target_seat.get("role") == "observer":
@@ -1192,19 +1196,18 @@ def _apply_library_import(
         card["statuses"] = []
         card["shares"] = {}
         action_label = f"从个人卡库覆盖角色卡：{card['name']}"
-    g["requests"] = [
-        r
-        for r in g["requests"]
-        if not (
-            r["status"] == "pending"
-            and r["id"] != exclude_request_id
-            and (
-                r["card"] == card["id"]
-                or r["card"] == target_sid
-                or (r.get("change") or {}).get("seat") == target_sid
-            )
-        )
-    ]
+    # An edit on the previous card must not be approved against its replacement.
+    # Keep the author's work in normal, seat-scoped request history.
+    retained = []
+    for req in g["requests"]:
+        if req["status"] == "pending" and req["id"] != exclude_request_id:
+            if req["change"].get("kind") == "library_import":
+                if req["change"].get("seat") == target_sid:
+                    continue
+            elif existing is not None and req["card"] == card["id"]:
+                req.update(status="cancelled", reason="card_replaced")
+        retained.append(req)
+    g["requests"] = retained
     _record(
         room,
         g,

@@ -7,7 +7,7 @@
 
 import { hasPerm, isRoomWritable, normalizeRuleset } from "./contract.js";
 import { clear, el, openModal, toast, uid } from "./dom.js";
-import { describeVaultImportChange, resolvePendingCardTitle } from "/character-vault.js";
+import { describeVaultImportChange, replacedCardEdits, resolvePendingCardTitle } from "/character-vault.js";
 import { openImportFromVaultDialog } from "/character-vault-ui.js";
 
 const COC_VITALS = [
@@ -1219,6 +1219,7 @@ export function createSheetPanel({
     const writable = isRoomWritable(view) && view?.me?.role !== "observer";
     const isCardAdmin = hasPerm(view, "cards") && isRoomWritable(view);
     const meId = view?.me?.id || "";
+    const superseded = replacedCardEdits(view?.game?.requests, meId, describeCardChange);
     const cardMap = new Map((view?.game?.cards || []).map((c) => [c.id, c.name]));
     const seatMap = new Map((view?.seats || []).map((s) => [s.id, s.name]));
 
@@ -1227,6 +1228,7 @@ export function createSheetPanel({
       writable,
       meId,
       pending,
+      superseded,
       cards: pending.map((r) => resolvePendingCardTitle(r, cardMap, seatMap)),
       seats: pending.map((r) => seatMap.get(r.seat) || r.seat),
     });
@@ -1234,6 +1236,12 @@ export function createSheetPanel({
     lastRequestsDigest = digest;
 
     clear(requestsHost);
+    if (superseded.length) {
+      requestsHost.append(el("details", { class: "tool-card" },
+        el("summary", null, `因角色卡被覆盖而失效的修改（${superseded.length}）`),
+        superseded.map((text) => el("p", { style: { whiteSpace: "pre-wrap", overflowWrap: "anywhere" } }, text))
+      ));
+    }
     if (!pending.length) return;
 
     const bulkControls = isCardAdmin && pending.length > 1

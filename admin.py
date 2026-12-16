@@ -338,17 +338,22 @@ def _deletion_preview(con, actor, row):
         for entry in item["seats"]:
             seat = state["seats"][entry["id"]]
             identities.append((rid, seat["id"], seat["owner"], seat["admin"], seat.get("agentId")))
-    character_cards = character_library.count_owned(con, user_id)
+    character_cards = [
+        tuple(card)
+        for card in con.execute(
+            "SELECT id,version FROM character_cards WHERE owner=? ORDER BY id",
+            (user_id,),
+        )
+    ]
     plan = {
         "user": _user_item(row),
         "agents": agents,
-        "characterCards": character_cards,
+        "characterCards": len(character_cards),
         "rooms": affected,
         "blockers": blockers,
     }
-    # Reject a stale preview if authority was granted, rotated or revoked.
-    # Only the combined fingerprint leaves the transaction, never an individual
-    # credential digest, account secret, or conversation body.
+    # Require a new preview after authority changes or a personal card changes.
+    # The fingerprint includes private card IDs and versions without exposing them.
     # Exclude expired sessions because Database.session() globally prunes rows
     # with expires<=int(time.time()) whenever any unrelated user logs in or registers.
     now = int(time.time())
@@ -365,7 +370,7 @@ def _deletion_preview(con, actor, row):
     )
     plan["impact"] = digest(encode([
         actor.get("id"), plan, identities, memberships,
-        [tuple(a) for a in accounts], [r[0] for r in grants],
+        [tuple(a) for a in accounts], [r[0] for r in grants], character_cards,
     ]))
     return plan
 

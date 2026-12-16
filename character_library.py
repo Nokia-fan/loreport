@@ -96,6 +96,8 @@ IMPORT_ACTION_FIELDS = frozenset(
         "replace",
         "expectedExistingDigest",
         "expectedSourceVersion",
+        "expectedRoomRuleset",
+        "expectedRequiresApproval",
         "allowRulesetMismatch",
     }
 )
@@ -628,6 +630,17 @@ def duplicate(con, card_id: str, owner: str, data: dict) -> dict:
     import room as rooms
 
     _check_fields(data, DUPLICATE_FIELDS)
+    card_id = _card_id(card_id)
+    # Defaults depend on the source *at the first attempt*. A retry must still
+    # find the original copy after an edit or deletion of that source.
+    request_id = None
+    signature = None
+    if data.get("requestId") is not None:
+        request_id = rooms.string(data["requestId"], "请求 ID", 200)
+        signature = digest(encode(["duplicate", card_id, data.get("name"), data.get("status")]))
+        replayed = _claim_creation(con, owner, request_id, signature)
+        if replayed is not None:
+            return {"card": replayed, "replayed": True}
     source = _decode_row(owned_row(con, card_id, owner))
 
     if "name" in data and data["name"] is not None:
@@ -643,17 +656,6 @@ def duplicate(con, card_id: str, owner: str, data: dict) -> dict:
         new_status = source["status"] if new_name else "draft"
 
     new_name = _validate_name(new_name, required=new_status == "ready")
-
-    request_id = None
-    signature = None
-    if data.get("requestId") is not None:
-        request_id = rooms.string(data["requestId"], "请求 ID", 200)
-        signature = digest(
-            encode(["duplicate", source["id"], new_name, new_status])
-        )
-        replayed = _claim_creation(con, owner, request_id, signature)
-        if replayed is not None:
-            return {"card": replayed, "replayed": True}
 
     if count_owned(con, owner) >= MAX_CARDS_PER_USER:
         raise ValueError(
@@ -1063,7 +1065,7 @@ def preview_import(con, state: dict, actor_seat: dict, data: dict) -> dict:
         warnings.append(
             {
                 "code": "seat_has_card",
-                "message": f"目标席位已有角色卡「{existing['name']}」，继续带入将替换原卡并清空其状态与分享范围，需显式确认覆盖",
+                "message": f"目标席位已有角色卡「{existing['name']}」。覆盖会清空原卡状态与分享范围，原卡待审修改将失效，仍可查看记录。",
             }
         )
     if requires_approval:
@@ -1179,6 +1181,16 @@ def prepare_import(con, state: dict, actor_seat: dict, data: dict) -> dict:
     existing = ctx["existing"]
     ruleset_check = ctx["rulesetCheck"]
 
+    if "expectedRequiresApproval" in data and type(data["expectedRequiresApproval"]) is not bool:
+        raise ValueError("审核确认标识无效")
+    if (
+        ("expectedRoomRuleset" in data and data["expectedRoomRuleset"] != ctx["roomRuleset"])
+        or ("expectedRequiresApproval" in data and data["expectedRequiresApproval"] != ctx["requiresApproval"])
+    ):
+        raise CardConflict(
+            "战役规则或审核要求已变化，请重新预览后再确认带入",
+            code="import_context_changed",
+        )
     if expected_source_version is not None and source["version"] != expected_source_version:
         raise CardConflict(
             "个人角色卡已更新，请重新预览后再确认带入",
@@ -1226,6 +1238,7 @@ def prepare_import(con, state: dict, actor_seat: dict, data: dict) -> dict:
         "replace": existing is not None,
         "expectedExistingDigest": ctx["existingDigest"],
         "sourceRuleset": source["ruleset"],
+        "targetRuleset": ctx["roomRuleset"],
     }
     return {
         "change": change,

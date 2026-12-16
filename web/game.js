@@ -1,6 +1,7 @@
 // Combat and character tools. All user content is inserted through textContent.
 import {
   describeVaultImportChange,
+  replacedCardEdits,
   resolvePendingCardTitle,
 } from "./character-vault.js";
 import { openImportFromVaultDialog } from "./character-vault-ui.js";
@@ -1861,15 +1862,19 @@ export function renderGame(container, ctx) {
     const pendingItems = (g.requests || []).filter(
       (r) => r.status === "pending" && (gmCards || r.seat === me.id),
     );
-    pendingSec.el.hidden = !pendingItems.length;
-    pendingSec.heading.textContent = gmCards
-      ? `待审核变更（${pendingItems.length}）`
-      : `我的待审核申请（${pendingItems.length}）`;
+    const superseded = replacedCardEdits(g.requests, me.id, formatChangeSummary);
+    pendingSec.el.hidden = !pendingItems.length && !superseded.length;
+    pendingSec.heading.textContent = !pendingItems.length
+      ? "角色卡申请记录"
+      : gmCards
+        ? `待审核变更（${pendingItems.length}）`
+        : `我的待审核申请（${pendingItems.length}）`;
     const pendingSig = JSON.stringify([
       writable,
       gmCards,
       me.id,
       pendingItems,
+      superseded,
       [...cardNames.entries()],
       [...seatNames.entries()],
     ]);
@@ -1942,6 +1947,12 @@ export function renderGame(container, ctx) {
           item.append(actionsRow);
         }
         nodes.push(item);
+      }
+      if (superseded.length) {
+        const history = el("details");
+        history.append(el("summary", `因角色卡被覆盖而失效的修改（${superseded.length}）`));
+        for (const text of superseded) history.append(el("p", text, "game-archive-body"));
+        nodes.push(history);
       }
       pendingWrap.replaceChildren(...nodes);
     }

@@ -21,7 +21,8 @@ GROUPS = {
     "control": "request",
     "game": ("mode roll macro collect unit unit_batch initiative_auto initiative_roll contest "
              "unit_remove order next focus end_turn reaction proxy spawn_template card_create "
-             "card_rename card_delete card_visibility st card_sync change request review share import settle"),
+             "card_rename card_delete card_visibility st card_sync card_import change request request_cancel "
+             "review share import settle"),
     "scene": "create activate settings delete fog fog_reset token move approve draw undo_draw mark ping remove node edge",
 }
 OPS = {f"{category}.{op}" for category, names in GROUPS.items() for op in names.split()}
@@ -94,6 +95,8 @@ class Context:
         if op == "seat.update" and {"admin", "permissions", "role"}.intersection(data):
             sensitive = True
         if op == "game.macro" and data.get("delete"):
+            sensitive = True
+        if op == "game.card_import" and data.get("replace"):
             sensitive = True
         if sensitive:
             self.confirm(f"{op}（房间 {rid}）")

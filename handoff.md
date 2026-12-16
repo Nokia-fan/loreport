@@ -2,7 +2,18 @@
 
 **接手位置**　当前位于仓库根目录。这是一个多人联机跑团工作台，人类和 AI 都能担任 KP 或 PL。Python 服务管理房间、骰点与持久化数据，浏览器呈现当前席位获准看到的内容，AI 通过独立的本地 Harness 接入。
 
-## 当前交接点 · 2026-12-14（#10 会话内等候与 #11 删除账号，含 PR #12 审查修复）
+## 当前交接点 · 2026-12-16（PR #14 提前车卡与个人角色卡库）
+
+[PR #14](https://github.com/hedanbaomi/loreport/pull/14) 对应 [#13](https://github.com/hedanbaomi/loreport/issues/13)。基于 `985c7a7`，审查起点为 `b9da793`。三版大厅的「我的角色卡」共用 `#cards` 入口，可以在加入战役前保存草稿。带入操作创建战役独立副本，详见 [使用说明](README.md) 和 [预检与确认](docs/frontend-api.md#从个人卡库带入)。
+
+- **存储与发布**　`storage.py` 将数据库从 v1 升至 v2，新增 `character_cards`、`character_card_creations`。旧程序不能直接打开 v2。升级前备份数据库，恢复旧快照前先保全升级后的写入。`Dockerfile` 和 `.dockerignore` 均需包含 `character_library.py`。已在构建时以运行身份检查 `python -B server.py --help`。
+- **重试与审核**　`character_library.py` 让复制请求在源卡改名或删除后仍可按原请求重试。`admin.py` 在删除账号前复核卡片 ID 与版本，预览只给数量。`room.py`、`game.py` 处理退席、带入、撤回与批量审核，复核席位、规则、审核要求和原卡摘要。覆盖后旧卡的待审修改转到申请记录，作者仍可查看原文。CLI 同步了带入、撤回和覆盖确认，详见 [CLI 手册](docs/cli.md)。
+- **编辑与切换**　`web/character-vault-ui.js`、`web/character-vault.js` 与三端路由共同保护未保存内容，拦截无效数值，处理在途提交、切换账号和浏览器后退。卡库仅供所属账号访问，个人卡的原始文本不随带入进入房间。
+- **自动化**　Windows 使用 h11 0.16.0、Pillow 13.0.0，`BYOH_PREVIOUS_SOURCE` 指向 `git archive 985c7a7` 解出的旧源码。运行 `py -3.11 -B -W default -m unittest discover -s tests -v` 和同命令的 `-3.14` 版，两版各 654 项，646 通过、8 跳过、0 失败，包含旧库与旧桥接升级。跳过项为符号链接、POSIX、Linux 沙箱和未配置外部原生 QQ Bridge 的用例。改动过的 Python 文件通过 `ruff check`，JavaScript 通过 `node --input-type=module --check`，`git diff --check` 通过。
+- **浏览器**　逐一运行 `py -3.11 -B -W default tests/<脚本>.py`，14 组 Chrome 脚本通过，0 跳过。新增 `personal_cards_browser` 和 `vault_editor_browser`，其余为 `browser_acceptance`、`frontend_render_acceptance`、`v2_browser_acceptance`、`v2_review_acceptance`、`seat_map_review_acceptance`、`rules_review_acceptance`、`v3_browser_acceptance`、`agent_onboarding_browser`、`lobby_agents_browser`、`admin_browser_acceptance`、`hosts_browser`、`persona_browser`。个人卡流程涵盖 320、820、1440 像素宽度，验证三端共用、跨团隔离、审核与撤回。
+- **发布前演练**　用 `git archive` 导出运行文件，`docker build` 后在无外网、只读根文件系统的 `docker run --rm` 容器中验证注册登录、提前车卡、带入和重复提交、AI 配对及双频道回执。另用 SQLite 在线备份生成隔离副本，升级并重新打开，逐表核对全部旧行和两个新空表，通过 `PRAGMA integrity_check` 与 `PRAGMA foreign_key_check`。此处记录合并前验收，正式切换结果另记在部署记录中。
+
+## 上一交接点 · 2026-12-14（#10 会话内等候与 #11 删除账号，含 PR #12 审查修复）
 
 本轮从已合并 PR #9 的 `main`（`d54f9a4`）创建 `codex/antigravity-wait-admin-delete`，以同一份 [PR #12](https://github.com/hedanbaomi/loreport/pull/12) 向 `main` 提交 [#10](https://github.com/hedanbaomi/loreport/issues/10) 和 [#11](https://github.com/hedanbaomi/loreport/issues/11) 的改动及后续审查修复。未部署，未操作现有站点的真实账号。
 

@@ -24,18 +24,9 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
-import urllib.error
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
-
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-TESTS_DIR = Path(__file__).resolve().parent
-if str(TESTS_DIR) not in sys.path:
-    sys.path.insert(0, str(TESTS_DIR))
 
 from browser_acceptance import local_server
 from v2_browser_acceptance import launch_browser
@@ -833,6 +824,13 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
                 },
             ).json()
             assert r_ov2["pending"] is True
+            unsaved_note = "旧卡的待审档案仍需保留。" * 12 + "查阅末尾"
+            assert api_post(
+                bob, f"{base}api/rooms/{rid_a}/action",
+                {"id": "old-archive", "op": "game.change", "data": {
+                    "change": {"kind": "archive", "key": "笔记", "value": unsaved_note}
+                }},
+            ).json()["pending"] is True
             assert api_post(
                 alice,
                 f"{base}api/rooms/{rid_a}/action",
@@ -842,6 +840,19 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
                 c for c in alice.request.get(f"{base}api/rooms/{rid_a}").json()["game"]["cards"] if c["id"] == bob_seat_a
             )
             assert now_bob2["name"] == "鲍勃二号" and now_bob2["core"]["HP"] == 14
+            assert "笔记" not in now_bob2["archive"]
+            assert unsaved_note not in json.dumps(
+                charlie.request.get(f"{base}api/rooms/{rid_a}").json(), ensure_ascii=False
+            )
+            for ui in ("", "v2/", "v3/"):
+                bob.goto(f"{base}{ui}#room/{rid_a}", wait_until="domcontentloaded")
+                if ui == "v2/":
+                    bob.get_by_test_id("right-tab-sheet").click()
+                elif ui == "v3/":
+                    bob.get_by_role("navigation", name="桌上工具").get_by_role("button", name="角色", exact=True).click()
+                history = bob.get_by_text("因角色卡被覆盖而失效的修改", exact=False)
+                history.click(timeout=8000)
+                expect(bob.get_by_text(unsaved_note, exact=False)).to_be_visible()
 
             # Idempotency on personal card creation with duplicate requestId + rapid UI double-click
             idem_payload = {"name": "幂等角色", "ruleset": "custom", "status": "ready", "requestId": "idem-create-001"}

@@ -1484,8 +1484,10 @@ class Commands:
                         and (
                             req.get("by") == sid
                             or req.get("seat") == sid
-                            or req.get("card") == sid
-                            or (req.get("change") or {}).get("seat") == sid
+                            or (
+                                (req.get("change") or {}).get("kind") == "library_import"
+                                and req["change"].get("seat") == sid
+                            )
                         )
                     )
                 ]

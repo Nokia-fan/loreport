@@ -725,6 +725,12 @@ dialog.vault-dialog::backdrop {
   gap: 14px;
 }
 
+.vault-editor-fields {
+  margin: 0;
+  min-inline-size: 0;
+  border: 0;
+}
+
 .vault-dialog-footer {
   display: flex;
   flex-wrap: wrap;

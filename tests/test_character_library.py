@@ -315,6 +315,23 @@ class CharacterLibraryTests(unittest.TestCase):
         deleted_replay = self.expect_http_payload(409, alice, "/api/characters", payload)
         self.assertEqual(deleted_replay.get("code"), "created_card_deleted")
 
+    def test_duplicate_retry_uses_original_request_even_after_source_changed(self):
+        player = self.make_player("重试复制")
+        source = player.api("/api/characters", {"name": "原卡", "status": "ready"})["card"]
+        path = "/api/characters/" + source["id"]
+        payload = {"requestId": uid()}
+        copy = player.api(path + "/duplicate", payload)["card"]
+        player.api(path, {"name": "改名", "status": "draft", "expectedVersion": 1})
+        for stage in ("edited", "deleted"):
+            if stage == "deleted":
+                player.api(path + "/delete", {"expectedVersion": 2})
+            with self.subTest(stage=stage):
+                replay = player.api(path + "/duplicate", payload)
+                self.assertTrue(replay["replayed"])
+                self.assertEqual(replay["card"], copy)
+                self.expect_http(400, player.api, path + "/duplicate", dict(payload, name="另一张"))
+        self.assertEqual(player.api("/api/characters")["ownedCount"], 1)
+
     def test_capacity_and_size_guards(self):
         alice = self.make_player("容量测试")
         with patch.object(character_library, "MAX_CARDS_PER_USER", 2):
@@ -1182,6 +1199,57 @@ class CharacterLibraryTests(unittest.TestCase):
             )
         self.assertEqual(room_state["game"]["cards"], {})
 
+    def test_import_rechecks_preview_policy_and_room_rules_before_approval(self):
+        kp, pl = self.make_player("规则主持"), self.make_player("规则玩家")
+        rid = kp.api("/api/rooms", {"name": "切换规则", "ruleset": "coc"})["id"]
+        path = "/api/rooms/" + rid
+        pl.api("/api/join", {"invite": kp.api(path)["invite"]})
+        pl.action(rid, "game.card_create", {"name": "保持不变"})
+        cid = pl.api("/api/characters", {"name": "调查员", "ruleset": "coc"})["card"]["id"]
+        preview = pl.api(path + "/card-import/preview", {"characterId": cid})
+        self.assertTrue(preview["requiresApproval"])
+        payload = {
+            "characterId": cid, "replace": True,
+            "expectedSourceVersion": preview["source"]["version"],
+            "expectedExistingDigest": preview["existingCard"]["digest"],
+            "expectedRequiresApproval": preview["requiresApproval"],
+            "expectedRoomRuleset": preview["room"]["ruleset"],
+        }
+        for change in ({"cardApproval": False}, {"ruleset": "custom"}):
+            with self.subTest(change=change):
+                kp.action(rid, "room.settings", change)
+                error = self.expect_http_payload(
+                    409, pl, path + "/action",
+                    {"id": uid(), "op": "game.card_import", "data": payload},
+                )
+                self.assertEqual(error["code"], "import_context_changed")
+            kp.action(rid, "room.settings", {"cardApproval": True, "ruleset": "coc"})
+        pending = pl.action(rid, "game.card_import", payload)["requestId"]
+        kp.action(rid, "room.settings", {"ruleset": "dnd"})
+        for approval in ({"id": pending}, {"ids": [pending]}):
+            self.expect_http(400, kp.action, rid, "game.review", dict(approval, approve=True))
+        game_view = pl.api(path)["game"]
+        self.assertEqual(game_view["cards"][0]["name"], "保持不变")
+        self.assertEqual(game_view["requests"][0]["status"], "pending")
+        kp.action(rid, "game.review", {"id": pending, "approve": False})
+        self.assertTrue(pl.api(path + "/card-import/preview", {"characterId": cid})["rulesetCheck"]["requiresAck"])
+
+    def test_departure_keeps_another_seats_custom_id_review(self):
+        kp, pl, guest = (self.make_player(n) for n in ("卡号主持", "持卡人", "离场者"))
+        rid = kp.api("/api/rooms", {"name": "自定义卡号"})["id"]
+        path = "/api/rooms/" + rid
+        invite = kp.api(path)["invite"]
+        for user in (pl, guest):
+            user.api("/api/join", {"invite": invite})
+        cid = guest.api(path)["me"]["id"]
+        kp.action(rid, "game.card_create", {"name": "旧名", "id": cid, "seat": pl.api(path)["me"]["id"]})
+        pl.action(rid, "game.request", {"card": cid, "change": {"kind": "card_rename", "name": "新名"}})
+        pending = pl.api(path)["game"]["requests"][0]["id"]
+        kp.action(rid, "seat.remove", {"seat": cid})
+        self.assertEqual([r["id"] for r in pl.api(path)["game"]["requests"]], [pending])
+        kp.action(rid, "game.review", {"id": pending, "approve": True})
+        self.assertEqual(pl.api(path)["game"]["cards"][0]["name"], "新名")
+
     def test_bulk_review_skips_purged_ghost_requests_after_library_replace(self):
         kp = self.make_player("批量主持")
         pl = self.make_player("批量玩家")
@@ -1242,6 +1310,11 @@ class CharacterLibraryTests(unittest.TestCase):
         self.assertEqual(len(cards), 1)
         self.assertEqual(cards[0]["name"], "全新覆盖卡")
         self.assertEqual(cards[0]["core"]["HP"], 15)
+        history = {r["id"]: r for r in pl.api(f"/api/rooms/{rid}")["game"]["requests"]}
+        self.assertEqual(history[req_edit]["status"], "cancelled")
+        self.assertEqual(history[req_edit]["change"]["value"], 1)
+        self.assertEqual(history[req_delete]["status"], "cancelled")
+        self.assertEqual(history[req_delete]["reason"], "card_replaced")
         self.assertEqual(
             [r for r in kp.api(f"/api/rooms/{rid}")["game"]["requests"] if r["status"] == "pending"],
             [],

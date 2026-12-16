@@ -350,6 +350,32 @@ class AccountDeletionTests(unittest.TestCase):
         self.site.expect_http(409, self.a.api, self.path, confirm)
         self.assertEqual(other_browser.api("/api/me")["user"]["id"], self.b_id)
 
+    def test_personal_card_changes_require_confirmation_for_the_target_only(self):
+        cards = "/api/characters"
+        original = self.b.api(cards, {"name": "Original private card"})["card"]
+        preview = self.a.api(self.path)
+        self.assertEqual(preview["characterCards"], 1)
+        self.assertNotIn(original["id"], encode(preview))
+        self.assertNotIn(original["name"], encode(preview))
+
+        self.b.api(f"{cards}/{original['id']}/delete", {})
+        replacement = self.b.api(cards, {"name": "Replacement private card"})["card"]
+        self.site.expect_http(409, self.a.api, self.path, self.confirm(preview))
+        self.assertEqual(self.b.api(f"{cards}/{replacement['id']}")["card"], replacement)
+
+        updated_preview = self.a.api(self.path)
+        self.assertEqual(updated_preview["characterCards"], 1)
+        self.assertNotIn(replacement["id"], encode(updated_preview))
+        self.assertNotIn(replacement["name"], encode(updated_preview))
+        self.b.api(f"{cards}/{replacement['id']}", {"name": "Edited private card"})
+        self.site.expect_http(409, self.a.api, self.path, self.confirm(updated_preview))
+
+        current_preview = self.a.api(self.path)
+        survivor = self.a.api(cards, {"name": "Surviving card"})["card"]
+        result = self.a.api(self.path, self.confirm(current_preview))
+        self.assertEqual(result["counts"]["characterCards"], 1)
+        self.assertEqual(self.a.api(f"{cards}/{survivor['id']}")["card"], survivor)
+
     def test_local_preview_neither_creates_a_file_nor_upgrades_an_older_database(self):
         path = self.site.db.path.with_name("previous admin.sqlite3")
         args = ["--db", str(path), "delete", "Legacy", "--preview"]

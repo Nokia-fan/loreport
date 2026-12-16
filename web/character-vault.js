@@ -443,6 +443,7 @@ export function isConflictError(err) {
     "version_conflict",
     "created_card_deleted",
     "source_version_changed",
+    "import_context_changed",
     "existing_card_changed",
     "ruleset_mismatch",
     "seat_has_card",
@@ -616,6 +617,30 @@ export function resolvePendingCardTitle(req, cardNamesMap, seatNamesMap) {
   const seatName = seatNamesMap?.get?.(seatId);
   if (seatName) return seatName;
   return String(req.card || "角色卡");
+}
+
+// Keep the complete text of a player's superseded edits available for copying.
+// Pending summaries normally shorten long archive entries.
+export function replacedCardEdits(requests, seatId, describe) {
+  return (requests || [])
+    .filter((r) => r.seat === seatId && r.status === "cancelled" && r.reason === "card_replaced")
+    .reverse()
+    .map(({ change }) => {
+      if (change.kind === "archive" && !change.remove) {
+        return `【${change.key}】\n${change.value ?? ""}`;
+      }
+      if (change.kind === "appearance") return `【公开外貌】\n${change.value || ""}`;
+      if (change.kind === "archive_sync" || change.kind === "import") {
+        return [
+          ...Object.entries(change.core || {}).map(([key, value]) => `${key} = ${value}`),
+          ...Object.entries(change.archive || {}).map(([key, value]) => `【${key}】\n${value}`),
+        ].join("\n") || describe(change);
+      }
+      if (change.kind === "st_batch") {
+        return ".st " + change.entries.map((entry) => `${entry.key}${entry.value}`).join(" ");
+      }
+      return describe(change);
+    });
 }
 
 /**

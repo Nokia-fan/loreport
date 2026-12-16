@@ -97,6 +97,32 @@ function resolveDialogHost(explicitHost, fallbackContainer) {
   return document.body;
 }
 
+const vaultNavigationGuards = new Map();
+
+function trackVaultDialogNavigation(dialog, canLeave, shouldWarnBeforeUnload) {
+  const warnBeforeUnload = (event) => {
+    if (!dialog.open || !shouldWarnBeforeUnload()) return;
+    event.preventDefault();
+    event.returnValue = "";
+  };
+  vaultNavigationGuards.set(dialog, canLeave);
+  window.addEventListener("beforeunload", warnBeforeUnload);
+  dialog.addEventListener("close", () => {
+    vaultNavigationGuards.delete(dialog);
+    window.removeEventListener("beforeunload", warnBeforeUnload);
+  }, { once: true });
+}
+
+export function guardVaultHashNavigation(event) {
+  for (const [dialog, canLeave] of vaultNavigationGuards) {
+    if (dialog.open && dialog.isConnected && !canLeave()) {
+      history.pushState(null, "", event.oldURL);
+      return false;
+    }
+  }
+  return true;
+}
+
 function statusLabel(status) {
   return status === "ready" ? "就绪" : "草稿";
 }
@@ -172,6 +198,7 @@ export function mountPersonalCards(
   let loadError = "";
   let loadSeq = 0;
   let searchTimer = null;
+  let duplicateAttempt = null;
 
   const root = dom("div", {
     class: "vault-shell",
@@ -378,6 +405,7 @@ export function mountPersonalCards(
   }
 
   async function handleEditCard(cardSummary, triggerBtn) {
+    if (duplicateAttempt?.cardId !== cardSummary.id && !duplicateAttempt?.pending) duplicateAttempt = null;
     if (triggerBtn) triggerBtn.disabled = true;
     try {
       const res = await client.getCard(cardSummary.id, { signal });
@@ -392,18 +420,28 @@ export function mountPersonalCards(
   }
 
   async function handleDuplicateCard(cardSummary, triggerBtn) {
-    if (triggerBtn.disabled) return;
+    if (triggerBtn.disabled || duplicateAttempt?.pending) return;
+    if (duplicateAttempt?.cardId !== cardSummary.id) {
+      duplicateAttempt = { cardId: cardSummary.id, requestId: actionId(), pending: false };
+    }
+    const attempt = duplicateAttempt;
+    attempt.pending = true;
     triggerBtn.disabled = true;
-    const reqId = actionId();
     try {
-      const res = await client.duplicateCard(cardSummary.id, { requestId: reqId }, { signal });
+      const res = await client.duplicateCard(cardSummary.id, { requestId: attempt.requestId }, { signal });
       if (signal.aborted) return;
       const created = res?.card;
-      emitNotify(notify, `已复制角色卡「${created?.name || "未命名草稿"}」`, "success");
+      if (!created) throw new Error("未收到复制结果，请重试");
+      if (duplicateAttempt === attempt) duplicateAttempt = null;
+      emitNotify(notify, `已复制角色卡「${created.name || "未命名草稿"}」`, "success");
       await loadCards({ quiet: true });
     } catch (err) {
+      if (duplicateAttempt === attempt && err?.status >= 400 && err.status < 500) {
+        duplicateAttempt = null;
+      }
       handleError(err, "复制角色卡失败");
     } finally {
+      attempt.pending = false;
       if (triggerBtn.isConnected) triggerBtn.disabled = false;
     }
   }
@@ -425,6 +463,7 @@ export function mountPersonalCards(
         { signal },
       );
       if (signal.aborted) return;
+      if (duplicateAttempt?.cardId === cardSummary.id) duplicateAttempt = null;
       emitNotify(notify, `已删除角色卡「${displayName}」`, "info");
       await loadCards({ quiet: true });
     } catch (err) {
@@ -645,8 +684,9 @@ export function mountPersonalCards(
     };
 
     let dirty = false;
-    let saving = false;
-    let parsing = false;
+    let operation = "";
+    let appliedStText = "";
+    let appliedCardText = "";
     let createAttempt = null; // { sig, requestId }
 
     const dialog = dom("dialog", {
@@ -663,18 +703,55 @@ export function mountPersonalCards(
     );
     const dirtyTag = dom("span", { class: "vault-dirty-tag", hidden: true }, "未保存修改");
 
+    function hasUnappliedInput() {
+      const st = stInput.value.trim();
+      const text = textInput.value.trim();
+      return Boolean(
+        (st && st !== appliedStText) ||
+        (text && text !== appliedCardText) ||
+        addStatKeyInput.value || addStatValInput.value || addStatValInput.validity.badInput
+      );
+    }
+
+    function syncEditorStatus() {
+      const hasChanges = dirty || hasUnappliedInput();
+      dirtyTag.hidden = !hasChanges;
+      const progress = { save: "正在保存…", parse: "正在解析…", reload: "正在重新加载…" };
+      const savedStatus = isNew
+        ? "随时可先存为草稿，退出重登后可继续编辑。"
+        : `当前版本 v${version ?? 1}`;
+      footerStatus.textContent = progress[operation] || (hasChanges ? "有未保存修改" : savedStatus);
+    }
+
     function markDirty() {
       dirty = true;
-      dirtyTag.hidden = false;
-      footerStatus.textContent = "有未保存修改";
+      syncEditorStatus();
+    }
+
+    function setOperation(next) {
+      operation = next;
+      body.disabled = saveDraftBtn.disabled = saveReadyBtn.disabled = Boolean(next);
+      cancelBtn.disabled = closeBtn.disabled = next === "save";
+      syncEditorStatus();
+    }
+
+    function canLeave() {
+      return operation !== "save" &&
+        (!(dirty || hasUnappliedInput() || operation) ||
+          window.confirm("有尚未保存的角色卡修改，确定放弃并关闭吗？"));
     }
 
     function requestClose() {
-      if (saving) return;
-      if (dirty && !window.confirm("有尚未保存的角色卡修改，确定放弃并关闭吗？")) {
-        return;
-      }
-      dialog.close();
+      if (canLeave()) dialog.close();
+    }
+
+    function validateEditorInputs(container = body, ignoredInput = null) {
+      const invalid = [...container.querySelectorAll(".vault-core-num-input:invalid, .vault-archive-key-input:invalid")]
+        .find((input) => input !== ignoredInput);
+      if (!invalid) return true;
+      showEditorError(invalid.validationMessage);
+      invalid.focus();
+      return false;
     }
 
     const closeBtn = dom(
@@ -689,13 +766,7 @@ export function mountPersonalCards(
     );
 
     dialog.addEventListener("cancel", (event) => {
-      if (saving) {
-        event.preventDefault();
-        return;
-      }
-      if (dirty && !window.confirm("有尚未保存的角色卡修改，确定放弃并关闭吗？")) {
-        event.preventDefault();
-      }
+      if (!canLeave()) event.preventDefault();
     });
 
     const errorBox = dom("div", { class: "vault-banner vault-banner-error", role: "alert", hidden: true });
@@ -706,11 +777,11 @@ export function mountPersonalCards(
         class: "vault-btn vault-btn-soft vault-btn-sm",
         hidden: true,
         onClick: async () => {
-          if (!cardId) return;
-          conflictReloadBtn.disabled = true;
+          if (!cardId || operation) return;
+          setOperation("reload");
           try {
             const res = await client.getCard(cardId, { signal });
-            if (!res?.card) return;
+            if (!res?.card || signal.aborted || !dialog.open) return;
             const fresh = res.card;
             version = fresh.version;
             state = {
@@ -725,14 +796,19 @@ export function mountPersonalCards(
               rawText: String(fresh.rawText || ""),
             };
             dirty = false;
-            dirtyTag.hidden = true;
             clearEditorError();
             syncAllEditorControls();
             emitNotify(notify, "已重新载入最新角色卡版本", "info");
           } catch (err) {
+            if (signal.aborted || !dialog.open) return;
+            if (err?.status === 401) {
+              dialog.close();
+              onAuthInvalid?.(err);
+              return;
+            }
             showEditorError(err?.message || "重新加载失败");
           } finally {
-            conflictReloadBtn.disabled = false;
+            setOperation("");
           }
         },
       },
@@ -774,6 +850,10 @@ export function mountPersonalCards(
         class: "vault-select",
         "data-testid": "vault-ruleset-select",
         onChange: () => {
+          if (!validateEditorInputs(coreGrid)) {
+            rulesetSelect.value = state.ruleset;
+            return;
+          }
           const nextRs = normalizeCardRuleset(rulesetSelect.value);
           const prevRuleLower = state.rule.trim().toLowerCase();
           state.ruleset = nextRs;
@@ -811,6 +891,7 @@ export function mountPersonalCards(
     const suggestedAppBar = dom("div", { class: "vault-inline-confirm", hidden: true });
 
     function applyTemplate(mode) {
+      if (!validateEditorInputs()) return;
       const tpl = getCardTemplate(state.ruleset);
       if (mode === "replace") {
         state.core = { ...tpl.core };
@@ -897,6 +978,7 @@ export function mountPersonalCards(
       maxlength: "4000",
       "aria-label": ".st 批量录卡文本",
       "data-testid": "vault-st-input",
+      onInput: syncEditorStatus,
     });
     const stMergeSelect = dom(
       "select",
@@ -933,6 +1015,7 @@ export function mountPersonalCards(
       maxlength: String(VAULT_LIMITS.MAX_RAW_TEXT_LEN),
       "aria-label": "整段角色卡文本导入",
       "data-testid": "vault-text-input",
+      onInput: syncEditorStatus,
     });
     const textMergeSelect = dom(
       "select",
@@ -970,7 +1053,7 @@ export function mountPersonalCards(
     );
 
     async function runParse(mode) {
-      if (parsing) return;
+      if (operation || !validateEditorInputs()) return;
       const sourceText = (mode === "st" ? stInput.value : textInput.value).trim();
       if (!sourceText) {
         showEditorError(mode === "st" ? "请先输入 .st 录卡文本" : "请先粘贴角色卡文本");
@@ -978,8 +1061,7 @@ export function mountPersonalCards(
       }
       clearEditorError();
       suggestedAppBar.hidden = true;
-      parsing = true;
-      stParseBtn.disabled = textParseBtn.disabled = true;
+      setOperation("parse");
       try {
         const mergeMode = mode === "st" ? stMergeSelect.value : textMergeSelect.value;
         const res = await client.parseSource(
@@ -992,7 +1074,7 @@ export function mountPersonalCards(
           },
           { signal },
         );
-        if (signal.aborted) return;
+        if (signal.aborted || !dialog.open) return;
         const nextCore = res.mergedCore && typeof res.mergedCore === "object"
           ? clonePlainObject(res.mergedCore)
           : mergeMode === "replace"
@@ -1054,6 +1136,8 @@ export function mountPersonalCards(
             }
           }
         }
+        if (mode === "st") appliedStText = sourceText;
+        else appliedCardText = sourceText;
         markDirty();
         renderCoreSection();
         renderArchiveSection();
@@ -1072,6 +1156,7 @@ export function mountPersonalCards(
         parseNotice.textContent = parts.length ? parts.join("；") : "已完成解析。";
         parseNotice.hidden = false;
       } catch (err) {
+        if (signal.aborted || !dialog.open) return;
         if (err?.status === 401) {
           dialog.close();
           onAuthInvalid?.(err);
@@ -1079,8 +1164,7 @@ export function mountPersonalCards(
         }
         showEditorError(err?.message || "解析失败，请检查格式");
       } finally {
-        parsing = false;
-        stParseBtn.disabled = textParseBtn.disabled = false;
+        setOperation("");
       }
     }
 
@@ -1113,6 +1197,7 @@ export function mountPersonalCards(
       placeholder: "属性或技能名（如 HP / 侦查 / AC）",
       "aria-label": "新增数值名称",
       "data-testid": "vault-add-stat-key",
+      onInput: syncEditorStatus,
     });
     const addStatValInput = dom("input", {
       type: "number",
@@ -1120,9 +1205,11 @@ export function mountPersonalCards(
       placeholder: "整数值",
       "aria-label": "新增数值",
       "data-testid": "vault-add-stat-val",
+      onInput: syncEditorStatus,
     });
     const isAddKeyComposing = attachImeGuard(addStatKeyInput);
     const addCoreStat = () => {
+      if (!validateEditorInputs(coreGrid)) return;
       const k = addStatKeyInput.value.trim();
       const rawVal = addStatValInput.value.trim();
       if (!k) {
@@ -1192,34 +1279,23 @@ export function mountPersonalCards(
           "aria-label": `${k} 数值`,
           onInput: () => {
             const raw = valInput.value.trim();
-            if (!/^[+-]?\d+$/.test(raw)) return;
-            const parsed = Number.parseInt(raw, 10);
-            if (Math.abs(parsed) > VAULT_LIMITS.MAX_CORE_ABS) return;
+            const parsed = Number(raw);
+            let error = "";
+            if (!/^[+-]?\d+$/.test(raw)) error = `数值「${k}」必须为整数`;
+            else if (Math.abs(parsed) > VAULT_LIMITS.MAX_CORE_ABS) {
+              error = `数值绝对值不能超过 ${VAULT_LIMITS.MAX_CORE_ABS}`;
+            }
+            if (!error && !valInput.validity.valid) clearEditorError();
+            valInput.setCustomValidity(error);
+            markDirty();
+            if (error) return;
             state.core[k] = parsed;
             const nextDerived = getStatDerivedTag(state.ruleset, k, parsed);
             derivedEl.textContent = nextDerived;
             derivedEl.hidden = !nextDerived;
-            markDirty();
           },
           onChange: () => {
-            const raw = valInput.value.trim();
-            if (!/^[+-]?\d+$/.test(raw)) {
-              valInput.value = String(state.core[k]);
-              showEditorError(`数值「${k}」必须为整数`);
-              return;
-            }
-            const parsed = Number.parseInt(raw, 10);
-            if (Math.abs(parsed) > VAULT_LIMITS.MAX_CORE_ABS) {
-              valInput.value = String(state.core[k]);
-              showEditorError(`数值绝对值不能超过 ${VAULT_LIMITS.MAX_CORE_ABS}`);
-              return;
-            }
-            clearEditorError();
-            state.core[k] = parsed;
-            const nextDerived = getStatDerivedTag(state.ruleset, k, parsed);
-            derivedEl.textContent = nextDerived;
-            derivedEl.hidden = !nextDerived;
-            markDirty();
+            if (!valInput.validity.valid) showEditorError(valInput.validationMessage);
           },
         });
         const rmBtn = dom(
@@ -1230,6 +1306,8 @@ export function mountPersonalCards(
             "aria-label": `删除 ${k}`,
             title: `删除 ${k}`,
             onClick: () => {
+              if (!validateEditorInputs(coreGrid, valInput)) return;
+              if (!valInput.validity.valid) clearEditorError();
               delete state.core[k];
               markDirty();
               renderCoreSection();
@@ -1291,6 +1369,7 @@ export function mountPersonalCards(
     const archiveListHost = dom("div", { class: "vault-archive-list", "data-testid": "vault-archive-list" });
 
     function addArchiveSection(presetTitle = "") {
+      if (!validateEditorInputs(archiveListHost)) return;
       if (Object.keys(state.archive).length >= VAULT_LIMITS.MAX_ARCHIVE_ITEMS) {
         showEditorError(`档案栏目最多 ${VAULT_LIMITS.MAX_ARCHIVE_ITEMS} 个`);
         return;
@@ -1359,20 +1438,24 @@ export function mountPersonalCards(
           value: currentKey,
           maxlength: String(VAULT_LIMITS.MAX_ARCHIVE_KEY_LEN),
           "aria-label": "档案栏目名称",
-          onChange: () => {
+          onInput: () => {
             const nextKey = keyInput.value.trim();
-            if (!nextKey) {
-              keyInput.value = currentKey;
-              showEditorError("档案栏目名不能为空");
+            const error = !nextKey
+              ? "档案栏目名不能为空"
+              : nextKey !== currentKey && nextKey in state.archive
+                ? `已存在同名栏目「${nextKey}」`
+                : "";
+            if (!error && !keyInput.validity.valid) clearEditorError();
+            keyInput.setCustomValidity(error);
+            markDirty();
+          },
+          onChange: () => {
+            if (!keyInput.validity.valid) {
+              showEditorError(keyInput.validationMessage);
               return;
             }
+            const nextKey = keyInput.value.trim();
             if (nextKey === currentKey) return;
-            if (nextKey in state.archive) {
-              keyInput.value = currentKey;
-              showEditorError(`已存在同名栏目「${nextKey}」`);
-              return;
-            }
-            clearEditorError();
             const rebuilt = {};
             for (const [k, v] of Object.entries(state.archive)) {
               rebuilt[k === currentKey ? nextKey : k] = v;
@@ -1402,6 +1485,8 @@ export function mountPersonalCards(
             type: "button",
             class: "vault-btn vault-btn-ghost vault-btn-xs",
             onClick: () => {
+              if (!validateEditorInputs(archiveListHost, keyInput)) return;
+              if (!keyInput.validity.valid) clearEditorError();
               delete state.archive[currentKey];
               markDirty();
               renderArchiveSection();
@@ -1507,7 +1592,7 @@ export function mountPersonalCards(
     );
 
     async function submitCard(targetStatus) {
-      if (saving) return;
+      if (operation || !validateEditorInputs()) return;
       clearEditorError();
       const payload = {
         name: state.name.trim(),
@@ -1527,8 +1612,9 @@ export function mountPersonalCards(
         return;
       }
 
-      saving = true;
-      cancelBtn.disabled = saveDraftBtn.disabled = saveReadyBtn.disabled = closeBtn.disabled = true;
+      if (hasUnappliedInput() && !window.confirm("尚有未应用的导入文本或待添加数值，仍要保存并关闭吗？")) return;
+
+      setOperation("save");
       try {
         let saved;
         if (!cardId) {
@@ -1544,6 +1630,7 @@ export function mountPersonalCards(
           saved = res?.card;
         }
         if (signal.aborted) return;
+        if (!saved) throw new Error("未收到保存结果，请重试");
         dirty = false;
         dialog.close();
         emitNotify(
@@ -1566,16 +1653,13 @@ export function mountPersonalCards(
         if (conflict && !cardId) createAttempt = null;
         showEditorError(err?.message || "保存失败，请重试", { conflict });
       } finally {
-        saving = false;
-        if (dialog.isConnected) {
-          cancelBtn.disabled = saveDraftBtn.disabled = saveReadyBtn.disabled = closeBtn.disabled = false;
-        }
+        setOperation("");
       }
     }
 
     const body = dom(
-      "div",
-      { class: "vault-dialog-body" },
+      "fieldset",
+      { class: "vault-dialog-body vault-editor-fields", "aria-label": "角色卡编辑内容" },
       errorWrap,
       dom(
         "section",
@@ -1661,6 +1745,7 @@ export function mountPersonalCards(
       },
       { once: true },
     );
+    trackVaultDialogNavigation(dialog, canLeave, () => Boolean(dirty || hasUnappliedInput() || operation));
     dialog.showModal();
     setTimeout(() => nameInput.focus(), 20);
   }
@@ -1761,15 +1846,16 @@ export function openImportFromVaultDialog({
 
   const headingEl = dom("h2", { id: "vault-import-heading", class: "vault-dialog-title" }, "从个人卡库带入角色");
   const stepPill = dom("span", { class: "vault-step-pill" }, "第 1 / 2 步：选择角色卡");
+  const requestClose = () => {
+    if (!submitting) dialog.close();
+  };
   const closeBtn = dom(
     "button",
     {
       type: "button",
       class: "vault-icon-close",
       "aria-label": "关闭带入弹窗",
-      onClick: () => {
-        if (!submitting) dialog.close();
-      },
+      onClick: requestClose,
     },
     "✕",
   );
@@ -1949,6 +2035,7 @@ export function openImportFromVaultDialog({
   }
 
   function renderStepPick() {
+    if (submitting) return;
     step = "pick";
     stepPill.textContent = "第 1 / 2 步：选择角色卡";
     const contextBar = dom(
@@ -2003,6 +2090,7 @@ export function openImportFromVaultDialog({
   }
 
   async function loadPreview({ keepError = false } = {}) {
+    if (submitting) return;
     const seq = ++previewSeq;
     previewLoading = true;
     if (!keepError) previewError = "";
@@ -2042,6 +2130,8 @@ export function openImportFromVaultDialog({
       seat: previewData.seat?.id || selectedSeatId,
       replace: Boolean(previewData.existingCard && ackReplace),
       expectedSourceVersion: previewData.source?.version,
+      expectedRoomRuleset: previewData.room?.ruleset,
+      expectedRequiresApproval: previewData.requiresApproval,
       allowRulesetMismatch: Boolean(previewData.rulesetCheck?.requiresAck ? ackRuleset : false),
     };
     if (appliedOverrideName) {
@@ -2440,7 +2530,8 @@ export function openImportFromVaultDialog({
             `当前席位卡含 ${Number(ec.coreCount || 0)} 项数值、${Number(ec.archiveCount || 0)} 个档案栏目` +
               (statusCount || sharedCount
                 ? `；覆盖生效后将清空旧卡的 ${statusCount} 项状态与 ${sharedCount} 项栏目分享授权，防止旧团隐私错配。`
-                : "；覆盖操作默认禁用，须明确勾选下方确认后方可提交。"),
+                : "；覆盖操作默认禁用，须明确勾选下方确认后方可提交。") +
+              "覆盖生效后，原卡的待审修改会失效，仍可查看记录。",
           ),
           renderDiffSummary(ec),
           ackReplaceCheck
@@ -2556,7 +2647,7 @@ export function openImportFromVaultDialog({
         type: "button",
         class: "vault-btn vault-btn-ghost",
         disabled: submitting,
-        onClick: () => dialog.close(),
+        onClick: requestClose,
       },
       "取消",
     );
@@ -2574,7 +2665,7 @@ export function openImportFromVaultDialog({
         type: "button",
         class: `vault-btn ${p.existingCard ? "vault-btn-danger" : "vault-btn-primary"}`,
         "data-testid": "vault-import-submit-btn",
-        onClick: () => void runImportSubmit(submitBtn),
+        onClick: () => void runImportSubmit(),
       },
       submitting ? "正在提交…" : submitLabel,
     );
@@ -2601,7 +2692,7 @@ export function openImportFromVaultDialog({
     footerRight.replaceChildren(cancelBtn, submitBtn);
   }
 
-  async function runImportSubmit(submitBtn) {
+  async function runImportSubmit() {
     if (!isSubmitReady()) return;
     const payload = buildImportPayload();
     if (!payload) return;
@@ -2613,9 +2704,8 @@ export function openImportFromVaultDialog({
 
     submitting = true;
     previewError = "";
-    submitBtn.disabled = true;
-    submitBtn.textContent = "正在提交…";
     closeBtn.disabled = true;
+    renderStepPreview();
 
     try {
       const res = await act("game.card_import", payload, submitAttempt.clientId);
@@ -2644,7 +2734,9 @@ export function openImportFromVaultDialog({
         const conflictHint =
           conflictCode === "source_version_changed"
             ? "个人卡库中的原卡刚刚被修改，已自动刷新最新预览，请重新核对。"
-            : conflictCode === "existing_card_changed"
+            : conflictCode === "import_context_changed"
+              ? "战役规则或审核设置已变化，已自动刷新预览，请重新核对。"
+              : conflictCode === "existing_card_changed"
               ? "目标席位的角色卡刚刚发生变化，已自动刷新差异预览，请重新确认。"
               : conflictCode === "seat_has_card"
                 ? "目标席位已有角色卡，已刷新差异预览，请核对并确认是否覆盖。"
@@ -2676,6 +2768,7 @@ export function openImportFromVaultDialog({
   );
 
   renderStepPick();
+  trackVaultDialogNavigation(dialog, () => !submitting, () => submitting);
   dialog.showModal();
   void loadCardList();
 

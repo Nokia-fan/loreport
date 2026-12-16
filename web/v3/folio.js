@@ -1,6 +1,7 @@
 import { api } from "/v2/js/api.js";
 import { createUiSwitcher, handleUiQueryOverride, parseRoomIdFromLocation } from "/v2/js/contract.js";
 import { closeModal } from "/v2/js/dom.js";
+import { guardVaultHashNavigation } from "/character-vault-ui.js";
 import { el, glyph, action, field, sheet, handleForm, toast } from "./ui.js";
 import { playCase } from "./case.js";
 import { welcome } from "./welcome.js";
@@ -269,7 +270,9 @@ if (!handleUiQueryOverride("v3")) {
     e.preventDefault();
     page.focus();
   };
-  window.addEventListener("hashchange", () => show());
+  window.addEventListener("hashchange", (event) => {
+    if (guardVaultHashNavigation(event)) void show();
+  });
   window.addEventListener("pagehide", () => {
     navigation++;
     cleanup?.();
