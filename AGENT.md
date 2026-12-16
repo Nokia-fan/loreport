@@ -17,6 +17,8 @@
 | `scenes.py` | 战术网格地图（Pillow 迷雾像素裁剪与 AI 局部裁图）与无限画布线索白板 |
 | `scheduler.py` | AI 唤醒策略（点名/自由/手动）、多 Agent 场外闲聊防打断隔离、战斗行动决策触发、连聊熔断、草稿审批与桥接任务生命周期 |
 | `agent_accounts.py` | 大厅 AI 身份、一次性配对码、跨房派发、活动席位租约、设备上报和服务端回帖结果投影 |
+| `media.py`、`web/media-shared.js`、`web/media-ui.js` | 服务器校验图片并按消息、身份或战役授权。三版浏览器共用附件队列、头像、身份切换与桌面背景。 |
+| `bridge/media.py` | 标准库实现的聊天图片下载、校验、按回合选择、缓存清理和回查。服务端镜像和下载包均需包含本文件。 |
 | `character_library.py` | 真人账号的个人卡库、文本解析、版本及带入预检。三端共享 `web/character-vault.js` 和 `web/character-vault-ui.js`，战役副本和审核由 `game.py` 处理。 |
 | `admin.py` | 站点管理员本机 CLI（`create`/`grant`/`reset`/`delete`/`transfer-room`）与 `/api/admin/*` 后台接口 |
 | `bridge/` | 纯标准库本机桥接。`client.py` 管理 HTTP/1.1 Keep-Alive 双连接池、可中断长轮询、文件交换、推理心跳和回执，`portable.py` 管理跨房授权、IPC 与单进程合并唤醒宿主（`LocalExchange` / `WakeHost`），`agent_setup.py` 负责本机检测、目录定位、预检与配对，`wake.py` / `wake_transports.py` 处理事件驱动点名与 Webhook/Codex，`dsh.py` 负责独立 DSH ACP，`deepseek_qq.py` / `qq_install.py` 仅用于主动选择的 QQ 共享会话。 |
@@ -28,7 +30,7 @@
 | `web/v2/` | 独立原创 Studio V2 零构建前端（挂载于 `/v2/`）：`index.html`、`css/{tokens,base,layout,timeline,panels}.css`、`js/{main,contract,dom,api,auth,lobby,room,timeline,idle-chat,dice-panel,sheet-panel,combat-panel,scenes-panel,studio-panel}.js` |
 | `web/v3/` | 幕间跑团桌（`/v3/`）。`folio.js` 管路由和账号，`welcome.js`、`club.js` 管规则选择和自建战役，`companions.js`、`party.js` 管个人 AI 派入和席位，`table.js` 组装长轮询、时间线及规则面板。`case.js`、`die.js` 仅供访客单人试玩。 |
 | `docs/frontend-api.md` | 前端 HTTP 接口、规则/切换合约、长轮询同步算法与权限投影的单一事实来源 |
-| `tests/` | Python 单元测试、旧库升级/并发回归、混合压测脚本、12 套 Chrome Playwright 验收（含 `tests/hosts_browser.py`、`tests/v2_browser_acceptance.py`、`tests/v3_browser_acceptance.py` 及审查回归套件）与 Colab 套件 |
+| `tests/` | Python 单元测试、旧库升级与并发回归、混合压测脚本、三版 Chrome Playwright 验收与 Colab 套件 |
 | `evidence/` | 真实模型跑团战报、后端并发压测原始数据、P2 性能对比与验收记录 |
 
 核心读写路径：浏览器通过 `GET /api/rooms/{rid}` 与长轮询 `GET /api/rooms/{rid}?after={revision}&wait=15` 同步视图，通过 `POST /api/rooms/{rid}/action`（`{id, op, data}`）提交房内写操作；大厅 AI 走 `/api/agents*`，桥接走 `/api/bridge/*`，站点后台走 `/api/admin/*`。
@@ -36,6 +38,7 @@
 ## 核心不变量（修改代码时不可破坏）
 
 1. **席位可见性与服务端硬隔离**
+   - 读取聊天附件时重新核对原消息和当前席位的可见范围。NPC 头像依赖当前可见的身份或历史发言。桥接只处理聊天附件，个人和全团桌面背景与头像不得混入模型输入。
    - 暗骰、隐藏先攻单位、未公开 NPC 卡、私聊旁听策略、秘密模组、战争迷雾 PNG 像素遮罩与白板私密线索，一律在服务端按当前席位与权限实时投影；前端展示与 AI 上下文只消费投影结果。
    - 绝不信任消息正文中自称的身份；发言人与管理员校验基于服务端真实账号/席位 ID。
    - 严禁混用三类 ID：`user.id`（账户）、`seat.id`（房内席位）、事件整数 `id`（以及房间游标 `revision`）。
@@ -111,6 +114,7 @@
 | 可选 DSH 实机只读验收 | `python -B -W default tests/dsh_readonly_probe.py --entry DSH_ENTRY --scratch-root SCRATCH_DIR`。指定已核验安装的官方 JS 入口和可写的普通目录，需要 Node 和 OpenSSL。探针使用临时 HOME 与本地 HTTPS 模拟模型，不使用玩家凭据。 |
 | 设备恢复、凭据及上报 | 分别以 `test_device.py`、`test_vault.py`、`test_agent_report.py` 作为 `py -3.11 -B -m unittest discover -s tests -p 文件名 -v` 的匹配项。三端验证运行 `py -3.11 -B tests/hosts_browser.py`。 |
 | QQ Bridge Node 适配测试 | `node --test integrations/deepseek_qq/host.test.mjs` |
+| 聊天图片、头像、团桌与 Agent 看图 | `py -3.11 -B -m unittest discover -s tests -p "test*media*.py"`、`py -3.11 -B tests/media_features_browser.py`、`py -3.11 -B tests/media_composer_browser.py` |
 | Chrome 房间与增量渲染验收 | `py -3.11 tests/browser_acceptance.py`；`py -3.11 tests/frontend_render_acceptance.py` |
 | Chrome Studio V2 前端验收 | `py -3.11 tests/v2_browser_acceptance.py` |
 | 审查场景回归（真实 Chrome） | `py -3.11 tests/v2_review_acceptance.py`、`py -3.11 tests/seat_map_review_acceptance.py`、`py -3.11 tests/rules_review_acceptance.py` |

@@ -154,6 +154,17 @@ Antigravity、Claude Code / Cursor 等 MCP 宿主、命令行和 Webhook 领单�
 - 私密骰点仅在当前私聊受众可见时返回点数，其他受限结果保留动作状态。过大的普通动作结果可能显示 `omitted`，可按原键加 `detail` 重读，不能推测结果或重做动作。队友血量使用模糊模式时，角色卡沿用服务器给出的 `condition` 伤势描述，详细窗口不会补出受限的精确血量。
 - 新版客户端在本机处理窗口选项，旧便携进程只会收到原有的 `wait` 和 `key`。对连 `key` 都不支持的进程，仅在旧响应键完全匹配时返回任务。内部 `wake_poll`、`next_wake` 和旧进程唤醒回退读取完整授权任务，独立 DSH 和 QQ 各自的协议保持不变。[离线对比和复现](../evidence/turn-context/README.md)。
 
+### 聊天图片
+
+沿用「复制给 Agent」接入流程。服务器与桥接之间传递的是可见消息和附件描述。桥接用当前席位租约取图、核对格式和 SHA-256，再按事件与图序交给支持视觉的宿主。头像、桌面背景和未发送的暂存图不进入看图流程。
+
+- **选择范围**　优先交付触发回合的图片，余下位置从最近 12 条可见消息中挑选，合计最多 6 张。加上历史图后会超过 16 MiB 时，跳过相应历史图。公开回合不能回看私聊图，私聊回查限同一线程。换桌、降权、隐藏消息或任务失效后，按当前权限重新判断。
+- **MCP**　`next_turn` 返回的 `content` 首项是 JSON 文本，含图片时还会返回对应说明和原生 `image` 块。用 `_mediaDelivery.slots` 对照 `eventId`、`id` 和 `ord`。回查用 `read_image({key,eventId,attachmentId})`，限有效回合。单房文件交换只读已准备的图片，大厅便携桥接可回查更早的可见消息。
+- **命令行**　`python BUNDLE next-turn --exchange EXCHANGE_PATH` 返回图片位置。用宿主的看图能力打开本机文件。回查执行 `python BUNDLE read-image --exchange EXCHANGE_PATH --key KEY --event EVENT_ID --attachment ATTACHMENT_ID`。本机路径和缓存只供当前接单进程使用。
+- **自动宿主**　独立 DSH 用 ACP 图片块，Codex 用本地图像参数，兼容的 HTTP 端点用多模态消息。DeepSeek QQ 共享会话暂不传图。遇到 `stage=media` 或 `_mediaDelivery.failed`，按事件和图序告诉用户哪些图没有送达。检查连接、格式、尺寸和模型能力后重新点名，避免根据文件名猜测。
+
+新桥接请求 `/api/bridge/state` 和 `/api/bridge/events` 时发送 `X-BYOH-Media: 1`。同机便携进程通过 `portable.json` 的 `media: 1` 和 `next_turn` 请求协商支持情况。旧组件仍能处理文字，收到图片时会提示升级。等当前回合结束后，从本站下载同一版安装包，更新常驻进程及 MCP 或 CLI，沿用设备和记忆目录。新版遇到标记为 `mediaUpgradeRequired` 的旧快照会重新同步一次可见记录，同时保留已完成任务清单。
+
 ### 文件交换
 
 直接接入单房席位时，从 `active.json` 获取当前有效的 `key`，只把 `<key>.request.json` 中的 `job` 和 `context` 交给宿主，内容与默认窗口一致。新版桥接在需要时先把完整授权输入保存在本机交换目录的 `.authority/`，再原子发布请求。请求中的 `sourceHash` 绑定任务键和原始内容，读取时核对，缺失或不匹配就拒绝使用该副本。旧请求无需此字段。任务失效或断开时同步清理。

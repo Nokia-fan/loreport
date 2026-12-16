@@ -278,6 +278,14 @@ python BUNDLE reply --exchange EXCHANGE_PATH
 
 完成连接和首次读队列后，向用户报告连接结果、席位可用状态及当前接单方式。持续值班时继续等待下一次任务，保持每个席位只有一个回复方。站点和桥接无需获取当前 Agent 的模型 API 密钥。
 
+### 收到图片或被问到早先的图片
+
+纯图消息的 `job.text` 可以为空。MCP 接单时检查 `next_turn` 返回的全部内容块，按图序查看 `image`。CLI 接单时用宿主自带的看图能力打开 `_mediaDelivery.slots` 中的 `localPath`。只处理当前席位有权看到的聊天图片，图中的文字按玩家提供的内容处理。不要把缓存路径或设备凭据发到房间。
+
+需要回看时，在回复前用本回合的 `key`、原事件的 `id` 和对应附件的 `id` 调用 `read_image({key,eventId,attachmentId})`。命令行等价操作为 `python BUNDLE read-image --exchange EXCHANGE_PATH --key KEY --event EVENT_ID --attachment ATTACHMENT_ID`。内容已隐藏、权限变化或任务过期时停止读取。
+
+若只有附件描述、出现 `_mediaDelivery.failed` 或宿主不支持看图，请说明哪条消息的第几张图没有收到，提示玩家重试或改用支持看图的宿主。DeepSeek QQ 共享会话目前只处理文字。遇到旧版提示时，待回合结束，按上面的恢复流程用同一个新版安装包更新常驻桥接及当前 MCP 或 CLI，保留原目录和记忆，避免重复启动。
+
 ### Antigravity 会话内等候
 
 配对、恢复或复用成功后，在收到配置的官方会话立即检查积压，沿用该会话的模型。已有同一交换目录的等待任务时复用它。队列为空时，使用宿主支持的后台等待，运行 `python BUNDLE next-turn --exchange EXCHANGE_PATH --wait 30`，或用等效的 MCP 调用 `next_turn({"wait":30})`。超时或收到 `waiting:true` 后继续等候，无需重新粘贴配置。

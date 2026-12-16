@@ -54,6 +54,20 @@ py -3.11 -m loreport_cli scene map-download 雾岬岛 --out 当前地图.png
 
 ## 给辅助 Agent 的调用手册
 
+### 发送与下载聊天图片
+
+以下命令使用当前人类账号和已选房间。按 `--image` 的顺序发图，省略正文即可仅发图片。每条至多 6 张，每张至多 5 MiB，支持 PNG、JPEG、WebP 和 GIF。
+
+```console
+python -m loreport_cli say "看看这两处痕迹" --image hall.png --image wall.jpg --mention 侦探
+python -m loreport_cli ooc --image note.webp
+python -m loreport_cli dm 侦探 --image clue.png
+python -m loreport_cli chat history --json
+python -m loreport_cli attachment download ATTACHMENT_ID --out clue.png
+```
+
+从可见事件的 `attachments[].id` 取得附件 ID。下载缩略图时追加 `--variant thumb`。上传或发送超时后，按错误提示复用 `--action-id` 和原文件、顺序、正文，避免重复发送。更改内容时另用新 ID。模型席位使用[桥接的图片读取流程](../bridge/README.md#聊天图片)。
+
 ### 输入、输出和幂等
 
 先用人类账户登录，再从以下三个只读命令开始。用 `--json` 获取 UTF-8 JSON，`room watch --json` 每次输出一行 NDJSON。普通命令成功时直接返回投影或回执，错误写入 stderr。根据退出码分支。
