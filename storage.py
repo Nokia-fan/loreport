@@ -38,7 +38,7 @@ DEFAULT_SITE_NAME = "幕间"
 ACTIVE_ACCOUNT = "disabled=0 AND reset_required=0"
 BUSY_TIMEOUT = 12
 READ_POOL_SIZE = 16
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 _SECTION_BITS = {"game": 1, "scenes": 2, "modules": 4}
 _MISSING = object()
 _LOG = logging.getLogger(__name__)
@@ -301,78 +301,81 @@ class Database:
             version = con.execute("PRAGMA user_version").fetchone()[0]
             if version == SCHEMA_VERSION:
                 return
-            if version != 0:
+            if not 0 <= version < SCHEMA_VERSION:
                 raise RuntimeError(f"unsupported storage schema version: {version}")
-            schema = """
-            CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, name TEXT UNIQUE COLLATE NOCASE, salt BLOB, password BLOB);
-            CREATE TABLE IF NOT EXISTS sessions(key TEXT PRIMARY KEY,user TEXT,expires INTEGER);
-            CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY,invite TEXT UNIQUE,revision INTEGER,updated INTEGER,body TEXT);
-            CREATE TABLE IF NOT EXISTS members(room TEXT,user TEXT,seat TEXT,PRIMARY KEY(room,user));
-            CREATE INDEX IF NOT EXISTS members_user ON members(user);
-            CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,room TEXT,body TEXT);
-            CREATE INDEX IF NOT EXISTS events_room ON events(room,id);
-            CREATE TABLE IF NOT EXISTS corrections(event INTEGER,version INTEGER,body TEXT,PRIMARY KEY(event,version));
-            CREATE TABLE IF NOT EXISTS keys(key TEXT PRIMARY KEY, room TEXT, seat TEXT, type TEXT, expires INTEGER);
-            CREATE INDEX IF NOT EXISTS keys_seat ON keys(room,seat,type);
-            CREATE TABLE IF NOT EXISTS agent_accounts(
-                id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL, persona TEXT NOT NULL,
-                active_room TEXT, generation INTEGER NOT NULL DEFAULT 0, token_hash TEXT UNIQUE
-            );
-            CREATE INDEX IF NOT EXISTS agent_accounts_owner ON agent_accounts(owner);
-            CREATE INDEX IF NOT EXISTS agent_accounts_room ON agent_accounts(active_room);
-            CREATE TABLE IF NOT EXISTS agent_seats(
-                agent TEXT NOT NULL, room TEXT NOT NULL, seat TEXT NOT NULL,
-                PRIMARY KEY(agent,room), UNIQUE(room,seat)
-            );
-            CREATE TABLE IF NOT EXISTS agent_creations(
-                owner TEXT NOT NULL, request_id TEXT NOT NULL, signature TEXT NOT NULL, agent TEXT NOT NULL,
-                PRIMARY KEY(owner,request_id)
-            );
-            CREATE TABLE IF NOT EXISTS agent_pairs(
-                agent TEXT NOT NULL, request_id TEXT NOT NULL, code_hash TEXT UNIQUE, expires INTEGER NOT NULL,
-                PRIMARY KEY(agent,request_id)
-            );
-            CREATE TABLE IF NOT EXISTS audio_assets(room TEXT,key TEXT,mime TEXT,body BLOB, PRIMARY KEY(room,key));
-            CREATE TABLE IF NOT EXISTS map_assets(room TEXT,key TEXT,body BLOB, PRIMARY KEY(room,key));
-            CREATE TABLE IF NOT EXISTS receipts(room TEXT,seat TEXT,client_id TEXT,signature TEXT,result TEXT,
-                PRIMARY KEY(room,seat,client_id));
-            CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user);
-            CREATE TABLE IF NOT EXISTS platform_settings(
-                id INTEGER PRIMARY KEY CHECK(id=1),
-                site_name TEXT NOT NULL,
-                registrations_open INTEGER NOT NULL CHECK(registrations_open IN (0,1))
-            );
-            CREATE TABLE IF NOT EXISTS site_archives(room TEXT PRIMARY KEY);
-            CREATE TABLE IF NOT EXISTS admin_audit(
-                id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL,
-                actor_id TEXT, actor TEXT NOT NULL, action TEXT NOT NULL,
-                target_type TEXT NOT NULL, target_id TEXT NOT NULL, details TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS password_resets(
-                user_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE,
-                expires INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS admin_issuances(
-                actor_id TEXT NOT NULL, request_id TEXT NOT NULL, signature TEXT NOT NULL,
-                PRIMARY KEY(actor_id,request_id)
-            );
-            """
-            for statement in schema.strip().rstrip(";").split(";"):
-                con.execute(statement)
-            columns = {c["name"] for c in con.execute("PRAGMA table_info(users)")}
-            definitions = {
-                "site_role": "TEXT NOT NULL DEFAULT 'member' CHECK(site_role IN ('member','admin'))",
-                "disabled": "INTEGER NOT NULL DEFAULT 0 CHECK(disabled IN (0,1))",
-                "reset_required": "INTEGER NOT NULL DEFAULT 0 CHECK(reset_required IN (0,1))",
-            }
-            for name, definition in definitions.items():
-                if name not in columns:
-                    con.execute(f"ALTER TABLE users ADD COLUMN {name} {definition}")
-            con.execute(
-                "INSERT OR IGNORE INTO platform_settings VALUES(1,?,1)",
-                (DEFAULT_SITE_NAME,),
-            )
-            _migrate_rooms(con)
+            if version == 0:
+                schema = """
+                CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, name TEXT UNIQUE COLLATE NOCASE, salt BLOB, password BLOB);
+                CREATE TABLE IF NOT EXISTS sessions(key TEXT PRIMARY KEY,user TEXT,expires INTEGER);
+                CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY,invite TEXT UNIQUE,revision INTEGER,updated INTEGER,body TEXT);
+                CREATE TABLE IF NOT EXISTS members(room TEXT,user TEXT,seat TEXT,PRIMARY KEY(room,user));
+                CREATE INDEX IF NOT EXISTS members_user ON members(user);
+                CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,room TEXT,body TEXT);
+                CREATE INDEX IF NOT EXISTS events_room ON events(room,id);
+                CREATE TABLE IF NOT EXISTS corrections(event INTEGER,version INTEGER,body TEXT,PRIMARY KEY(event,version));
+                CREATE TABLE IF NOT EXISTS keys(key TEXT PRIMARY KEY, room TEXT, seat TEXT, type TEXT, expires INTEGER);
+                CREATE INDEX IF NOT EXISTS keys_seat ON keys(room,seat,type);
+                CREATE TABLE IF NOT EXISTS agent_accounts(
+                    id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL, persona TEXT NOT NULL,
+                    active_room TEXT, generation INTEGER NOT NULL DEFAULT 0, token_hash TEXT UNIQUE
+                );
+                CREATE INDEX IF NOT EXISTS agent_accounts_owner ON agent_accounts(owner);
+                CREATE INDEX IF NOT EXISTS agent_accounts_room ON agent_accounts(active_room);
+                CREATE TABLE IF NOT EXISTS agent_seats(
+                    agent TEXT NOT NULL, room TEXT NOT NULL, seat TEXT NOT NULL,
+                    PRIMARY KEY(agent,room), UNIQUE(room,seat)
+                );
+                CREATE TABLE IF NOT EXISTS agent_creations(
+                    owner TEXT NOT NULL, request_id TEXT NOT NULL, signature TEXT NOT NULL, agent TEXT NOT NULL,
+                    PRIMARY KEY(owner,request_id)
+                );
+                CREATE TABLE IF NOT EXISTS agent_pairs(
+                    agent TEXT NOT NULL, request_id TEXT NOT NULL, code_hash TEXT UNIQUE, expires INTEGER NOT NULL,
+                    PRIMARY KEY(agent,request_id)
+                );
+                CREATE TABLE IF NOT EXISTS audio_assets(room TEXT,key TEXT,mime TEXT,body BLOB, PRIMARY KEY(room,key));
+                CREATE TABLE IF NOT EXISTS map_assets(room TEXT,key TEXT,body BLOB, PRIMARY KEY(room,key));
+                CREATE TABLE IF NOT EXISTS receipts(room TEXT,seat TEXT,client_id TEXT,signature TEXT,result TEXT,
+                    PRIMARY KEY(room,seat,client_id));
+                CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user);
+                CREATE TABLE IF NOT EXISTS platform_settings(
+                    id INTEGER PRIMARY KEY CHECK(id=1),
+                    site_name TEXT NOT NULL,
+                    registrations_open INTEGER NOT NULL CHECK(registrations_open IN (0,1))
+                );
+                CREATE TABLE IF NOT EXISTS site_archives(room TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS admin_audit(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL,
+                    actor_id TEXT, actor TEXT NOT NULL, action TEXT NOT NULL,
+                    target_type TEXT NOT NULL, target_id TEXT NOT NULL, details TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS password_resets(
+                    user_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE,
+                    expires INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS admin_issuances(
+                    actor_id TEXT NOT NULL, request_id TEXT NOT NULL, signature TEXT NOT NULL,
+                    PRIMARY KEY(actor_id,request_id)
+                );
+                """
+                for statement in schema.strip().rstrip(";").split(";"):
+                    con.execute(statement)
+                columns = {c["name"] for c in con.execute("PRAGMA table_info(users)")}
+                definitions = {
+                    "site_role": "TEXT NOT NULL DEFAULT 'member' CHECK(site_role IN ('member','admin'))",
+                    "disabled": "INTEGER NOT NULL DEFAULT 0 CHECK(disabled IN (0,1))",
+                    "reset_required": "INTEGER NOT NULL DEFAULT 0 CHECK(reset_required IN (0,1))",
+                }
+                for name, definition in definitions.items():
+                    if name not in columns:
+                        con.execute(f"ALTER TABLE users ADD COLUMN {name} {definition}")
+                con.execute(
+                    "INSERT OR IGNORE INTO platform_settings VALUES(1,?,1)",
+                    (DEFAULT_SITE_NAME,),
+                )
+                _migrate_rooms(con)
+            if version < 2:
+                _migrate_v2(con)
             con.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     def _enable_wal(self):
@@ -718,6 +721,41 @@ def _migrate_rooms(con):
     con.execute("ALTER TABLE events ADD COLUMN revision INTEGER")
     con.execute("UPDATE events SET revision=json_extract(body,'$.revision')")
     con.execute("CREATE INDEX events_revision ON events(room,revision,id)")
+
+
+def _migrate_v2(con):
+    """Add owner-scoped personal character library tables."""
+    con.execute(
+        """CREATE TABLE IF NOT EXISTS character_cards(
+             id TEXT PRIMARY KEY,
+             owner TEXT NOT NULL,
+             name TEXT NOT NULL DEFAULT '',
+             ruleset TEXT NOT NULL DEFAULT 'custom' CHECK(ruleset IN ('coc','dnd','custom')),
+             rule TEXT NOT NULL DEFAULT '',
+             status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft','ready')),
+             appearance TEXT NOT NULL DEFAULT '',
+             core TEXT NOT NULL DEFAULT '{}',
+             archive TEXT NOT NULL DEFAULT '{}',
+             resource_keys TEXT NOT NULL DEFAULT '{}',
+             raw_text TEXT NOT NULL DEFAULT '',
+             version INTEGER NOT NULL DEFAULT 1,
+             created_at INTEGER NOT NULL,
+             updated_at INTEGER NOT NULL
+           )"""
+    )
+    con.execute(
+        """CREATE INDEX IF NOT EXISTS character_cards_owner_updated
+           ON character_cards(owner,updated_at DESC,id)"""
+    )
+    con.execute(
+        """CREATE TABLE IF NOT EXISTS character_card_creations(
+             owner TEXT NOT NULL,
+             request_id TEXT NOT NULL,
+             signature TEXT NOT NULL,
+             card_id TEXT NOT NULL,
+             PRIMARY KEY(owner,request_id)
+           )"""
+    )
 
 
 def _section_mask(room):

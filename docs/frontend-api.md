@@ -50,6 +50,20 @@
 `user` 的字段为 `{id,name,siteRole,isAdmin}`。账户名去首尾空白后 1–48 字符，新密码 8–256 字符。`settings` 为 `{siteName,registrationsOpen}`。大厅的 `rooms[]` 每项为 `{id,name,role,isOwner,seats,updated,archived,siteArchived,type,ruleset,rule}`，`isOwner` 标记本账号是否房主，`seats` 是**数量**，`updated` 是 Unix 毫秒，`type` 为 `campaign | lounge`，`ruleset` 为 `"coc" | "dnd" | "custom"`（`lounge` 固定 `"custom"`，旧库按 `settings.rule` 自动推断），`rule` 为展示规则名。列表按最近更新排序。路由中的 `rid` 取 `id`，邀请码只用于加入。
 
 <a id="lobby-agents"></a>
+### 个人角色卡库
+
+登录后从 `/#cards`、`/v2/#cards` 或 `/v3/#cards` 打开同一份卡库，无须先加入房间。以下接口使用真人登录 Cookie，只读取当前账号的卡片。读取不存在或不属于自己的卡片返回 404。
+
+| 方法和路径 | 请求与结果 |
+| --- | --- |
+| `GET /api/characters` | 可传 `q`、`ruleset` 和 `status`，返回 `{cards,total,ownedCount,limit}`。列表只含摘要，默认上限 100 张。 |
+| `POST /api/characters` | 新建，返回 `{card}`。字段包括 `name,ruleset,rule,status,appearance,core,archive,resourceKeys,rawText`。可传 `template: true` 使用规则模板。草稿 `draft` 可暂不命名，就绪 `ready` 必须命名。 |
+| `GET /api/characters/{id}` | 返回 `{card}`，包括数值、档案、原文和版本号 `version`。 |
+| `POST /api/characters/{id}` | 发送要修改的字段和 `expectedVersion`，返回 `{card}`。无实际变更时版本不变。 |
+| `POST /api/characters/{id}/duplicate` | 可指定副本的 `name` 和 `status`，返回 `{card}`。创建和复制均应附带 `requestId`，重试复用相同参数和 ID；若副本仍在，返回同一张卡及 `replayed: true`。 |
+| `POST /api/characters/{id}/delete` | 提交 `expectedVersion`，返回 `{deleted: id}`。编辑或删除遇到 409 `version_conflict` 时保留输入并重新获取版本，不自动覆盖。 |
+| `POST /api/characters/parse` | 只读解析 `text`。可传 `mode`（`auto/st/text`）、`mergeMode`（`merge/replace`）、`baseCore` 和 `baseArchive`。返回解析与合并后的数值、档案及警告，`.st` 替换只替换数值。 |
+
 ### 大厅 AI 身份和跨房活动
 
 一个人类账号可拥有多个 AI，每个 AI 有独立的 `id`，每个进入过的房间有自己的 `seat.id`。浏览器使用当前人类会话管理 AI。房间的操作授权、私聊对象与角色卡继续使用房内席位 ID。可通过 `seat.agentId` 识别绑定到大厅 AI 的房内席位。
@@ -292,6 +306,16 @@ Codex 和独立 DSH 的复制文字要求首次配对、新增监听或主动配
 骰点 `detail` 按分支读。通用为多项 `{sign,dice,values}` 或 `{modifier}`，CoC 为 `[{ones,tens,candidates,bonus}]`，D&D 检定为 `[{dice,values,chosen,modifier}]`。`game.roll` 的 `data.system` 仍保持 `"generic" | "coc" | "dnd"`（当房间 `ruleset === "custom"` 时映射为 `"generic"`）；前端应按 `view.ruleset` 过滤右侧规则面板及快捷检定按钮，并在每次掷骰请求中显式传 `system`。页面暗骰表单只选一个额外知情席位，API 的 `audience` 支持多个。 [掷骰实现](../game.py#L751) · [战斗规则](../game.py#L908) · [先攻与掷骰表单](../web/game.js#L217) · [幂等回执可见性](../server.py#L200)
 
 ### 角色卡、审核与离线档案操作
+
+#### 从个人卡库带入
+
+1. 向 `POST /api/rooms/{rid}/card-import/preview` 提交 `{characterId,seat?,name?}`。仅开放战役的非旁观真人席位可以发起，替其他席位带入需有角色卡管理权限。预检不写入，返回目标房间和席位、候选副本 `incoming`、原卡差异 `existingCard`、`blockers`、`warnings`、`canImport`、`requiresApproval` 和 `rulesetCheck`。
+2. 在房间 action 中提交 `game.card_import`，使用相同的角色、席位和角色名，附上 `expectedSourceVersion=source.version`、`expectedRoomRuleset=room.ruleset` 和 `expectedRequiresApproval=requiresApproval`。规则不符时经确认再带 `allowRulesetMismatch: true`。覆盖须同时有 `replace: true` 与 `expectedExistingDigest=existingCard.digest`。遇到 409（含 `import_context_changed`）时重新预检并重新确认，网络重试沿用原操作 ID。
+3. `status: applied` 表示完成，`status: pending` 带 `requestId`，表示等待主持人通过 `game.review` 处理。申请人可用 `game.request_cancel` 和 `{id: requestId}` 撤回。待审期间更换规则或修改原卡后不能直接批准。覆盖使旧卡待审修改转为 `cancelled` 并标记 `reason: card_replaced`，申请人可以查看原内容。
+
+战役副本只复制确认过的角色名、外貌、核心数值、档案和资源映射，不携带个人原文 `rawText`、旧卡状态或原有分享。个人卡库与各战役副本独立。删除账号的预览仅提供 `characterCards` 数量，编辑或替换卡片会使旧确认失效，删除后保留其他战役的副本。
+
+#### 角色卡操作
 
 表中可写卡指卡主或 `cards`，除特别标注外，省略 `card` 时按当前席位 ID 查卡。`cardApproval:true` 时普通卡主的 `change`、`st`、`import`、`card_sync`、`settle` 生成申请，`cards` 可直接改。成功回执 `{}` 也可能意味着已提交审核，通过 `view.game.requests` 与实际投影区分。 [写卡与审核](../game.py#L1162)
 

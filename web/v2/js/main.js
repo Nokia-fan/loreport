@@ -3,6 +3,7 @@
  */
 
 import { api } from "./api.js";
+import { guardVaultHashNavigation } from "/character-vault-ui.js";
 import { mountAuthView } from "./auth.js";
 import {
   applyTheme,
@@ -27,8 +28,11 @@ let state = {
   activeView: null,
 };
 
-function isAgentsHash() {
-  return String(window.location.hash || "").toLowerCase() === "#agents";
+function getLobbyTabFromHash() {
+  const hash = String(window.location.hash || "").toLowerCase();
+  if (hash === "#agents") return "agents";
+  if (hash === "#cards") return "cards";
+  return "campaigns";
 }
 
 function unmountCurrentView() {
@@ -40,7 +44,9 @@ function unmountCurrentView() {
 }
 
 async function refreshMe() {
+  const gen = routeGen;
   const data = await api.getMe();
+  if (gen !== routeGen) return state;
   state.user = data.user || null;
   state.rooms = Array.isArray(data.rooms) ? data.rooms : [];
   state.settings = data.settings || state.settings;
@@ -53,10 +59,12 @@ async function refreshMe() {
 function enterLobby(initialTab = null) {
   unmountCurrentView();
   state.activeRoomId = null;
-  const tab = initialTab || (isAgentsHash() ? "agents" : "campaigns");
-  if (tab === "agents") {
-    if (window.location.hash !== "#agents") {
-      history.replaceState(null, "", `${window.location.pathname}${window.location.search}#agents`);
+  const rawTab = initialTab || getLobbyTabFromHash();
+  const tab = rawTab === "agents" || rawTab === "cards" ? rawTab : "campaigns";
+  if (tab === "agents" || tab === "cards") {
+    const targetHash = `#${tab}`;
+    if (window.location.hash !== targetHash) {
+      history.replaceState(null, "", `${window.location.pathname}${window.location.search}${targetHash}`);
     }
   } else {
     setRoomHash(null);
@@ -142,7 +150,7 @@ function enterAuth() {
       if (deepRid) {
         enterRoom(deepRid);
       } else {
-        enterLobby(isAgentsHash() ? "agents" : "campaigns");
+        enterLobby(getLobbyTabFromHash());
       }
     },
   });
@@ -178,24 +186,17 @@ async function routeFromLocation() {
     return;
   }
   const targetRid = parseRoomIdFromLocation();
+  const lobbyTab = getLobbyTabFromHash();
   if (targetRid) {
     if (state.activeRoomId !== targetRid) {
       enterRoom(targetRid);
     }
-  } else if (isAgentsHash()) {
-    if (state.activeRoomId !== null || !state.activeView || typeof state.activeView.setTab !== "function") {
-      await refreshMe().catch(() => {});
-      if (state.user) enterLobby("agents");
-      else enterAuth();
-    } else {
-      state.activeView.setTab("agents");
-    }
-  } else if (state.activeRoomId !== null || !state.activeView) {
+  } else if (state.activeRoomId !== null || !state.activeView || typeof state.activeView.setTab !== "function") {
     await refreshMe().catch(() => {});
-    if (state.user) enterLobby("campaigns");
+    if (state.user) enterLobby(lobbyTab);
     else enterAuth();
-  } else if (typeof state.activeView.setTab === "function") {
-    state.activeView.setTab("campaigns");
+  } else {
+    state.activeView.setTab(lobbyTab);
   }
 }
 
@@ -215,17 +216,18 @@ async function bootLoad() {
 
 async function syncAccountFromOtherTab() {
   const gen = ++routeGen;
-  const prevUserId = state.user?.id || null;
+  unmountCurrentView();
+  state.user = null;
+  state.rooms = [];
+  state.activeRoomId = null;
+  clear(appRoot);
   try {
     await refreshMe();
-  } catch {
+  } catch (err) {
+    if (gen === routeGen) renderBootError(err);
     return;
   }
   if (gen !== routeGen) return;
-  const nextUserId = state.user?.id || null;
-  if (prevUserId === nextUserId) return;
-  unmountCurrentView();
-  state.activeRoomId = null;
   if (!state.user) {
     enterAuth();
     return;
@@ -239,11 +241,19 @@ async function boot() {
 
   applyTheme(getStoredTheme());
 
-  window.addEventListener("hashchange", () => {
-    void routeFromLocation();
+  window.addEventListener("hashchange", (event) => {
+    if (guardVaultHashNavigation(event)) void routeFromLocation();
   });
-  window.addEventListener("popstate", () => {
-    void routeFromLocation();
+  window.addEventListener("pagehide", () => {
+    routeGen++;
+    unmountCurrentView();
+    state.user = null;
+    state.rooms = [];
+    state.activeRoomId = null;
+    clear(appRoot);
+  });
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) void bootLoad();
   });
 
   accountChannel?.addEventListener("message", (event) => {

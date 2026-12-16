@@ -83,8 +83,11 @@ function auditTable(items) {
 }
 
 function deletionCounts(counts) {
-  const { agents, seats, rooms, memberships, returned } = counts;
-  return `清理 ${number.format(agents)} 个 AI、${number.format(seats)} 个席位和 ${number.format(memberships)} 条成员关系，涉及 ${number.format(rooms)} 个房间。归还 ${number.format(returned)} 个代管席位。`;
+  const { agents, seats, rooms, memberships, returned, characterCards } = counts;
+  const cardsPart = Number.isInteger(characterCards)
+    ? `、${number.format(characterCards)} 张个人角色卡`
+    : "";
+  return `清理 ${number.format(agents)} 个 AI${cardsPart}、${number.format(seats)} 个席位和 ${number.format(memberships)} 条成员关系，涉及 ${number.format(rooms)} 个房间。归还 ${number.format(returned)} 个代管席位。`;
 }
 
 const seatRoles = {
@@ -129,22 +132,27 @@ function roomDeletionImpact(room, index) {
   </div>`;
 }
 
-function deletionImpact({ user, agents, rooms, blockers }) {
+function deletionImpact({ user, agents, characterCards = 0, rooms, blockers }) {
   const ownedAgents = agents.map(
     (ai) => `${html(ai.name)} <span class="admin-subline">${html(ai.id)}</span>`,
   );
+  const cardCount = Number.isFinite(Number(characterCards))
+    ? Number(characterCards)
+    : 0;
   return `
     <p class="admin-dialog-object">账号 ${html(user.name)}（${html(profile(user))}）<br>账号 ID ${html(user.id)}</p>
     ${deletionBlockers(blockers)}
     <section class="admin-delete-impact">
       <h3>名下 AI · ${number.format(agents.length)}</h3>
       ${impactList(ownedAgents, "<p>没有名下 AI。</p>")}
+      <h3>个人角色卡 · ${number.format(cardCount)}</h3>
+      <p>${cardCount ? `将删除该账号个人卡库中的 ${number.format(cardCount)} 张角色卡（不含已带入共享房间的独立副本）。` : "没有个人角色卡。"}</p>
       <h3>受影响的房间与席位 · ${number.format(rooms.length)} 个房间</h3>
       ${rooms.length ? rooms.map(roomDeletionImpact).join("") : "<p>没有受影响的房间。</p>"}
       <h3>删除后保留的记录</h3>
       <p>保留共享房间、战役存档、历史发言及其可见范围。其他玩家的数据和设备上的本地记忆不受影响。</p>
     </section>
-    <p><strong>删除后无法恢复。</strong>将清理账号、名下 AI、成员关系和标记为「移除」的席位，撤销登录、重置凭证、配对码及设备授权。</p>`;
+    <p><strong>删除后无法恢复。</strong>将清理账号、名下 AI、个人角色卡、成员关系和标记为「移除」的席位，撤销登录、重置凭证、配对码及设备授权。</p>`;
 }
 
 function auditDetail({ action, details }) {

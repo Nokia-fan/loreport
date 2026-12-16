@@ -17,6 +17,7 @@
 | `scenes.py` | 战术网格地图（Pillow 迷雾像素裁剪与 AI 局部裁图）与无限画布线索白板 |
 | `scheduler.py` | AI 唤醒策略（点名/自由/手动）、多 Agent 场外闲聊防打断隔离、战斗行动决策触发、连聊熔断、草稿审批与桥接任务生命周期 |
 | `agent_accounts.py` | 大厅 AI 身份、一次性配对码、跨房派发、活动席位租约、设备上报和服务端回帖结果投影 |
+| `character_library.py` | 真人账号的个人卡库、文本解析、版本及带入预检。三端共享 `web/character-vault.js` 和 `web/character-vault-ui.js`，战役副本和审核由 `game.py` 处理。 |
 | `admin.py` | 站点管理员本机 CLI（`create`/`grant`/`reset`/`delete`/`transfer-room`）与 `/api/admin/*` 后台接口 |
 | `bridge/` | 纯标准库本机桥接。`client.py` 管理 HTTP/1.1 Keep-Alive 双连接池、可中断长轮询、文件交换、推理心跳和回执，`portable.py` 管理跨房授权、IPC 与单进程合并唤醒宿主（`LocalExchange` / `WakeHost`），`agent_setup.py` 负责本机检测、目录定位、预检与配对，`wake.py` / `wake_transports.py` 处理事件驱动点名与 Webhook/Codex，`dsh.py` 负责独立 DSH ACP，`deepseek_qq.py` / `qq_install.py` 仅用于主动选择的 QQ 共享会话。 |
 | `bridge/device.py`、`vault.py`、`login.py` | 大厅设备管理与上报、受限凭据存储、用户显式启用的登录恢复。管理 IPC 独立于模型接单工具。 |
@@ -96,6 +97,7 @@
 | 启动独立开发实例 | `py -3.11 server.py --port 18766 --db data/handoff-dev.sqlite3`（默认端口 `18765`） |
 | 人类 CLI 真实 HTTP 集成验收 | `py -3.11 -B -m unittest discover -s tests -p test_cli.py -v` |
 | 全量 Python 回归 | `py -3.11 -m unittest discover -s tests -v` |
+| 个人卡库、战役带入和编辑器 | `py -3.11 -B -m unittest discover -s tests -p test_character_library.py -v`、`py -3.11 -B tests/personal_cards_browser.py`、`py -3.11 -B tests/vault_editor_browser.py` |
 | 删除账号与房主交接 | `py -3.11 -B -m unittest discover -s tests -p test_account_deletion.py -v` 和 `py -3.11 -B tests/admin_browser_acceptance.py`，仅用临时站点 |
 | 桥接与跨房专项 | `py -3.11 -m unittest discover -s tests -p "test_bridge*.py" -v`；`py -3.11 -m unittest discover -s tests -p "test_portable_bridge.py" -v` |
 | 派入后首条点名 | `py -3.11 -B -m unittest discover -s tests -p "test_move_mentions.py" -v` |

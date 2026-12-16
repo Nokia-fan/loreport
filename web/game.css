@@ -308,6 +308,65 @@
   cursor: default;
 }
 
+.game-vault-import-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex: 1 0 100%;
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--c-surface-soft, #f5f0e8);
+  border: 1px dashed rgba(204, 120, 92, 0.42);
+}
+
+.game-vault-import-bar .game-hint {
+  width: auto;
+  flex: 1 1 160px;
+  margin: 0;
+}
+
+.game-section button.game-vault-import-btn {
+  background: var(--c-primary, #cc785c) !important;
+  border-color: var(--c-primary, #cc785c) !important;
+  color: #ffffff !important;
+}
+
+.game-section button.game-vault-import-btn:hover:not(:disabled) {
+  background: var(--c-primary-active, #a9583e) !important;
+  border-color: var(--c-primary-active, #a9583e) !important;
+}
+
+.game-pending-bulk {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: 1 0 100%;
+}
+
+.game-pending-item {
+  flex: 1 0 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--c-canvas, #faf9f5);
+  border: 1px solid var(--c-hairline-soft, #ebe6df);
+}
+
+.game-pending-item p {
+  margin: 0;
+}
+
+.game-pending-item-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 .game-ledger-detail {
   flex-basis: 100%;
   font-size: 12px;

@@ -19,6 +19,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 import admin
 import agent_accounts
+import character_library
 import room as rooms
 import scenes
 import scheduler
@@ -53,6 +54,9 @@ PUBLIC_FILES = frozenset(
         "scenes.css",
         "lobby-events.js",
         "loreport-icon.svg",
+        "character-vault.js",
+        "character-vault-ui.js",
+        "character-vault.css",
     }
 )
 ADMIN_FILES = {
@@ -77,7 +81,10 @@ UI_MIME_TYPES = {
     ".woff2": "font/woff2",
 }
 ROOM_ROUTE = re.compile(
-    r"/api/rooms/([0-9a-f]+)(?:/(action|export|maps/[^/]+|audio/[0-9a-f]{64}))?"
+    r"/api/rooms/([0-9a-f]+)(?:/(action|export|card-import/preview|maps/[^/]+|audio/[0-9a-f]{64}))?"
+)
+CHARACTER_ROUTE = re.compile(
+    r"/api/characters(?:/(parse)|/([0-9a-f]{24})(?:/(duplicate|delete))?)?"
 )
 ADMIN_ACCOUNT = re.compile(r"/api/admin/users/([0-9a-f]{24})(?:/(password|sessions|delete))?")
 FAIL_STAGES = frozenset({"wake", "generate", "parse", "policy", "submit", "unknown"})
@@ -466,6 +473,12 @@ class App:
                         state, seat, rooms.event_from_row(row)
                     ):
                         return {"accepted": True}
+                if (
+                    op == "game.card_import"
+                    and result.get("seat") != seat["id"]
+                    and not rooms.can(seat, "cards")
+                ):
+                    return {"accepted": True}
                 return result
         else:
             prior = rooms.private_receipt(con, state["id"], seat["id"], cid)
@@ -670,7 +683,7 @@ class App:
                     result = scheduler.defer_archive(state, seat, job_id, data)
                 else:
                     rooms.allow(
-                        op.startswith(("game.", "scene."))
+                        (op.startswith(("game.", "scene.")) and op != "game.card_import")
                         or op in ("thread.create", "chat.send", "module.save")
                     )
                     if op == "chat.send":
@@ -1078,6 +1091,38 @@ class Handler:
                 else:
                     raise LookupError()
             return self.send(200, result)
+        char_match = CHARACTER_ROUTE.fullmatch(path)
+        if char_match:
+            parse_flag, char_id, sub_action = (
+                char_match[1],
+                char_match[2],
+                char_match[3],
+            )
+            with app.db.transaction(post and not parse_flag) as con:
+                user = app.user(con, session)
+                if parse_flag:
+                    if not post:
+                        raise LookupError()
+                    result = character_library.parse_source(data)
+                elif char_id is None:
+                    result = (
+                        character_library.create(con, user, data)
+                        if post
+                        else character_library.list_owned(con, user["id"], params)
+                    )
+                elif sub_action is None:
+                    result = (
+                        character_library.update(con, char_id, user["id"], data)
+                        if post
+                        else character_library.get_owned(con, char_id, user["id"])
+                    )
+                elif post and sub_action == "duplicate":
+                    result = character_library.duplicate(con, char_id, user["id"], data)
+                elif post and sub_action == "delete":
+                    result = character_library.delete(con, char_id, user["id"], data)
+                else:
+                    raise LookupError()
+            return self.send(200, result)
         if path in (
             "/api/bridge/agent-pair",
             "/api/bridge/agent-pair-info",
@@ -1253,7 +1298,9 @@ class Handler:
                     app.seat(con, state, user)
                     if not admin.room_is_archived(con, state["id"]) and scheduler.maintain(state):
                         save(con, state)
-        with app.db.transaction(post) as con:
+        with app.db.transaction(
+            post and not (match and match[2] == "card-import/preview")
+        ) as con:
             if bearer and match and (match[2] or "").startswith("maps/") and not post:
                 state, ai = app.key(con, bearer, "lease")
                 rooms.allow(state["id"] == match[1])
@@ -1368,6 +1415,9 @@ class Handler:
                             result["archived"] = True
                     elif post and match[2] == "action":
                         result = app.action(con, state, seat, data)
+                    elif post and match[2] == "card-import/preview":
+                        admin.require_room_open(con, state["id"])
+                        result = character_library.preview_import(con, state, seat, data)
                     elif not post and match[2] == "export":
                         result = export(
                             con, state, seat, params.get("mode", ["full"])[0]
@@ -1440,6 +1490,11 @@ class Handler:
             return self.send(409, {"error": "席位状态已变化，请重新检查配对信息"})
         except (agent_accounts.TargetChanged, admin.ImpactChanged) as exc:
             return self.send(409, {"error": str(exc)})
+        except character_library.CardConflict as exc:
+            payload = {"error": str(exc)}
+            if exc.code:
+                payload["code"] = exc.code
+            return self.send(409, payload)
         except PermissionError as exc:
             return self.send(403, {"error": str(exc)})
         except (KeyError, IndexError, TypeError):

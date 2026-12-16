@@ -1036,6 +1036,34 @@ class ControlTests(CLITestCase):
 
 
 class SurfaceTests(CLITestCase):
+    def test_card_import_confirm_and_cancel(self):
+        kp, player = self.player(), self.player()
+        self.register_http(kp, "审批主持")
+        self.register_http(player, "卡库玩家")
+        self.login_via_cli("卡库玩家")
+        rid = kp.api("/api/rooms", {"name": "卡库团", "ruleset": "coc"})["id"]
+        path = "/api/rooms/" + rid
+        player.api("/api/join", {"invite": kp.api(path)["invite"]})
+        player.action(rid, "game.card_create", {"name": "原卡"})
+        cid = player.api("/api/characters", {"name": "替换卡", "ruleset": "coc"})["card"]["id"]
+        preview = player.api(path + "/card-import/preview", {"characterId": cid})
+        data = {
+            "characterId": cid, "replace": True,
+            "expectedExistingDigest": preview["existingCard"]["digest"],
+            "expectedSourceVersion": preview["source"]["version"],
+            "expectedRoomRuleset": preview["room"]["ruleset"],
+            "expectedRequiresApproval": preview["requiresApproval"],
+        }
+        args = ("action", rid, "game.card_import", "--data", json.dumps(data), "--json")
+        self.fails(EXIT_CONFIRM, *args)
+        self.assertFalse(player.api(path)["game"]["requests"])
+        req = self.ok(*args, "--yes").json["requestId"]
+        cancelled = self.ok(
+            "action", rid, "game.request_cancel", "--data", json.dumps({"id": req}), "--json"
+        ).json
+        self.assertEqual(cancelled["cancelled"], req)
+        self.assertEqual(player.api(path)["game"]["cards"][0]["name"], "原卡")
+
     def test_ops_lists_commands_and_actions(self):
         self.register_via_cli("操作")
         result = self.ok("ops", "--json").json

@@ -159,6 +159,7 @@ def main(argv=None):
                       "requiresConfirmation": sorted(SENSITIVE), "controlWrites": sorted(CONTROL_WRITES),
                       "conditionalConfirmation": {"seat.update": ["admin", "permissions", "role"],
                                                   "game.macro": {"delete": True},
+                                                  "game.card_import": {"replace": True},
                                                   "control.request": {"operation": sorted(CONTROL_WRITES)}}}
         else:
             ctx = Context(ns)

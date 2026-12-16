@@ -72,6 +72,27 @@ class AccountDeletionTests(unittest.TestCase):
         self.site.join(old, self.b, self.a)
         old_seat = self.site.action(other, "room", room=old)["activeSeat"]
         self.b.action(old, "game.card_create", {"name": "Archived character"})
+        self.b.api(
+            "/api/characters",
+            {
+                "name": "Private Draft Secret Name",
+                "ruleset": "coc",
+                "status": "draft",
+                "core": {"HP": 11, "SAN": 65},
+                "archive": {"秘密": "personal secret vault marker"},
+                "rawText": "raw secret draft note",
+                "requestId": uid(),
+            },
+        )
+        self.a.api(
+            "/api/characters",
+            {
+                "name": "Admin Survivor Card",
+                "ruleset": "dnd",
+                "status": "ready",
+                "core": {"HP": 24, "AC": 16},
+            },
+        )
         self.a.action(old, "room.archive", {"archived": True})
         self.a.api(f"/api/admin/rooms/{old}", {"archived": True})
         self.b.action(self.rid, "chat.send", {"text": "history remains"})
@@ -87,9 +108,12 @@ class AccountDeletionTests(unittest.TestCase):
         self.assertNotIn(a_seat, affected)
         self.assertNotIn("history remains", encode(preview))
         self.assertNotIn("Archived character", encode(preview))
+        self.assertNotIn("Private Draft Secret Name", encode(preview))
+        self.assertNotIn("personal secret vault marker", encode(preview))
+        self.assertEqual(preview["characterCards"], 1)
         result = self.a.api(self.path, self.confirm(preview))
         self.assertEqual(result["counts"], {
-            "agents": 2, "rooms": 3, "seats": len(affected), "memberships": 3, "returned": 0,
+            "agents": 2, "characterCards": 1, "rooms": 3, "seats": len(affected), "memberships": 3, "returned": 0,
         })
         self.assertIsNone(self.b.api("/api/me")["user"])
         self.assertEqual([u["id"] for u in self.a.api("/api/admin/users")["items"]], [self.a_id])
@@ -104,6 +128,10 @@ class AccountDeletionTests(unittest.TestCase):
             "data": {"job": a_job, "text": "surviving connection"},
         }, token=a_lease)
         self.assertEqual(self.a.api("/api/agents")["agents"][0]["id"], a)
+        self.assertEqual(
+            [c["name"] for c in self.a.api("/api/characters")["cards"]],
+            ["Admin Survivor Card"],
+        )
         log = self.a.api("/api/admin/audit")["items"][0]
         self.assertEqual((log["action"], log["actorId"], log["targetId"]),
                          ("user.delete", self.a_id, self.b_id))
@@ -119,6 +147,7 @@ class AccountDeletionTests(unittest.TestCase):
                 ("agent_creations", "agent,owner"), ("agent_pairs", "agent,code_hash"),
                 ("agent_seats", "agent,seat"), ("room_seats", "seat,owner,admin,agent_id"),
                 ("keys", "key,seat"), ("receipts", "seat"), ("sessions", "user"),
+                ("character_cards", "owner"), ("character_card_creations", "owner"),
             ):
                 ids = {value for row in con.execute(f"SELECT {columns} FROM {table}") for value in row}
                 self.assertFalse(ids.intersection({self.b_id, b, other["id"], *affected,
@@ -320,6 +349,32 @@ class AccountDeletionTests(unittest.TestCase):
         self.site.auth(other_browser, "Owner", "login")
         self.site.expect_http(409, self.a.api, self.path, confirm)
         self.assertEqual(other_browser.api("/api/me")["user"]["id"], self.b_id)
+
+    def test_personal_card_changes_require_confirmation_for_the_target_only(self):
+        cards = "/api/characters"
+        original = self.b.api(cards, {"name": "Original private card"})["card"]
+        preview = self.a.api(self.path)
+        self.assertEqual(preview["characterCards"], 1)
+        self.assertNotIn(original["id"], encode(preview))
+        self.assertNotIn(original["name"], encode(preview))
+
+        self.b.api(f"{cards}/{original['id']}/delete", {})
+        replacement = self.b.api(cards, {"name": "Replacement private card"})["card"]
+        self.site.expect_http(409, self.a.api, self.path, self.confirm(preview))
+        self.assertEqual(self.b.api(f"{cards}/{replacement['id']}")["card"], replacement)
+
+        updated_preview = self.a.api(self.path)
+        self.assertEqual(updated_preview["characterCards"], 1)
+        self.assertNotIn(replacement["id"], encode(updated_preview))
+        self.assertNotIn(replacement["name"], encode(updated_preview))
+        self.b.api(f"{cards}/{replacement['id']}", {"name": "Edited private card"})
+        self.site.expect_http(409, self.a.api, self.path, self.confirm(updated_preview))
+
+        current_preview = self.a.api(self.path)
+        survivor = self.a.api(cards, {"name": "Surviving card"})["card"]
+        result = self.a.api(self.path, self.confirm(current_preview))
+        self.assertEqual(result["counts"]["characterCards"], 1)
+        self.assertEqual(self.a.api(f"{cards}/{survivor['id']}")["card"], survivor)
 
     def test_local_preview_neither_creates_a_file_nor_upgrades_an_older_database(self):
         path = self.site.db.path.with_name("previous admin.sqlite3")

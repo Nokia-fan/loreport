@@ -502,6 +502,55 @@ class SQLiteUpgradeTests(unittest.TestCase):
         with db.transaction() as con:
             self.assertTrue(con.runtime.recently_seen("room", "kp"))
 
+    def test_v1_to_v2_upgrade_adds_character_library_without_advancing_rooms_and_existing_only_blocks(self):
+        # Construct a v1 database by opening fresh then downgrading user_version to 1 and dropping v2 tables.
+        initial = self.connect()
+        room = fixture()
+        with initial.transaction(True) as con:
+            insert_room(con, room, room["invite"])
+            con.execute("DROP TABLE character_cards")
+            con.execute("DROP TABLE character_card_creations")
+            con.execute("PRAGMA user_version=1")
+        initial.close()
+
+        # existing_only=True must reject an un-upgraded v1 database without modifying it.
+        before_bytes = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "数据库版本不匹配"):
+            Database(self.path, existing_only=True)
+        self.assertEqual(self.path.read_bytes(), before_bytes)
+
+        # Normal open upgrades v1 -> v2 atomically without bumping room revision.
+        upgraded = self.connect()
+        with upgraded.transaction() as con:
+            self.assertEqual(
+                con.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION
+            )
+            self.assertEqual(con.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(dict(load_room(con, "room")), room)
+            tables = {
+                row[0]
+                for row in con.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            self.assertTrue(
+                {"character_cards", "character_card_creations"}.issubset(tables)
+            )
+            indexes = {
+                row[0]
+                for row in con.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index'"
+                )
+            }
+            self.assertIn("character_cards_owner_updated", indexes)
+        # existing_only=True now succeeds cleanly.
+        readonly = Database(self.path, existing_only=True)
+        self.addCleanup(readonly.close)
+        with readonly.transaction() as con:
+            self.assertEqual(
+                con.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION
+            )
+
 
 class RoomTransactionAdapterTests(unittest.TestCase):
     def test_room_workflows_use_public_transaction_methods(self):
