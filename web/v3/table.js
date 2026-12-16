@@ -311,6 +311,12 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
     dice,
     sheet: createSheetPanel({
       act,
+      roomId,
+      variant: "v3",
+      onAuthInvalid: (err) => {
+        if (current()) onAuthInvalid?.(err);
+      },
+      actionId: () => uid("vault-import"),
       onQuickRollAttribute: (id, attribute) => {
         select("dice");
         dice.prefillAttributeRoll(id, attribute);
@@ -606,6 +612,7 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
   poller.start();
   return () => {
     poller.stop();
+    panels.sheet.destroy?.();
     stage.destroy();
     compact.removeEventListener("change", syncDock);
     collapsed.removeEventListener("change", syncDock);

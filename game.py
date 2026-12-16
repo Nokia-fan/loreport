@@ -208,6 +208,71 @@ def _core_fields(core):
     return numbers
 
 
+def validate_core(core):
+    return _core_fields(core)
+
+
+def validate_archive(archive):
+    return _archive_fields(archive)
+
+
+def validate_appearance(value):
+    return _appearance(value)
+
+
+def validate_resource_keys(raw):
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("资源快捷映射格式无效")
+    cleaned = {}
+    for resource, value in raw.items():
+        if not isinstance(resource, str) or resource not in _RESOURCE_KEYS:
+            raise ValueError("资源类型无效")
+        if value is None:
+            continue
+        if not isinstance(value, str) or len(value) > 80:
+            raise ValueError("资源数值名称无效")
+        trimmed = value.strip()
+        if trimmed:
+            cleaned[resource] = trimmed
+    return cleaned
+
+
+def seat_card(game_state, target_seat_id):
+    cards = game_state.get("cards", {}) if isinstance(game_state, dict) else {}
+    card = cards.get(target_seat_id)
+    if card is not None:
+        return card
+    return next(
+        (
+            c
+            for c in cards.values()
+            if not c.get("npc") and c.get("seat") == target_seat_id
+        ),
+        None,
+    )
+
+
+def card_snapshot_digest(card):
+    payload = {
+        "id": card.get("id"),
+        "seat": card.get("seat"),
+        "name": card.get("name", ""),
+        "appearance": card.get("appearance", ""),
+        "core": card.get("core", {}),
+        "archive": card.get("archive", {}),
+        "resourceKeys": card.get("resourceKeys", {}),
+        "statuses": card.get("statuses", []),
+        "shares": card.get("shares", {}),
+    }
+    return hashlib.sha256(
+        json.dumps(
+            payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf8")
+    ).hexdigest()
+
+
 def template_fields(data):
     """Validate the shared structured NPC and monster template fields."""
     numbers = _core_fields(data.get("core", {}))
@@ -587,6 +652,18 @@ def _resource_shortcuts(card):
     return shortcuts
 
 
+def resource_shortcuts(core, resource_keys=None):
+    return _resource_shortcuts({"core": core, "resourceKeys": resource_keys or {}})
+
+
+def parse_st(text):
+    return _parse_st(text)
+
+
+def parse_import(source):
+    return _parse_import(source)
+
+
 _IMPORT_STAT = re.compile(
     r"([^:：=\d\n]{1,80}?)\s*[:：=]\s*([+-]?\d+)"
     r"(?:\s*/\s*(\d+))?\s*[%％]?"
@@ -821,8 +898,26 @@ def _validate_change(card, change):
         _text(change.get("name"), "角色名", 100)
     elif kind == "card_delete":
         pass
+    elif kind == "library_import":
+        raise ValueError("请通过个人卡库带入操作提交")
     else:
         raise ValueError("未知变更类型")
+
+
+def _validate_library_import(change):
+    if not isinstance(change, dict) or change.get("kind") != "library_import":
+        raise ValueError("个人卡带入参数无效")
+    _text(change.get("seat"), "席位 ID", 120)
+    _text(change.get("name"), "角色名", 100)
+    _appearance(change.get("appearance", ""))
+    _core_fields(change.get("core", {}))
+    _archive_fields(change.get("archive", {}))
+    validate_resource_keys(change.get("resourceKeys", {}))
+    if type(change.get("replace")) is not bool:
+        raise ValueError("覆盖标识无效")
+    expected = change.get("expectedExistingDigest")
+    if expected is not None and not isinstance(expected, str):
+        raise ValueError("原有角色卡摘要无效")
 
 
 _STACK_LINE = re.compile(
@@ -1027,6 +1122,107 @@ def _change(room, game, card, actor, change, emit, *, exclude_request_id=None):
     else:
         raise ValueError("未知变更类型")
     _record(room, game, card, actor, note, copy.deepcopy(change), emit)
+
+
+def _apply_library_import(
+    room,
+    g,
+    card_key,
+    actor,
+    change,
+    emit,
+    *,
+    exclude_request_id=None,
+    requester_seat_id=None,
+):
+    _validate_library_import(change)
+    target_sid = change["seat"]
+    target_seat = room.get("seats", {}).get(target_sid)
+    if target_seat is None or target_seat.get("role") == "observer":
+        raise ValueError("目标席位已离开或不可用，无法应用个人卡带入")
+    if requester_seat_id is not None and requester_seat_id != target_sid:
+        requester_seat = room.get("seats", {}).get(requester_seat_id)
+        if not requester_seat or not _gm(requester_seat, "cards"):
+            raise PermissionError("无权将个人卡带入其他席位")
+    existing = seat_card(g, target_sid)
+    if existing is not None and (
+        existing.get("npc") or existing.get("seat") != target_sid
+    ):
+        raise ValueError("目标席位标识已被其他角色卡占用，无法覆盖")
+    expected_card_key = existing["id"] if existing is not None else target_sid
+    if card_key is not None and card_key != expected_card_key:
+        raise ValueError("待审核个人卡申请与目标席位不一致，无法应用")
+    if not change["replace"]:
+        if existing is not None:
+            raise ValueError(
+                "目标席位已有角色卡，为防止静默覆盖已拒绝自动应用，请驳回后重新确认覆盖"
+            )
+    else:
+        if existing is None:
+            raise ValueError("目标席位原角色卡已被删除，请驳回后重新带入")
+        expected_digest = change.get("expectedExistingDigest")
+        if not expected_digest or card_snapshot_digest(existing) != expected_digest:
+            raise ValueError(
+                "目标席位原角色卡已发生变更，为防止覆盖未确认改动已拒绝应用，请驳回后重新预览带入"
+            )
+    if existing is None:
+        key = target_sid
+        card = {
+            "id": key,
+            "seat": target_sid,
+            "name": _text(change["name"], "角色名", 100),
+            "npc": False,
+            "public": False,
+            "appearance": _appearance(change.get("appearance", "")),
+            "core": _core_fields(change.get("core", {})),
+            "archive": _archive_fields(change.get("archive", {})),
+            "resourceKeys": validate_resource_keys(change.get("resourceKeys", {})),
+            "statuses": [],
+            "shares": {},
+        }
+        g["cards"][key] = card
+        action_label = f"从个人卡库带入角色卡：{card['name']}"
+    else:
+        card = existing
+        card["name"] = _text(change["name"], "角色名", 100)
+        card["appearance"] = _appearance(change.get("appearance", ""))
+        card["core"] = _core_fields(change.get("core", {}))
+        card["archive"] = _archive_fields(change.get("archive", {}))
+        card["resourceKeys"] = validate_resource_keys(change.get("resourceKeys", {}))
+        card["statuses"] = []
+        card["shares"] = {}
+        action_label = f"从个人卡库覆盖角色卡：{card['name']}"
+    g["requests"] = [
+        r
+        for r in g["requests"]
+        if not (
+            r["status"] == "pending"
+            and r["id"] != exclude_request_id
+            and (
+                r["card"] == card["id"]
+                or r["card"] == target_sid
+                or (r.get("change") or {}).get("seat") == target_sid
+            )
+        )
+    ]
+    _record(
+        room,
+        g,
+        card,
+        actor,
+        action_label,
+        {
+            "kind": "library_import",
+            "seat": target_sid,
+            "name": card["name"],
+            "replace": existing is not None,
+            "coreCount": len(card["core"]),
+            "archiveCount": len(card["archive"]),
+            "sourceRuleset": change.get("sourceRuleset"),
+        },
+        emit,
+    )
+    return card
 
 
 def _submit_changes(room, g, card, seat, changes, pending_message, emit):
@@ -1769,6 +1965,20 @@ def apply(room, seat, op, data, emit):
             "shares": {},
         }
         g["cards"][key] = card
+        if not card["npc"] and owner is not None:
+            g["requests"] = [
+                r
+                for r in g["requests"]
+                if not (
+                    r["status"] == "pending"
+                    and (r.get("change") or {}).get("kind") == "library_import"
+                    and (r.get("change") or {}).get("replace") is False
+                    and (
+                        r["card"] == owner
+                        or (r.get("change") or {}).get("seat") == owner
+                    )
+                )
+            ]
         _record(room, g, card, seat, "创建角色卡", {}, emit)
     elif op == "game.card_rename":
         card = _card(g, data.get("card", sid))
@@ -1865,6 +2075,80 @@ def apply(room, seat, op, data, emit):
             return {"status": "pending", "pending": True, "requestId": request["id"]}
         else:
             _change(room, g, card, seat, change, emit)
+    elif op == "game.card_import":
+        change = data.get("change")
+        _validate_library_import(change)
+        target_sid = change["seat"]
+        if target_sid not in room.get("seats", {}):
+            raise ValueError("目标席位不存在")
+        if target_sid != sid:
+            _require_gm(seat, "cards")
+        if room["seats"][target_sid].get("role") == "observer":
+            raise ValueError("旁观者席位不能带入角色卡")
+        existing = seat_card(g, target_sid)
+        if existing is not None and (
+            existing.get("npc") or existing.get("seat") != target_sid
+        ):
+            raise ValueError("目标席位标识已被其他角色卡占用，无法覆盖")
+        target_card_id = existing["id"] if existing is not None else target_sid
+        if not _gm(seat, "cards") and room.get("settings", {}).get(
+            "cardApproval", False
+        ):
+            if any(
+                r["status"] == "pending"
+                and r.get("change", {}).get("kind") == "library_import"
+                and (
+                    r["card"] == target_card_id
+                    or r.get("change", {}).get("seat") == target_sid
+                )
+                for r in g["requests"]
+            ):
+                raise ValueError(
+                    "目标席位已有一条待审核的个人卡带入申请，请等待主持处理或先撤回原申请"
+                )
+            request = {
+                "id": _id(),
+                "card": target_card_id,
+                "seat": sid,
+                "change": copy.deepcopy(change),
+                "status": "pending",
+            }
+            _enqueue_requests(g, [request])
+            emit(
+                f"个人角色卡{'覆盖' if change['replace'] else '带入'}待审核：{change['name']}",
+                _audience(room, sid),
+            )
+            return {
+                "status": "pending",
+                "pending": True,
+                "requestId": request["id"],
+                "card": target_card_id,
+                "seat": target_sid,
+                "name": change["name"],
+                "replaced": bool(change["replace"]),
+                "sourceId": data.get("sourceId"),
+                "sourceVersion": data.get("sourceVersion"),
+            }
+        card = _apply_library_import(room, g, target_card_id, seat, change, emit)
+        return {
+            "status": "applied",
+            "pending": False,
+            "card": card["id"],
+            "seat": target_sid,
+            "name": card["name"],
+            "replaced": bool(change["replace"]),
+            "sourceId": data.get("sourceId"),
+            "sourceVersion": data.get("sourceVersion"),
+        }
+    elif op == "game.request_cancel":
+        request = next((r for r in g["requests"] if r["id"] == data.get("id")), None)
+        if not request or request["status"] != "pending":
+            raise ValueError("待审核申请不存在或已处理")
+        if request["seat"] != sid and not _gm(seat, "cards"):
+            raise PermissionError("无权撤回该角色卡申请")
+        request["status"] = "cancelled"
+        emit("角色卡申请已撤回", _audience(room, request["seat"]))
+        return {"cancelled": request["id"]}
     elif op == "game.review":
         _require_gm(seat, "cards")
         approve = data.get("approve")
@@ -1894,17 +2178,31 @@ def apply(room, seat, op, data, emit):
             processed = []
             failed = []
             for req in targets:
+                if not any(r is req and r["status"] == "pending" for r in g["requests"]):
+                    continue
                 if approve:
                     try:
-                        _change(
-                            room,
-                            g,
-                            _card(g, req["card"]),
-                            seat,
-                            req["change"],
-                            None,
-                            exclude_request_id=req["id"],
-                        )
+                        if req["change"].get("kind") == "library_import":
+                            _apply_library_import(
+                                room,
+                                g,
+                                req["card"],
+                                seat,
+                                req["change"],
+                                None,
+                                exclude_request_id=req["id"],
+                                requester_seat_id=req["seat"],
+                            )
+                        else:
+                            _change(
+                                room,
+                                g,
+                                _card(g, req["card"]),
+                                seat,
+                                req["change"],
+                                None,
+                                exclude_request_id=req["id"],
+                            )
                     except (ValueError, PermissionError) as exc:
                         failed.append({"id": req["id"], "error": str(exc)})
                         continue
@@ -1927,15 +2225,27 @@ def apply(room, seat, op, data, emit):
         if not request or request["status"] != "pending":
             raise ValueError("申请不存在或已处理")
         if approve:
-            _change(
-                room,
-                g,
-                _card(g, request["card"]),
-                seat,
-                request["change"],
-                emit,
-                exclude_request_id=request["id"],
-            )
+            if request["change"].get("kind") == "library_import":
+                _apply_library_import(
+                    room,
+                    g,
+                    request["card"],
+                    seat,
+                    request["change"],
+                    emit,
+                    exclude_request_id=request["id"],
+                    requester_seat_id=request["seat"],
+                )
+            else:
+                _change(
+                    room,
+                    g,
+                    _card(g, request["card"]),
+                    seat,
+                    request["change"],
+                    emit,
+                    exclude_request_id=request["id"],
+                )
         request["status"] = "approved" if approve else "rejected"
         emit(
             "角色卡申请已" + ("通过" if approve else "拒绝"),
@@ -2099,6 +2409,7 @@ def project(room, seat):
                 "core": "修改数值",
                 "import": "导入角色卡",
                 "item": "更新背包",
+                "library_import": "从个人卡库带入角色卡",
                 "resource_key": "更新资源快捷键",
                 "st_batch": "批量录卡",
                 "status": "更新状态",

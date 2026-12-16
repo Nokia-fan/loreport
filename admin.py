@@ -12,6 +12,7 @@ from contextlib import closing
 from pathlib import Path
 
 import agent_accounts
+import character_library
 import room as rooms
 import scheduler
 from storage import (
@@ -337,8 +338,13 @@ def _deletion_preview(con, actor, row):
         for entry in item["seats"]:
             seat = state["seats"][entry["id"]]
             identities.append((rid, seat["id"], seat["owner"], seat["admin"], seat.get("agentId")))
+    character_cards = character_library.count_owned(con, user_id)
     plan = {
-        "user": _user_item(row), "agents": agents, "rooms": affected, "blockers": blockers,
+        "user": _user_item(row),
+        "agents": agents,
+        "characterCards": character_cards,
+        "rooms": affected,
+        "blockers": blockers,
     }
     # Reject a stale preview if authority was granted, rotated or revoked.
     # Only the combined fingerprint leaves the transaction, never an individual
@@ -407,6 +413,7 @@ def _delete_user(con, actor, user_id, data):
     # can be automatically reassigned to the lounge.
     agent_ids = {agent["id"] for agent in plan["agents"]}
     agent_accounts.delete_owned(con, user_id)
+    deleted_cards = character_library.delete_owned(con, user_id)
     memberships = con.execute("DELETE FROM members WHERE user=?", (user_id,)).rowcount
     removed, returned = set(), set()
     for item in plan["rooms"]:
@@ -424,8 +431,12 @@ def _delete_user(con, actor, user_id, data):
     con.execute("DELETE FROM admin_issuances WHERE actor_id=?", (user_id,))
     con.execute("DELETE FROM users WHERE id=?", (user_id,))
     counts = {
-        "agents": len(agent_ids), "rooms": len(plan["rooms"]), "memberships": memberships,
-        "seats": len(removed), "returned": len(returned),
+        "agents": len(agent_ids),
+        "characterCards": deleted_cards,
+        "rooms": len(plan["rooms"]),
+        "memberships": memberships,
+        "seats": len(removed),
+        "returned": len(returned),
     }
     audit(con, actor, "user.delete", "user", user_id, {
         "name": user["name"], "result": "deleted", "counts": counts,
@@ -736,7 +747,10 @@ def _interactive_password():
 def _show_impact(plan):
     user = plan["user"]
     print(f'目标账号 {encode(user["name"])}  ID {user["id"]}')
-    print(f'名下大厅 AI 共 {len(plan["agents"])} 个，涉及 {len(plan["rooms"])} 个房间。')
+    print(
+        f'名下大厅 AI 共 {len(plan["agents"])} 个，个人角色卡 {plan.get("characterCards", 0)} 张，'
+        f'涉及 {len(plan["rooms"])} 个房间。'
+    )
     for agent in plan["agents"]:
         print(f'  AI {encode(agent["name"])}  ID {agent["id"]}')
     for item in plan["rooms"]:
@@ -799,9 +813,12 @@ def _local_removal(db, actor, name, args):
         print("房主已交接。请重新查看删除范围。")
         return
     counts = result["counts"]
-    print(f'已删除账号 {encode(expected)} 和 {counts["agents"]} 个大厅 AI，'
-          f'从 {counts["rooms"]} 个房间移除 {counts["memberships"]} 条成员关系、'
-          f'{counts["seats"]} 个席位，归还 {counts["returned"]} 个代管席位。')
+    print(
+        f'已删除账号 {encode(expected)}、{counts["agents"]} 个大厅 AI 和 '
+        f'{counts.get("characterCards", 0)} 张个人角色卡，'
+        f'从 {counts["rooms"]} 个房间移除 {counts["memberships"]} 条成员关系、'
+        f'{counts["seats"]} 个席位，归还 {counts["returned"]} 个代管席位。'
+    )
 
 
 def main(argv=None):

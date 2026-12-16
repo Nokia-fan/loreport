@@ -934,7 +934,12 @@ class Commands:
                 old.get("ended"),
                 copy.deepcopy(old.get("reaction")),
             )
-            res = game.apply(room, s, op, d, self.emit)
+            payload = d
+            if op == "game.card_import":
+                import character_library
+
+                payload = character_library.prepare_import(con, room, s, d)
+            res = game.apply(room, s, op, payload, self.emit)
             g = room.get("game", {})
             after = (
                 g.get("mode"),
@@ -1476,7 +1481,12 @@ class Commands:
                     for req in g["requests"]
                     if not (
                         req.get("status") == "pending"
-                        and (req.get("by") == sid or req.get("seat") == sid)
+                        and (
+                            req.get("by") == sid
+                            or req.get("seat") == sid
+                            or req.get("card") == sid
+                            or (req.get("change") or {}).get("seat") == sid
+                        )
                     )
                 ]
         if combat_dirty:

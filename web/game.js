@@ -1,4 +1,10 @@
 // Combat and character tools. All user content is inserted through textContent.
+import {
+  describeVaultImportChange,
+  resolvePendingCardTitle,
+} from "./character-vault.js";
+import { openImportFromVaultDialog } from "./character-vault-ui.js";
+
 export function renderGame(container, ctx) {
   const { act, notify } = ctx;
   // A binding remembers the exact last observed bytes. Never overwrite a file
@@ -12,6 +18,7 @@ export function renderGame(container, ctx) {
   let dirty = true;
   let cardToolsInitialized = false;
   let lastEditedCardId = "";
+  let activeImportDialog = null;
 
   const RULESET_META = {
     coc: {
@@ -286,7 +293,10 @@ export function renderGame(container, ctx) {
       (me.role === "assistant" &&
         (me.permissions || []).some((x) => x === p || x === "*"));
     const writable =
-      !view.archived && view.kind !== "lounge" && me.role !== "observer";
+      !view.archived &&
+      !view.siteArchived &&
+      view.kind !== "lounge" &&
+      me.role !== "observer";
     return {
       view,
       g,
@@ -301,11 +311,11 @@ export function renderGame(container, ctx) {
     };
   }
 
-  const run = (op, data) => {
+  const run = (op, data, clientId) => {
     const { writable } = getState();
-    if (!writable || latestView.archived)
+    if (!writable || latestView.archived || latestView.siteArchived)
       throw new Error("当前仅可查阅战役档案");
-    return act("game." + op, data);
+    return act("game." + op, data, clientId);
   };
   const needsCardApproval = () => {
     const { view, gmCards } = getState();
@@ -339,6 +349,8 @@ export function renderGame(container, ctx) {
       const suffix = change.changes.length > 4 ? "…" : "";
       return `批量变更（${change.changes.length} 项）：${parts.join("；")}${suffix}`;
     }
+    const vaultSummary = describeVaultImportChange(change);
+    if (vaultSummary) return vaultSummary;
     const kind = change.kind;
     if (kind === "st_batch") {
       const entries = Array.isArray(change.entries) ? change.entries : [];
@@ -979,6 +991,37 @@ export function renderGame(container, ctx) {
   );
   createMyCardWrap.hidden = true;
 
+  const openVaultImport = () => {
+    const { view, writable } = getState();
+    if (!writable) return;
+    activeImportDialog?.close?.();
+    activeImportDialog = openImportFromVaultDialog({
+      roomId: ctx.roomId || view.id || "",
+      view,
+      act: ctx.rawAct || ctx.act,
+      ...(ctx.actionId ? { actionId: ctx.actionId } : {}),
+      notify: ctx.notify,
+      variant: "classic",
+      onAuthInvalid: ctx.onAuthInvalid,
+      onImported: () => {
+        activeImportDialog = null;
+      },
+    });
+  };
+  const vaultImportBar = el("div", null, "game-vault-import-bar");
+  const vaultImportBtn = el("button", "从个人卡库带入", "game-vault-import-btn");
+  vaultImportBtn.type = "button";
+  vaultImportBtn.dataset.testid = "sheet-import-vault";
+  vaultImportBtn.dataset.action = "import-vault";
+  vaultImportBtn.addEventListener("click", openVaultImport);
+  const vaultImportHint = el(
+    "span",
+    "可从大厅个人卡库带入角色卡（独立副本，不跨团影响）。",
+    "game-hint",
+  );
+  add(vaultImportBar, vaultImportBtn, vaultImportHint);
+  vaultImportBar.hidden = true;
+
   const createNpcWrap = group();
   const npcName = input("NPC 名称");
   const npcId = input("NPC 单位 ID（可选）");
@@ -1295,7 +1338,14 @@ export function renderGame(container, ctx) {
     ),
   );
   cardToolsWrap.hidden = true;
-  add(rosterSec.el, cardsWrap, createMyCardWrap, createNpcWrap, cardToolsWrap);
+  add(
+    rosterSec.el,
+    cardsWrap,
+    createMyCardWrap,
+    vaultImportBar,
+    createNpcWrap,
+    cardToolsWrap,
+  );
 
   // 4. Local full character card section.
   const localSec = section("本地完整角色卡");
@@ -1589,7 +1639,7 @@ export function renderGame(container, ctx) {
     // Header.
     modeBadge.textContent =
       g.mode === "combat" ? `战斗中 · 第 ${g.round || 1} 轮` : "自由叙事";
-    archivedHint.hidden = !view.archived;
+    archivedHint.hidden = !(view.archived || view.siteArchived);
 
     // 1. Dice section.
     diceSec.heading.textContent = writable ? "权威掷骰" : "骰点记录";
@@ -1758,7 +1808,18 @@ export function renderGame(container, ctx) {
       renderCardBody,
     );
 
-    createMyCardWrap.hidden = !(writable && !cards.some((c) => c.id === me.id));
+    const hasMyCard = cards.some(
+      (c) => c.id === me.id || (c.seat === me.id && !c.npc),
+    );
+    createMyCardWrap.hidden = !(writable && !hasMyCard);
+    vaultImportBar.hidden = !writable;
+    vaultImportHint.textContent = hasMyCard
+      ? "可从个人卡库带入新副本；覆盖已有卡前会先核对差异。"
+      : "已有提前建好的卡？可从大厅个人卡库直接带入本战役。";
+    if (!writable && activeImportDialog) {
+      activeImportDialog.close?.();
+      activeImportDialog = null;
+    }
     createNpcWrap.hidden = !(writable && gmCards);
     if (writable && gmCards) {
       npcVisWrap.hidden = !npcCardOptions.length;
@@ -1807,6 +1868,7 @@ export function renderGame(container, ctx) {
     const pendingSig = JSON.stringify([
       writable,
       gmCards,
+      me.id,
       pendingItems,
       [...cardNames.entries()],
       [...seatNames.entries()],
@@ -1852,20 +1914,31 @@ export function renderGame(container, ctx) {
       }
       for (const r of pendingItems) {
         const item = el("div", null, "game-pending-item");
-        const cardName = cardNames.get(r.card) || r.card;
+        const cardName = resolvePendingCardTitle(r, cardNames, seatNames);
         const requesterName = seatNames.get(r.seat) || "";
         const summary = formatChangeSummary(r.change);
         const headerText = gmCards
           ? `${cardName}${requesterName && requesterName !== cardName ? `（${requesterName}）` : ""} · ${summary}`
           : `${cardName} · ${summary}（待主持人审核）`;
         item.append(el("p", headerText));
-        if (gmCards && writable) {
+        const isMine = r.seat === me.id;
+        if (writable && (gmCards || isMine)) {
           const actionsRow = el("div", null, "game-pending-item-actions");
-          add(
-            actionsRow,
-            button("通过", () => run("review", { id: r.id, approve: true })),
-            button("拒绝", () => run("review", { id: r.id, approve: false })),
-          );
+          if (gmCards) {
+            add(
+              actionsRow,
+              button("通过", () => run("review", { id: r.id, approve: true })),
+              button("拒绝", () => run("review", { id: r.id, approve: false })),
+            );
+          }
+          if (isMine) {
+            const cancelBtn = button("撤回", async () => {
+              await run("request_cancel", { id: r.id });
+              notify?.("已撤回待审核申请。", "info");
+            });
+            cancelBtn.dataset.testid = `pending-cancel-${r.id}`;
+            actionsRow.append(cancelBtn);
+          }
           item.append(actionsRow);
         }
         nodes.push(item);
@@ -1906,6 +1979,7 @@ export function renderGame(container, ctx) {
     const sig = JSON.stringify([
       latestView.game,
       latestView.archived,
+      latestView.siteArchived,
       latestView.kind,
       latestView.ruleset,
       latestView.settings?.ruleset,
@@ -1928,6 +2002,8 @@ export function renderGame(container, ctx) {
   return {
     update,
     destroy() {
+      activeImportDialog?.close?.();
+      activeImportDialog = null;
       bindings.clear();
       chosenFiles.clear();
       cardNodes.clear();

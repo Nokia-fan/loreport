@@ -3,7 +3,7 @@
 .box-controls, .box-link, .rule-preview, .guest-row, .dispatch-foot, .target-room, .choose-first, .box-samples {
   display:flex; align-items:center; gap:12px;
 }
-.club-links { margin-left:3vw; gap:clamp(16px,2.4vw,44px); }
+.club-links { margin-left:clamp(12px,2vw,36px); gap:clamp(14px,2vw,34px); }
 .club-links a { position:relative; font-size:15px; font-weight:600; min-height:44px; gap:8px; white-space:nowrap; }
 .club-links a[aria-current="page"]::after {
   content:""; background:var(--paint); position:absolute; height:3px; bottom:0; left:25%; right:25%; border-radius:4px;
@@ -74,6 +74,16 @@
 .box-samples img:nth-child(2) { width:min(30vw,244px); }
 .choose-first { justify-content:center; margin-top:24px; }
 .choose-first .outline { min-width:102px; }
+.first-game-vault {
+  display:flex; flex-wrap:wrap; align-items:center; justify-content:center;
+  gap:6px 12px; margin-top:22px; font-size:14px; color:var(--subtle);
+}
+.first-game-cards-link {
+  color:var(--pine); padding:6px 13px; border-radius:999px;
+  background:var(--lichen); border:1px solid var(--border-subtle);
+  transition:background-color .16s, border-color .16s, color .16s;
+}
+.first-game-cards-link:hover { background:var(--white); border-color:var(--pine); color:#c43c14; }
 .choose-system { display:grid; gap:11px; }
 .choose-system>strong { font-size:14px; }
 .choose-system .rule-picker { margin:0; }
@@ -83,6 +93,45 @@
 .rule-preview small, .guest-row small { display:block; margin-top:3px; }
 .agent-desk { max-width:1000px; margin:0 auto; }
 .agent-desk h2 { margin:0 0 30px; }
+.cards-desk { max-width:1120px; margin:0 auto; min-width:0; }
+.vault-shell[data-variant="v3"] .vault-header {
+  padding-bottom:18px; border-bottom:1px solid var(--hairline);
+}
+.vault-shell[data-variant="v3"] .vault-title {
+  color:var(--pine); letter-spacing:.02em;
+}
+.vault-shell[data-variant="v3"] .vault-card {
+  border-color:#cdd3c7; border-radius:16px; box-shadow:0 3px 0 #133b3211;
+}
+.vault-shell[data-variant="v3"] .vault-card:hover {
+  border-color:#87a297; box-shadow:0 5px 0 #133b321a;
+}
+.vault-shell[data-variant="v3"] .vault-empty {
+  border-color:var(--border-default); border-radius:16px; background:var(--white);
+}
+.vault-shell[data-variant="v3"] .vault-btn { min-height:38px; border-radius:10px; }
+.vault-shell[data-variant="v3"] .vault-btn-sm { min-height:34px; border-radius:8px; }
+.vault-dialog[data-variant="v3"] {
+  border-color:var(--border-default); border-radius:20px; box-shadow:0 22px 76px #09332e36;
+}
+.vault-dialog[data-variant="v3"] .vault-dialog-title {
+  font-family:var(--face); letter-spacing:.025em; color:var(--pine);
+}
+.vault-dialog[data-variant="v3"] input.vault-core-num-input {
+  width:64px; flex:none; padding:3px 6px; font-size:12.5px; border-radius:6px;
+}
+.vault-shell[data-variant="v3"] input.vault-input-sm,
+.vault-dialog[data-variant="v3"] input.vault-input-sm {
+  padding:6px 9px; font-size:12.5px;
+}
+.vault-shell[data-variant="v3"] input.vault-search-input,
+.vault-dialog[data-variant="v3"] input.vault-search-input {
+  min-width:0;
+}
+.vault-shell[data-variant="v3"] select.vault-status-select,
+.vault-dialog[data-variant="v3"] select.vault-select-sm {
+  width:auto;
+}
 .lobby-agent-create,.lobby-agent-head,.lobby-agent-move,.lobby-agent-controls,.lobby-agent-buttons {
   display:flex; gap:12px; align-items:center; flex-wrap:wrap;
 }
@@ -134,13 +183,17 @@ dialog.lobby-agent-dialog { width:min(590px,calc(100vw - 28px)); overflow:auto; 
   .new-game .rule-preview { padding:7px; }
   .new-game .rule-preview img { width:42px; height:42px; }
 }
+@media (max-width:1140px) {
+  .club-links { margin-left:0; gap:14px; }
+}
 @media (max-width:1100px) {
-  .club-links { margin-left:0; gap:16px; }
   .collection { grid-template-columns:repeat(2,minmax(0,1fr)); }
 }
-@media (max-width:940px) {
+@media (max-width:1020px) {
   [data-view="club"] #bar { flex-wrap:wrap; height:auto; padding-top:12px; gap:8px; }
-  .club-links { order:3; width:100%; justify-content:center; gap:6vw; padding-block:5px; }
+  .club-links { order:3; width:100%; justify-content:center; gap:clamp(16px,4.5vw,44px); padding-block:5px; }
+}
+@media (max-width:940px) {
   .club-body { padding-top:24px; }
   .list-view .box-controls { flex-direction:column; gap:2px; }
   .list-view .artwork { width:120px; height:130px; }
@@ -150,9 +203,9 @@ dialog.lobby-agent-dialog { width:min(590px,calc(100vw - 28px)); overflow:auto; 
   .club-intro { flex-wrap:wrap; align-items:stretch; gap:20px; margin-bottom:20px; }
   .club-actions { width:100%; }
   .club-actions button { flex:1; min-width:0; padding-inline:12px; }
-  .club-links { justify-content:space-between; gap:0; }
+  .club-links { justify-content:space-between; gap:4px 10px; flex-wrap:wrap; }
   .club-links a,.club-links button.quiet { gap:5px; font-size:14px; }
-  .club-links svg { width:17px; }
+  .club-links svg { width:16px; }
   .club-toolbar { flex-wrap:wrap; gap:6px; margin-bottom:18px; }
   .status-filter { width:100%; }
   .find-game { flex:1; }
@@ -169,6 +222,11 @@ dialog.lobby-agent-dialog { width:min(590px,calc(100vw - 28px)); overflow:auto; 
   .choose-first .outline { flex:1; min-width:0; padding:10px; }
   .agent-desk :is(input:not([type=checkbox]),select) { font-size:16px; }
   .agent-desk button { padding-inline:11px; }
+}
+@media (max-width:460px) {
+  .club-links svg { display:none; }
+  .club-links { gap:4px 8px; }
+  .club-links a,.club-links button.quiet { font-size:13px; min-height:40px; }
 }
 @media (max-width:380px) {
   .club-links svg, .choose-system .face { display:none; }

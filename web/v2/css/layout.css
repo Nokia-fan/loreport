@@ -74,9 +74,11 @@
 
 .nav-pills {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
   margin-left: 10px;
+  max-width: 100%;
 }
 
 .nav-pill {
@@ -751,6 +753,11 @@
     margin-left: 0;
   }
 
+  .nav-pill {
+    padding: 5px 8px;
+    font-size: 12px;
+  }
+
   .ui-switcher-item {
     padding: 3px 7px;
     font-size: 11px;
@@ -778,3 +785,8 @@
 .lobby-agent-buttons { margin-top: 14px; justify-content: end; }
 .lobby-agent-dialog [data-host-secure] { accent-color: var(--accent); margin-right: 7px; }
 .lobby-agent-dialog textarea { margin: 7px 0; }
+
+.lobby-vault {
+  width: 100%;
+  min-width: 0;
+}

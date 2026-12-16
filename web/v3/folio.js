@@ -72,6 +72,7 @@ function signIn(settings, current, next = "") {
           accounts?.postMessage("change");
           if (current()) {
             if (next === "agents") history.replaceState(null, "", location.pathname + "#agents");
+            else if (next === "cards") history.replaceState(null, "", location.pathname + "#cards");
             else if (next) history.replaceState(null, "", location.pathname);
             if (dialog.open) dialog.close();
             await show(next);
@@ -170,7 +171,7 @@ function leaveRoom() {
 }
 
 function handleAuthExpired(err) {
-  // Preserve current hash (#room/<id> or #agents) so re-login returns directly!
+  // Preserve current hash (#room/<id>, #agents, or #cards) so re-login returns directly!
   const msg = err?.message || "登录状态已失效，请重新登录。";
   return show().then(() => toast(msg, "error"));
 }
@@ -218,7 +219,9 @@ async function show(intent = "") {
         cleanup = playCase(page, () => showLogin());
       } else {
         cleanup = welcome(page, showLogin);
-        if (roomId || location.hash === "#agents") showLogin();
+        if (roomId || location.hash === "#agents" || location.hash === "#cards" || location.hash.startsWith("#cards/")) {
+          showLogin();
+        }
       }
     } else {
       const account = action(Array.from(user.name)[0], () => profile(user), "avatar");
@@ -241,6 +244,7 @@ async function show(intent = "") {
             visitRoom,
             onAuthInvalid: handleAuthExpired,
             agents: location.hash === "#agents",
+            cards: location.hash === "#cards" || location.hash.startsWith("#cards/"),
             intent,
           });
       }

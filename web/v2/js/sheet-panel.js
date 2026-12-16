@@ -6,7 +6,9 @@
  */
 
 import { hasPerm, isRoomWritable, normalizeRuleset } from "./contract.js";
-import { clear, el, openModal, toast } from "./dom.js";
+import { clear, el, openModal, toast, uid } from "./dom.js";
+import { describeVaultImportChange, resolvePendingCardTitle } from "/character-vault.js";
+import { openImportFromVaultDialog } from "/character-vault-ui.js";
 
 const COC_VITALS = [
   { res: "hp", label: "HP 体力", cls: "hp", aliases: ["HP", "生命", "体力"], maxAliases: ["HP_MAX", "HP上限", "最大HP", "HPMax", "MAXHP"] },
@@ -58,6 +60,8 @@ function isPendingApproval(res, view) {
 
 function describeCardChange(change) {
   if (!change || typeof change !== "object") return "角色卡变更";
+  const vaultDesc = describeVaultImportChange(change);
+  if (vaultDesc) return vaultDesc;
   const kind = change.kind;
   if (kind === "st_batch") {
     const entries = Array.isArray(change.entries) ? change.entries : [];
@@ -116,12 +120,20 @@ function describeCardChange(change) {
   return Object.entries(change).map(([k, v]) => `${k}=${typeof v === "object" ? "…" : v}`).join(" · ");
 }
 
-export function createSheetPanel({ act, onQuickRollAttribute }) {
+export function createSheetPanel({
+  act,
+  onQuickRollAttribute,
+  roomId = "",
+  variant = "v2",
+  onAuthInvalid = null,
+  actionId = null,
+}) {
   let currentView = null;
   let selectedCardId = "";
   let statSearch = "";
   let lastRenderDigest = "";
   let lastRequestsDigest = "";
+  let activeVaultDialog = null;
 
   const root = el("div", {
     style: { display: "flex", flexDirection: "column", gap: "12px" },
@@ -142,8 +154,46 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
     return (currentView?.game?.cards || []).find((c) => c.id === cardId) || null;
   }
 
-  const topSelectorBar = el("div", { style: { display: "flex", gap: "6px", alignItems: "center" } });
-  const cardPicker = el("select", { style: { flex: "1" }, "aria-label": "切换角色卡", "data-testid": "sheet-card-select" });
+  function openVaultImport() {
+    if (!currentView) return;
+    const writable = isRoomWritable(currentView) && currentView.me?.role !== "observer";
+    if (!writable) return;
+    const effectiveRoomId = roomId || currentView.id || currentView.room?.id || "";
+    if (!effectiveRoomId) {
+      toast("当前房间暂不支持从个人卡库带入", "error");
+      return;
+    }
+    activeVaultDialog?.close();
+    const handle = openImportFromVaultDialog({
+      roomId: effectiveRoomId,
+      view: currentView,
+      act,
+      actionId: typeof actionId === "function" ? actionId : () => uid("vault-import"),
+      notify: (msg, kind) =>
+        toast(msg, kind === "success" ? "ok" : kind === "error" ? "error" : kind === "warn" ? "warn" : "info"),
+      variant,
+      onAuthInvalid,
+      onImported: (res) => {
+        if (res?.card && res?.status !== "pending" && res?.pending !== true) {
+          selectedCardId = res.card;
+          lastRenderDigest = "";
+        }
+      },
+    });
+    if (handle?.dialog) {
+      activeVaultDialog = handle;
+      handle.dialog.addEventListener(
+        "close",
+        () => {
+          if (activeVaultDialog === handle) activeVaultDialog = null;
+        },
+        { once: true },
+      );
+    }
+  }
+
+  const topSelectorBar = el("div", { class: "sheet-topbar" });
+  const cardPicker = el("select", { class: "sheet-card-select", "aria-label": "切换角色卡", "data-testid": "sheet-card-select" });
   cardPicker.addEventListener("change", () => {
     selectedCardId = cardPicker.value;
     lastRenderDigest = "";
@@ -157,6 +207,14 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
     onClick: () => openCreateCardModal(false),
   }, "+ 建卡");
 
+  const importVaultBtn = el("button", {
+    type: "button",
+    class: "btn-soft btn-sm",
+    hidden: true,
+    "data-testid": "sheet-import-vault",
+    onClick: () => openVaultImport(),
+  }, "从卡库带入");
+
   const createNpcBtn = el("button", {
     type: "button",
     class: "btn-ghost btn-sm",
@@ -164,7 +222,7 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
     onClick: () => openCreateCardModal(true),
   }, "+ NPC");
 
-  topSelectorBar.append(cardPicker, createMyCardBtn, createNpcBtn);
+  topSelectorBar.append(cardPicker, createMyCardBtn, importVaultBtn, createNpcBtn);
 
   // Persistent hosts so the stat search input is NEVER destroyed on live polls
   const headAndVitalsHost = el("div", { style: { display: "flex", flexDirection: "column", gap: "12px" } });
@@ -728,8 +786,37 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
     const card = cards.find((c) => c.id === selectedCardId) || cards[0];
     if (!card) {
       statsCard.hidden = true;
+      const canCreate = isRoomWritable(currentView) && currentView.me?.role !== "observer";
       headAndVitalsHost.append(
-        el("div", { class: "empty-state" }, "房间内暂无可见角色卡。点击右上角「+ 建卡」创建你的角色。")
+        el(
+          "div",
+          { class: "empty-state" },
+          el(
+            "div",
+            null,
+            canCreate
+              ? "房间内暂无可见角色卡。可创建空白角色卡，或直接从个人卡库带入已有角色。"
+              : "房间内暂无可见角色卡。"
+          ),
+          canCreate
+            ? el(
+                "div",
+                { class: "sheet-empty-actions" },
+                el("button", {
+                  type: "button",
+                  class: "btn-soft btn-sm",
+                  "data-testid": "sheet-empty-create-self",
+                  onClick: () => openCreateCardModal(false),
+                }, "+ 创建空白角色卡"),
+                el("button", {
+                  type: "button",
+                  class: "btn-primary btn-sm",
+                  "data-testid": "sheet-empty-import-vault",
+                  onClick: () => openVaultImport(),
+                }, "从个人卡库带入")
+              )
+            : null
+        )
       );
       return;
     }
@@ -1129,14 +1216,18 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
 
   function renderRequests(view) {
     const pending = (view?.game?.requests || []).filter((r) => r.status === "pending");
+    const writable = isRoomWritable(view) && view?.me?.role !== "observer";
     const isCardAdmin = hasPerm(view, "cards") && isRoomWritable(view);
+    const meId = view?.me?.id || "";
     const cardMap = new Map((view?.game?.cards || []).map((c) => [c.id, c.name]));
     const seatMap = new Map((view?.seats || []).map((s) => [s.id, s.name]));
 
     const digest = JSON.stringify({
       isCardAdmin,
+      writable,
+      meId,
       pending,
-      cards: pending.map((r) => cardMap.get(r.card) || r.card),
+      cards: pending.map((r) => resolvePendingCardTitle(r, cardMap, seatMap)),
       seats: pending.map((r) => seatMap.get(r.seat) || r.seat),
     });
     if (digest === lastRequestsDigest) return;
@@ -1194,11 +1285,29 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
           bulkControls
         ),
         pending.map((req) => {
-          const cardTitle = cardMap.get(req.card) || req.card;
+          const cardTitle = resolvePendingCardTitle(req, cardMap, seatMap);
           const requester = seatMap.get(req.seat) || "";
           const desc = describeCardChange(req.change);
+          const canCancel = writable && req.seat === meId;
 
-          let actionControls = el("span", { class: "badge badge-warn" }, "等待主持审核");
+          const makeCancelBtn = () => {
+            const cancelBtn = el("button", {
+              type: "button",
+              class: "btn-xs btn-ghost",
+              "data-testid": `sheet-cancel-request-${req.id}`,
+              onClick: () => runGuarded(cancelBtn, async () => {
+                try {
+                  await act("game.request_cancel", { id: req.id });
+                  toast("已撤回待审核申请", "info");
+                } catch (err) {
+                  toast(err.message || "撤回申请失败", "error");
+                }
+              }),
+            }, "撤回");
+            return cancelBtn;
+          };
+
+          let actionControls;
           if (isCardAdmin) {
             const okBtn = el("button", { type: "button", class: "btn-xs btn-primary" }, "通过");
             const noBtn = el("button", { type: "button", class: "btn-xs btn-danger" }, "驳回");
@@ -1216,7 +1325,20 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
             };
             okBtn.addEventListener("click", () => reviewOne(true));
             noBtn.addEventListener("click", () => reviewOne(false));
-            actionControls = el("div", { style: { display: "flex", gap: "6px", marginTop: "4px" } }, okBtn, noBtn);
+            actionControls = el(
+              "div",
+              { style: { display: "flex", gap: "6px", marginTop: "4px", flexWrap: "wrap" } },
+              okBtn,
+              noBtn,
+              canCancel ? makeCancelBtn() : null
+            );
+          } else {
+            actionControls = el(
+              "div",
+              { style: { display: "flex", gap: "6px", alignItems: "center", marginTop: "4px", flexWrap: "wrap" } },
+              el("span", { class: "badge badge-warn" }, "等待主持审核"),
+              canCancel ? makeCancelBtn() : null
+            );
           }
 
           return el(
@@ -1239,7 +1361,11 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
       const meId = view?.me?.id;
       const hasMyCard = cards.some((c) => c.id === meId || c.seat === meId);
       const writable = isRoomWritable(view) && view?.me?.role !== "observer";
+      if (!writable && activeVaultDialog) {
+        activeVaultDialog.close();
+      }
       createMyCardBtn.hidden = hasMyCard || !writable;
+      importVaultBtn.hidden = !writable;
       createNpcBtn.hidden = !hasPerm(view, "cards") || !writable;
 
       // Sync card picker options
@@ -1254,10 +1380,12 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
             cardPicker.appendChild(el("option", { value: c.id }, `${c.name || c.id}${c.npc ? " [NPC]" : ""}`));
           }
         }
-        if (!selectedCardId || !cards.some((c) => c.id === selectedCardId)) {
-          const mine = cards.find((c) => c.seat === meId);
-          selectedCardId = mine ? mine.id : (cards[0]?.id || "");
-        }
+      }
+      if (!selectedCardId || !cards.some((c) => c.id === selectedCardId)) {
+        const mine = cards.find((c) => c.seat === meId);
+        selectedCardId = mine ? mine.id : (cards[0]?.id || "");
+      }
+      if (cardPicker.value !== selectedCardId) {
         cardPicker.value = selectedCardId;
       }
 
@@ -1273,6 +1401,10 @@ export function createSheetPanel({ act, onQuickRollAttribute }) {
         renderCardDetail();
       }
       renderRequests(view);
+    },
+    destroy() {
+      activeVaultDialog?.close();
+      activeVaultDialog = null;
     },
   };
 }

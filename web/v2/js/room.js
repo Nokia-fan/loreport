@@ -418,6 +418,10 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
   const dicePanel = createDicePanel({ act });
   const sheetPanel = createSheetPanel({
     act,
+    roomId,
+    variant: "v2",
+    onAuthInvalid,
+    actionId: () => uid("vault-import"),
     onQuickRollAttribute: (cardId, attrKey) => {
       dicePanel.prefillAttributeRoll(cardId, attrKey);
       selectRightTab("dice");
@@ -1041,6 +1045,7 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
     destroy() {
       destroyed = true;
       if (poller) poller.stop();
+      sheetPanel.destroy?.();
       stage.destroy();
       bgmAudio.pause();
       sfxAudio.pause();

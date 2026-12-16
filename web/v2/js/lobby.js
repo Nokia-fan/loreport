@@ -4,6 +4,7 @@
 
 import { api, requestJson } from "./api.js";
 import { mountLobbyAgents } from "/agents.js";
+import { mountPersonalCards } from "/character-vault-ui.js";
 import {
   RULESET_LIST,
   ROLE_LABELS,
@@ -26,7 +27,7 @@ import {
 export function mountLobbyView(root, { user, rooms, settings, initialTab = "campaigns", onEnterRoom, onRefreshMe, onAuthInvalid, onLoggedOut }) {
   clear(root);
 
-  let activeTab = initialTab === "agents" ? "agents" : "campaigns"; // "campaigns" | "agents"
+  let activeTab = initialTab === "agents" || initialTab === "cards" ? initialTab : "campaigns"; // "campaigns" | "cards" | "agents"
   let filterMode = "all";      // "all" | "active" | "archived" | "lounge"
   let currentRooms = Array.isArray(rooms) ? rooms : [];
   let theme = getStoredTheme();
@@ -46,32 +47,37 @@ export function mountLobbyView(root, { user, rooms, settings, initialTab = "camp
   const uiSwitcher = createUiSwitcher("v2");
 
   function syncTabHash() {
-    const nextHash = activeTab === "agents" ? "#agents" : "";
+    const nextHash = activeTab === "agents" ? "#agents" : activeTab === "cards" ? "#cards" : "";
     if (window.location.hash !== nextHash) {
       history.pushState(null, "", `${window.location.pathname}${window.location.search}${nextHash}`);
     }
+  }
+
+  function switchTab(nextTab, initialAction = null) {
+    activeTab = nextTab === "agents" || nextTab === "cards" ? nextTab : "campaigns";
+    syncTabHash();
+    renderMain(initialAction);
   }
 
   const navCampaignsBtn = el("button", {
     type: "button",
     class: "nav-pill active",
     "data-testid": "lobby-tab-campaigns",
-    onClick: () => {
-      activeTab = "campaigns";
-      syncTabHash();
-      renderMain();
-    },
+    onClick: () => switchTab("campaigns"),
   }, "跑团大厅");
+
+  const navCardsBtn = el("button", {
+    type: "button",
+    class: "nav-pill",
+    "data-testid": "lobby-tab-cards",
+    onClick: () => switchTab("cards"),
+  }, "我的角色卡");
 
   const navAgentsBtn = el("button", {
     type: "button",
     class: "nav-pill",
     "data-testid": "lobby-tab-agents",
-    onClick: () => {
-      activeTab = "agents";
-      syncTabHash();
-      renderMain();
-    },
+    onClick: () => switchTab("agents"),
   }, "我的 AI");
 
   const adminLink = user?.isAdmin
@@ -111,7 +117,7 @@ export function mountLobbyView(root, { user, rooms, settings, initialTab = "camp
         el("span", null, siteName),
         el("span", { class: "brand-tag" }, "V2")
       ),
-      el("nav", { class: "nav-pills", "aria-label": "大厅导航" }, navCampaignsBtn, navAgentsBtn, adminLink)
+      el("nav", { class: "nav-pills", "aria-label": "大厅导航" }, navCampaignsBtn, navCardsBtn, navAgentsBtn, adminLink)
     ),
     el(
       "div",
@@ -130,6 +136,7 @@ export function mountLobbyView(root, { user, rooms, settings, initialTab = "camp
 
   const mainContainer = el("main", { class: "lobby-main" });
   let destroyAgents = null;
+  let destroyVault = null;
   root.append(topbar, mainContainer);
 
   function openCreateRoomModal() {
@@ -363,6 +370,12 @@ export function mountLobbyView(root, { user, rooms, settings, initialTab = "camp
           }, "+ 创建新团"),
           el("button", {
             type: "button",
+            class: "btn-soft",
+            "data-testid": "lobby-open-cards",
+            onClick: () => switchTab("cards"),
+          }, "✦ 提前车卡"),
+          el("button", {
+            type: "button",
             "data-testid": "enter-lounge-btn",
             onClick: async () => {
               try {
@@ -474,16 +487,33 @@ export function mountLobbyView(root, { user, rooms, settings, initialTab = "camp
             );
           })
         )
-      : el("div", { class: "empty-state" }, "暂无符合筛选条件的房间。点击上方「创建新团」或输入邀请码开始跑团！");
+      : el(
+          "div",
+          { class: "empty-state" },
+          el("div", null, "暂无符合筛选条件的房间。点击上方「创建新团」或输入邀请码开始跑团，也可以先提前车卡！"),
+          el(
+            "div",
+            { style: { marginTop: "10px", display: "flex", justifyContent: "center", gap: "8px", flexWrap: "wrap" } },
+            el("button", {
+              type: "button",
+              class: "btn-soft btn-sm",
+              "data-testid": "empty-open-cards",
+              onClick: () => switchTab("cards"),
+            }, "前往「我的角色卡」提前车卡")
+          )
+        );
 
     mainContainer.append(hero, sectionBar, grid);
   }
 
-  function renderMain() {
+  function renderMain(initialAction = null) {
     navCampaignsBtn.classList.toggle("active", activeTab === "campaigns");
+    navCardsBtn.classList.toggle("active", activeTab === "cards");
     navAgentsBtn.classList.toggle("active", activeTab === "agents");
     destroyAgents?.();
     destroyAgents = null;
+    destroyVault?.();
+    destroyVault = null;
     clear(mainContainer);
     if (activeTab === "agents") {
       const region = el("section", { class: "lobby-agents", "aria-label": "我的 AI" });
@@ -497,6 +527,19 @@ export function mountLobbyView(root, { user, rooms, settings, initialTab = "camp
           ...options, body: options.body === undefined ? undefined : JSON.parse(options.body),
         }),
       });
+    } else if (activeTab === "cards") {
+      const region = el("section", { class: "lobby-vault", "aria-label": "我的角色卡" });
+      mainContainer.append(region);
+      destroyVault = mountPersonalCards(region, {
+        variant: "v2",
+        actionId: () => uid("req"),
+        notify: (message, kind) => toast(
+          message,
+          kind === "success" ? "ok" : kind === "error" ? "error" : kind === "warn" ? "warn" : "info",
+        ),
+        onAuthInvalid,
+        initialAction,
+      });
     } else {
       renderCampaignsTab();
     }
@@ -506,7 +549,7 @@ export function mountLobbyView(root, { user, rooms, settings, initialTab = "camp
 
   return {
     setTab(nextTab) {
-      const normalized = nextTab === "agents" ? "agents" : "campaigns";
+      const normalized = nextTab === "agents" || nextTab === "cards" ? nextTab : "campaigns";
       if (activeTab !== normalized) {
         activeTab = normalized;
         renderMain();
@@ -516,6 +559,9 @@ export function mountLobbyView(root, { user, rooms, settings, initialTab = "camp
       currentRooms = Array.isArray(nextRooms) ? nextRooms : [];
       if (activeTab === "campaigns") renderMain();
     },
-    destroy() { destroyAgents?.(); },
+    destroy() {
+      destroyAgents?.();
+      destroyVault?.();
+    },
   };
 }

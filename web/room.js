@@ -378,6 +378,23 @@ export function mountRoom(root, ctx) {
     );
   const controlTargets = () => controlSeats().filter((s) => !isStandby(s));
   const notify = (msg, type = "error") => ctx.notify?.(msg, type);
+  const runRaw = async (op, data, clientId) => {
+    if (view.siteArchived) {
+      throw new Error("站点管理员已将房间设为只读");
+    }
+    const result = await ctx.act(op, data, clientId);
+    if (result?.error) {
+      const err = new Error(
+        typeof result.error === "string"
+          ? result.error
+          : result.error.message || "操作失败",
+      );
+      err.payload = result;
+      err.code = typeof result.code === "string" ? result.code : "";
+      throw err;
+    }
+    return result;
+  };
   const run = async (op, data, clientId) => {
     if (view.siteArchived) {
       notify("站点管理员已将房间设为只读");
@@ -386,14 +403,7 @@ export function mountRoom(root, ctx) {
       throw err;
     }
     try {
-      const result = await ctx.act(op, data, clientId);
-      if (result?.error)
-        throw new Error(
-          typeof result.error === "string"
-            ? result.error
-            : result.error.message || "操作失败",
-        );
-      return result;
+      return await runRaw(op, data, clientId);
     } catch (e) {
       notify(e.message || "操作失败");
       try {
@@ -1888,7 +1898,12 @@ export function mountRoom(root, ctx) {
     }
   };
   try {
-    game = renderGame(q("[data-game]"), { ...ctx, act: run, view });
+    game = renderGame(q("[data-game]"), {
+      ...ctx,
+      act: run,
+      rawAct: runRaw,
+      view,
+    });
   } catch (e) {
     q("[data-game]").textContent = "游戏面板暂不可用";
     console.error(e);

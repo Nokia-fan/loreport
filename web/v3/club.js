@@ -1,9 +1,10 @@
 import { api } from "/v2/js/api.js";
 import { buildCreateRoomPayload, getRulesetMeta, ROLE_LABELS } from "/v2/js/contract.js";
 import { formatRelativeTime } from "/v2/js/dom.js";
+import { mountPersonalCards } from "/character-vault-ui.js";
 import { options, rulePicker } from "./welcome.js";
 import { manageAgents, bringAgent } from "./companions.js";
-import { el, glyph, action, iconAction, field, model, sheet, handleForm, toast } from "./ui.js";
+import { el, glyph, action, iconAction, field, model, sheet, handleForm, toast, uid } from "./ui.js";
 
 function newGame(initial, visit) {
   const { dialog, area } = sheet("创建战役", "new-game");
@@ -86,9 +87,12 @@ function joinGame(visit) {
 const archived = (r) => Boolean(r.archived || r.siteArchived);
 const roomUrl = (id) => "#room/" + encodeURIComponent(id);
 
-export function mountClub({ page, bar, nav, user, rooms, current, visitRoom, onAuthInvalid, agents, intent }) {
+export function mountClub({ page, bar, nav, user, rooms, current, visitRoom, onAuthInvalid, agents, cards, intent }) {
   const visit = (id) => {
     if (current()) visitRoom(id);
+  };
+  const safeAuthInvalid = (err) => {
+    if (current()) onAuthInvalid?.(err);
   };
   const lounge = action(
     "团友闲聊",
@@ -105,11 +109,22 @@ export function mountClub({ page, bar, nav, user, rooms, current, visitRoom, onA
     "quiet",
     "bubble",
   );
+  const activeTab = agents ? "agents" : cards ? "cards" : "campaigns";
   const links = el(
     "nav",
     { class: "club-links", "aria-label": "大厅导航" },
-    el("a", { href: "#", "aria-current": agents ? null : "page" }, glyph("stack"), "战役大厅"),
-    el("a", { href: "#agents", "aria-current": agents ? "page" : null }, glyph("agent"), "我的 AI"),
+    el("a", { href: "#", "aria-current": activeTab === "campaigns" ? "page" : null }, glyph("stack"), "战役大厅"),
+    el(
+      "a",
+      {
+        href: "#cards",
+        "aria-current": activeTab === "cards" ? "page" : null,
+        "data-testid": "v3-nav-cards",
+      },
+      glyph("card"),
+      "我的角色卡",
+    ),
+    el("a", { href: "#agents", "aria-current": activeTab === "agents" ? "page" : null }, glyph("agent"), "我的 AI"),
     lounge,
   );
   bar.insertBefore(links, nav);
@@ -118,7 +133,19 @@ export function mountClub({ page, bar, nav, user, rooms, current, visitRoom, onA
   if (agents) {
     const region = el("section", { class: "agent-desk", "aria-label": "我的 AI" });
     body.append(region);
-    return manageAgents(region, rooms, { onAuthInvalid });
+    return manageAgents(region, rooms, { onAuthInvalid: safeAuthInvalid });
+  }
+  if (cards) {
+    const region = el("section", { class: "cards-desk", "aria-label": "我的角色卡" });
+    body.append(region);
+    return mountPersonalCards(region, {
+      variant: "v3",
+      actionId: () => uid("vault"),
+      notify: (message, kind) =>
+        toast(message, kind === "success" ? "ok" : kind === "error" || kind === "warn" ? kind : "info"),
+      onAuthInvalid: safeAuthInvalid,
+      dialogHost: page,
+    });
   }
 
   let allRooms = Array.isArray(rooms) ? [...rooms] : [];
@@ -249,6 +276,22 @@ export function mountClub({ page, bar, nav, user, rooms, current, visitRoom, onA
             "div",
             { class: "choose-first" },
             options.map((rule) => action(rule.short, () => newGame(rule.code, visit), "outline")),
+          ),
+          el(
+            "div",
+            { class: "first-game-vault" },
+            el("span", null, "还没决定开哪一桌？"),
+            el(
+              "a",
+              {
+                class: "text-link first-game-cards-link",
+                href: "#cards",
+                "data-testid": "v3-empty-cards-link",
+              },
+              glyph("card", 18),
+              "先去提前车卡",
+              glyph("arrow", 16),
+            ),
           ),
         ),
       );

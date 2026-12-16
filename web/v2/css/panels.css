@@ -686,3 +686,25 @@
   max-height: 180px;
   overflow-y: auto;
 }
+
+/* Character Sheet Top Bar & Vault Bring-In Actions (shared V2 & V3) */
+.sheet-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  min-width: 0;
+}
+
+.sheet-card-select {
+  flex: 1 1 130px;
+  min-width: 0;
+}
+
+.sheet-empty-actions {
+  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}

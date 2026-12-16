@@ -27,8 +27,11 @@ let state = {
   activeView: null,
 };
 
-function isAgentsHash() {
-  return String(window.location.hash || "").toLowerCase() === "#agents";
+function getLobbyTabFromHash() {
+  const hash = String(window.location.hash || "").toLowerCase();
+  if (hash === "#agents") return "agents";
+  if (hash === "#cards") return "cards";
+  return "campaigns";
 }
 
 function unmountCurrentView() {
@@ -53,10 +56,12 @@ async function refreshMe() {
 function enterLobby(initialTab = null) {
   unmountCurrentView();
   state.activeRoomId = null;
-  const tab = initialTab || (isAgentsHash() ? "agents" : "campaigns");
-  if (tab === "agents") {
-    if (window.location.hash !== "#agents") {
-      history.replaceState(null, "", `${window.location.pathname}${window.location.search}#agents`);
+  const rawTab = initialTab || getLobbyTabFromHash();
+  const tab = rawTab === "agents" || rawTab === "cards" ? rawTab : "campaigns";
+  if (tab === "agents" || tab === "cards") {
+    const targetHash = `#${tab}`;
+    if (window.location.hash !== targetHash) {
+      history.replaceState(null, "", `${window.location.pathname}${window.location.search}${targetHash}`);
     }
   } else {
     setRoomHash(null);
@@ -142,7 +147,7 @@ function enterAuth() {
       if (deepRid) {
         enterRoom(deepRid);
       } else {
-        enterLobby(isAgentsHash() ? "agents" : "campaigns");
+        enterLobby(getLobbyTabFromHash());
       }
     },
   });
@@ -178,24 +183,17 @@ async function routeFromLocation() {
     return;
   }
   const targetRid = parseRoomIdFromLocation();
+  const lobbyTab = getLobbyTabFromHash();
   if (targetRid) {
     if (state.activeRoomId !== targetRid) {
       enterRoom(targetRid);
     }
-  } else if (isAgentsHash()) {
-    if (state.activeRoomId !== null || !state.activeView || typeof state.activeView.setTab !== "function") {
-      await refreshMe().catch(() => {});
-      if (state.user) enterLobby("agents");
-      else enterAuth();
-    } else {
-      state.activeView.setTab("agents");
-    }
-  } else if (state.activeRoomId !== null || !state.activeView) {
+  } else if (state.activeRoomId !== null || !state.activeView || typeof state.activeView.setTab !== "function") {
     await refreshMe().catch(() => {});
-    if (state.user) enterLobby("campaigns");
+    if (state.user) enterLobby(lobbyTab);
     else enterAuth();
-  } else if (typeof state.activeView.setTab === "function") {
-    state.activeView.setTab("campaigns");
+  } else {
+    state.activeView.setTab(lobbyTab);
   }
 }
 
