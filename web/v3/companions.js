@@ -1,13 +1,16 @@
 import { api, requestJson } from "/v2/js/api.js";
 import { ROLE_LABELS } from "/v2/js/contract.js";
 import { agentConnectionLabel, mountLobbyAgents } from "/agents.js";
+import { mediaClient, sanitizeMediaUrl } from "/media-shared.js";
+import { createAvatarNode, openAvatarDialog, updateAvatarNode } from "/media-ui.js";
 import { el, field, sheet, handleForm, glyph, toast, uid, action } from "./ui.js";
 
 export function manageAgents(region, rooms, { onAuthInvalid } = {}) {
   return mountLobbyAgents(region, {
     rooms,
     actionId: () => uid("ai"),
-    notify: (message, kind) => toast(message, kind === "error" ? "error" : "info"),
+    notify: (message, kind) =>
+      toast(message, kind === "error" ? "error" : kind === "success" || kind === "ok" ? "ok" : kind === "warn" ? "warn" : "info"),
     onAuthInvalid,
     api: (url, options = {}) =>
       requestJson(url, {
@@ -25,7 +28,7 @@ function roomName(rooms, id) {
 
 // This panel moves only the signed-in player's registered companions. Re-pairing
 // and device changes stay in the shared My AI page.
-export function bringAgent({ current, rooms, target, onMove }) {
+export function bringAgent({ current, rooms, target, onMove, onAuthInvalid } = {}) {
   const { dialog, area } = sheet("带 AI 入桌", "dispatch");
   let lookup = 0;
   const refill = action("刷新列表", read, "quiet", "restart");
@@ -60,18 +63,66 @@ export function bringAgent({ current, rooms, target, onMove }) {
           ? "已在本桌 · " + (ROLE_LABELS[agent.role] || agent.role)
           : roomName(rooms, agent.activeRoom);
         const move = action("选入", () => choose(agent), "outline", "plus");
+        const avatarEl = createAvatarNode({
+          url: agent.avatar || null,
+          name: agent.name || "",
+          fallbackText: agent.name || "",
+          kind: "ai",
+          size: "md",
+          className: "agent-avatar-node",
+          testId: `v3-guest-avatar-${agent.id}`,
+        });
+        const editAvatar = action(
+          agent.avatar ? "换头像" : "设头像",
+          () => {
+            openAvatarDialog({
+              title: `AI 头像 · ${agent.name}`,
+              subtitle: "仅修改该 AI 的头像，不会影响你的其他 AI 或已发历史消息。",
+              currentUrl: agent.avatar || null,
+              fallbackText: agent.name || "",
+              kind: "ai",
+              allowReset: true,
+              variant: "v3",
+              triggerEl: editAvatar,
+              onAuthInvalid,
+              onUpload: (file, opts) => mediaClient.uploadAgentAvatar(agent.id, file, opts),
+              onReset: () => mediaClient.deleteAgentAvatar(agent.id),
+              onSaved: (res, meta) => {
+                if (!current()) return;
+                const nextUrl = sanitizeMediaUrl(res?.avatar ?? res?.agent?.avatar ?? null);
+                agent.avatar = nextUrl;
+                agent.avatarId = res?.avatarId ?? res?.agent?.avatarId ?? null;
+                updateAvatarNode(avatarEl, {
+                  url: nextUrl,
+                  name: agent.name || "",
+                  fallbackText: agent.name || "",
+                  kind: "ai",
+                });
+                editAvatar.textContent = nextUrl ? "换头像" : "设头像";
+                toast(
+                  meta?.action === "reset" ? `已恢复 ${agent.name} 默认头像` : `${agent.name} 头像已更新`,
+                  "ok",
+                );
+                onMove?.();
+              },
+            });
+          },
+          "quiet guest-avatar-btn",
+        );
+        editAvatar.dataset.testid = `v3-guest-avatar-edit-${agent.id}`;
+        editAvatar.setAttribute("aria-label", `修改 ${agent.name} 的头像`);
         list.append(
           el(
             "div",
-            { class: "guest-row" },
-            el("span", { class: "agent-symbol" }, glyph("agent", 22)),
+            { class: "guest-row", dataset: { agentId: agent.id } },
+            avatarEl,
             el(
               "div",
               null,
               el("strong", null, agent.name),
               el("small", null, [agentConnectionLabel(agent), where].join(" · ")),
             ),
-            here ? glyph("tick") : move,
+            el("span", { class: "guest-row-actions" }, editAvatar, here ? glyph("tick") : move),
           ),
         );
       }
@@ -93,7 +144,18 @@ export function bringAgent({ current, rooms, target, onMove }) {
       "form",
       { class: "vertical" },
       el("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", flexWrap: "wrap" } },
-        el("strong", null, agent.name),
+        el(
+          "span",
+          { class: "guest-choose-id" },
+          createAvatarNode({
+            url: agent.avatar || null,
+            name: agent.name || "",
+            fallbackText: agent.name || "",
+            kind: "ai",
+            size: "sm",
+          }),
+          el("strong", null, agent.name),
+        ),
         backToList,
       ),
       el(

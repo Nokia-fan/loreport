@@ -32,7 +32,11 @@ for await (const line of createInterface({ input: process.stdin })) {
   let result = { ok: false, error: 'stale' };
   if (request.op === 'next') {
     appendFileSync(join(directory, 'fixture-polls'), '1');
-    result = { ok: true, turn: current.turn };
+    result = {
+      ok: true,
+      turn: current.turn,
+      ...(current.mediaUnsupported ? { mediaUnsupported: current.mediaUnsupported } : {}),
+    };
   }
   if (request.op === 'reply' && request.key === current.turn?.key) {
     if (current.retry && !existsSync(retry)) {
@@ -515,4 +519,50 @@ test('rejects combined text and aside exceeding 16000 characters', async (t) => 
   play(host, events(), 1, f.next(), oversized);
   await until(() => readFileSync(f.journal, 'utf8').includes('"closed":true'));
   assert.deepEqual(f.getReplies(), []);
+});
+
+test('reports mediaUnsupported from helper without submitting a prompt to QQ', async (t) => {
+  const f = fixture(t);
+  f.setLink();
+  f.setOffer(null, {
+    mediaUnsupported: {
+      key: KEY,
+      reason: 'DeepSeek QQ 共享会话不支持传图，未送达图片：event 42 第 1 张（clue.png）',
+      images: [{ eventId: 42, id: 'a'.repeat(24), ord: 0, name: 'clue.png' }],
+    },
+  });
+  const host = f.make();
+  host.start();
+  await until(() => f.errors.length);
+  await delay(60);
+  assert.equal(f.calls.length, 0);
+  assert.match(f.errors[0], /不支持传图/);
+  assert.match(f.errors[0], /clue\.png/);
+});
+
+test('refuses to submit a turn carrying chat attachments directly to QQ prompt', async (t) => {
+  const f = fixture(t);
+  f.setLink();
+  f.setOffer({
+    key: KEY,
+    material: {
+      job: {
+        channel: 'ic',
+        text: '图里是什么？',
+        event: {
+          id: 77,
+          attachments: [{ id: 'b'.repeat(24), ord: 0, kind: 'image', name: 'mystery.png', mime: 'image/png' }],
+        },
+      },
+      context: {},
+    },
+  });
+  const host = f.make();
+  host.start();
+  await until(() => f.errors.length);
+  await delay(60);
+  assert.equal(f.calls.length, 0);
+  assert.match(f.errors[0], /event 77/);
+  assert.match(f.errors[0], /mystery\.png/);
+  assert.match(readFileSync(f.journal, 'utf8'), /"closed":true/);
 });

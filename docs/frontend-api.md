@@ -18,7 +18,7 @@
 <a id="transport"></a>
 ## 1. HTTP 与身份
 
-- 浏览器使用同源 URL。JSON 请求发送 `Content-Type: application/json`，携带会话 Cookie（`fetch` 可显式设 `credentials: "same-origin"`）。每个 POST 均发送 JSON **对象**，无参数时发送 `{}`。服务端按字节检查请求体大小，允许 2 字节至 9 MiB。有 `Origin` 时会校验协议为 HTTP(S)、主机及端口与 `Host` 匹配。开发服务器可代理到后端，保持外部 Origin 与转发的 Host 匹配。
+- 浏览器使用同源 URL，携带会话 Cookie（`fetch` 可显式设 `credentials: "same-origin"`）。除[图片上传](#图片上传与读取)可直接发送文件字节外，POST 发送 `Content-Type: application/json` 和 JSON 对象，无参数时发送 `{}`。JSON 请求体允许 2 字节至 9 MiB。有 `Origin` 时会校验协议为 HTTP(S)、主机及端口与 `Host` 匹配。开发服务器可代理到后端，保持外部 Origin 与转发的 Host 匹配。
 - 登录或注册成功由服务端设置 `byoh` Cookie，属性为 `HttpOnly`、`SameSite=Strict`、`Path=/`，有效期 30 天，部署参数 `--secure-cookie` 会加 `Secure`。页面刷新通过 `/api/me` 恢复登录态。退出、会话过期、账号停用或权限变化时，清理旧页面数据再决定显示哪个入口。
 - 正常成功是 HTTP 200，JSON 直接是下文所列对象。异常为 HTTP 状态码和 `{"error":"可展示的消息"}`。400 涵盖输入、规则校验和部分身份表单错误，401 表示需重新认证，403 表示权限或来源校验失败，404 表示路径或资源不可用，500 表示服务端异常。先判断 `response.ok` 再解包。地图、音轨和导出成功返回文件，失败时仍可能是 JSON。
 - **三类 ID 不可混用。** `user.id` 标识登录账户，`room.owner`、`seat.owner`、`seat.admin` 均引用账户 ID。`seat.id` 标识房内席位，供私聊成员、点名、角色绑定使用。事件的 `id` 为整数，房间的 `revision` 为版本游标，二者分别用于合并和轮询。房间、账户、席位、卡片等实体 ID 按不透明字符串处理。
@@ -181,8 +181,10 @@ function applyRoomView(previous, view) {
 
 | `op` | 参数 | 回执与权限 |
 | --- | --- | --- |
-| `chat.send` | `{channel?,text,as?,mentions?:[seatId,…]}` | `{id,agentMentions?}`。默认 `ic`，正文最多 16000 字符。`as` 用于 IC 中有权代演的 NPC 名称；战斗中还须匹配当前可见代理单位 |
-| `thread.create` | `{members:[seatId,…],name?,text?}` | `{id,channel,agentMentions?}`。返回线程 ID 和 `dm/…` 频道。非旁观者至少选择一个房内席位，服务端自动加入发起者并去重。可选首条消息中的文字点名与 `chat.send` 使用相同回执，无相关点名时省略 `agentMentions` |
+| `chat.send` | `{channel?,text?,attachments?:[id,…],asNpc?,as?,mentions?:[seatId,…]}` | `{id,agentMentions?}`。默认 `ic`，正文最多 16000 字符，有附件时可省略。场内或私聊代演优先用 `asNpc` 指定可见身份 ID，兼容 `as` 名称。战斗场内以当前可见代理单位为准 |
+| `thread.create` | `{members:[seatId,…],name?,text?,attachments?:[id,…]}` | `{id,channel,agentMentions?}`。返回线程 ID 和 `dm/…` 频道。非旁观者至少选择一个房内席位，服务端自动加入发起者并去重。首条消息支持纯图，正文点名与 `chat.send` 使用相同回执 |
+| `npc.save` | `{id?,name?,cardId?,moduleId?}` | `{id,npc}`。主持人或有 `npc`、`combat` 任一权限的副主持可管理。创建时填写名称。关联、改动或解除 NPC 卡关联还需 `cards` |
+| `npc.delete` | `{id}` | `{deleted}`。权限同上。删除独立登记的身份，保留角色卡和历史发言 |
 | `timeline.edit` | `{event,text}` 或 `{event,hide:true}` 或 `{event,restore:true}` | `{}`。需 `chat` 权限且当前可见；分别修订、隐藏、恢复上一版。`event` 是持久时间线中的整数 ID |
 
 | 频道 | 展示与写入规则 |
@@ -192,6 +194,36 @@ function applyRoomView(previous, view) {
 | `terminal/{aiSeatId}` | 只供该 AI 与指定人类席位管理员。发言回执的 ID 形如 `local-…`，渲染来源是 `controls[]`，单独于持久时间线；终端消息通常保留一小时 |
 
 普通事件字段为 `{id,seat,name,speakerId,kind,identity,portrayal,channel,text,at,version,revision,hidden,knowers?}`。`name` 是席位名，`identity` 是本次显示身份，`speakerId` 是人类账号或 AI 席位 ID。`portrayal` 可取 `persona | character | host | npc | system`。`at` 为 Unix 毫秒，`version` 随修订增长，隐藏后 `text` 为空。有 `knowers` 时其元素是知情席位 ID。身份别名不适合作为消息主键或权限标识。
+
+### 图片上传与读取
+
+上传时可直接发送 PNG、JPEG、WebP 或 GIF 字节，使用对应图片 MIME 或 `application/octet-stream`。文件名用 `X-Filename` 传入，先做 URL 百分号编码。也可发送 JSON `{data,filename?,requestId?,scope?}`，其中 `data` 为 Base64 或图片 Data URL。服务端解码、校正方向并重新编码。以下房内路径相对 `/api/rooms/{rid}`。
+
+1. 每张图单独 `POST /attachments`，每张至多 5 MiB。重传同一文件时复用原 `X-Request-Id` 或 JSON 的 `requestId`。返回 `attachment`，含 `id,name,mime,width,height,size,sha256,url,thumbUrl`。每席最多暂存 30 张，上传时回收本房超过两小时的未发送图片。每房最多 1000 张附件。
+2. 把 1 至 6 个附件 ID 按顺序放进 `chat.send` 或 `thread.create` 的 `data.attachments`。只能绑定当前真人席位上传、尚未发送的附件。提交回执丢失时复用原动作 ID 与原内容。移除草稿图片时用 `POST /attachments/{id}/discard` 和 `{}`，返回 `{discarded}`，不会删除已经发出的图。
+3. 可见事件的 `attachments[]` 增加 `ord` 和 `kind:"image"`。原图走 `GET /attachments/{id}`，缩略图加 `?variant=thumb`。暂存图仅上传席位可读。绑定后每次读取按当前房间和原事件核验权限，隐藏后停止提供图片。桥接使用当前租约，仅能读取已发出的授权图片。
+
+### 头像与发言身份
+
+头像上传上限 2 MiB，长边至多 512 像素。向下列路径 POST 图片，恢复默认时在对应路径末尾加 `/delete`，POST `{}`。读取时使用返回的 `avatar` URL（`/api/avatars/{id}`），默认头像为 `null`。
+
+| 路径 | 管理权限 |
+| --- | --- |
+| `/api/me/avatar` | 本人 |
+| `/api/agents/{agentId}/avatar` | 大厅 AI 所有者 |
+| `/api/rooms/{rid}/seats/{seatId}/avatar` | 旧式 AI 的管理者。已关联大厅 AI 时改用大厅接口 |
+| `/api/rooms/{rid}/npcs/{id}/avatar` | `npc.save` 的管理权限 |
+| `/api/rooms/{rid}/cards/{cardId}/avatar` | `cards` 权限，仅限 NPC 角色卡 |
+
+`me` 和 `seats[]` 提供当前的 `avatar`、`avatarId`。本人或大厅 AI 换头像会唤醒关联房间的轮询。发言用事件自身的 `identity`、`portrayal`、`asNpc`（可选）和 `avatar` 快照。旧消息缺头像时显示默认图，避免借用当前头像。权限判断仍按实际席位执行。
+
+`npcIdentities[]` 按本席权限提供 `id,name,source,avatar,avatarId` 及可选的 `cardId,moduleId,public,requiresCards`。关联同一卡的身份共用该卡头像。删卡后保留登记名和模组关联，解除卡片关联并清空头像。原卡隐藏时登记项继续受 `cards` 限制。读取 NPC 头像需要当前可见的来源或仍可见的历史发言。
+
+### 每团桌面背景
+
+`POST /background` 接收至多 6 MiB 的图片，`X-Background-Scope` 或 JSON `scope` 默认为 `personal`。真人成员可独立设置。选择 `room` 时需要未封存的战役，以及主持人或有地图、场景权限之一的副主持身份。使用 `POST /background/reset` 重置，个人模式 `mode:"inherit"` 跟随全团，`mode:"none"` 只用纯色。共享重置发送 `{"scope":"room"}`。
+
+使用返回的 `desktopBackground` 更新界面。个人设置不会推进房间版本。字段包括 `personal`、`shared`、`canManageShared` 和 `effective:{source,url,assetId}`。个人图片或个人纯色优先于共享背景。图片按授权从 `GET /background/assets/{id}` 读取，加载失败时回到纯色。桌面设置独立于场景底图和迷雾。
 
 ### 房间设置、席位与 AI
 

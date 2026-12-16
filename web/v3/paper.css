@@ -104,11 +104,26 @@ button.quiet:hover:not(:disabled), .text-link:hover, .bridge-link:hover, .sample
 }
 button.icon-key { width: 40px; min-height: 40px; border-radius: 50%; }
 button.icon-key:hover { background: var(--lichen); }
-button.avatar {
-  height:40px; min-height:40px; width:40px; background: var(--pine); color:var(--white); border-radius: 50%;
-  font-size: 15px; font-weight: 700;
+button.avatar,
+button.avatar.lp-avatar {
+  height:40px; min-height:40px; width:40px; padding:0; background: var(--pine); color:var(--white); border-radius: 50%;
+  border:1px solid var(--hairline); font-size: 15px; font-weight: 700;
 }
-button.avatar:hover:not(:disabled) { background:var(--accent-strong); }
+button.avatar:hover:not(:disabled),
+button.avatar.lp-avatar:hover:not(:disabled) { background:var(--accent-strong); border-color:var(--pine); }
+.profile-head { display:flex; align-items:center; gap:14px; min-width:0; }
+.profile-head .profile-name { font-size:18px; font-weight:700; color:var(--pine); min-width:0; overflow-wrap:anywhere; }
+.profile-avatar-actions { display:flex; flex-wrap:wrap; align-items:center; gap:10px; }
+.profile-avatar-actions button.outline { min-height:42px; padding:8px 14px; font-size:14px; }
+.guest-row-actions { display:inline-flex; align-items:center; gap:8px; flex:none; }
+.guest-avatar-btn { font-size:13px; min-height:38px; padding:0 6px; color:var(--ink-secondary); }
+.guest-choose-id { display:inline-flex; align-items:center; gap:8px; min-width:0; }
+.lp-dialog[data-variant="v3"] .lp-dialog-card {
+  border-radius:20px; border-color:var(--border-default); box-shadow:0 22px 76px #09332e36;
+}
+.lp-dialog[data-variant="v3"] .lp-dialog-title {
+  font-family:var(--face); letter-spacing:.02em; color:var(--pine);
+}
 button.solid, button.outline, button.receiver {
   min-height: 48px; padding: 12px 22px; border: 1px solid transparent; border-radius: 12px;
   gap: 11px; font: 650 15px/1.4 var(--font-sans); transition: background-color .16s, transform .16s, box-shadow .16s;
@@ -182,6 +197,8 @@ dialog[open], .modal-card { animation: lay .22s ease-out; }
   .modal-layer { padding:8px; }
   .modal-header, .modal-body, .modal-footer { padding:14px; }
   dialog.paper-sheet, dialog.lobby-agent-dialog { padding:20px; }
+  .guest-row { flex-wrap:wrap; }
+  .guest-row-actions { margin-left:auto; }
 }
 @media (max-width: 359px) {
   .wordmark { display:none; }

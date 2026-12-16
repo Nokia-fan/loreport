@@ -10,7 +10,21 @@ def safe(value):
 
 def event_line(event):
     when = datetime.fromtimestamp(event["at"] / 1000, timezone.utc).astimezone().isoformat(timespec="seconds")
-    body = "〔已隐藏〕" if event.get("hidden") else event["text"]
+    if event.get("hidden"):
+        body = "〔已隐藏〕"
+    else:
+        text = event.get("text") or ""
+        atts = event.get("attachments")
+        if isinstance(atts, list) and atts:
+            names = [
+                str(a.get("name") or a.get("id") or "image")
+                for a in atts
+                if isinstance(a, dict)
+            ]
+            tag = f"[图片×{len(names)}: {', '.join(names)}]" if names else ""
+            body = f"{text} {tag}".strip() if tag else text
+        else:
+            body = text
     return f'#{event["id"]}  {when}  [{event["channel"]}] {event["identity"]}　{body}'
 
 

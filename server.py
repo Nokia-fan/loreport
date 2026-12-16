@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import base64
 import hashlib
 import html
 import io
@@ -14,12 +15,13 @@ import time
 from functools import lru_cache
 from os import PathLike
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 import admin
 import agent_accounts
 import character_library
+import media
 import room as rooms
 import scenes
 import scheduler
@@ -57,6 +59,9 @@ PUBLIC_FILES = frozenset(
         "character-vault.js",
         "character-vault-ui.js",
         "character-vault.css",
+        "media-shared.js",
+        "media-ui.js",
+        "media-shared.css",
     }
 )
 ADMIN_FILES = {
@@ -81,13 +86,32 @@ UI_MIME_TYPES = {
     ".woff2": "font/woff2",
 }
 ROOM_ROUTE = re.compile(
-    r"/api/rooms/([0-9a-f]+)(?:/(action|export|card-import/preview|maps/[^/]+|audio/[0-9a-f]{64}))?"
+    r"/api/rooms/([0-9a-f]+)(?:/("
+    r"action|export|card-import/preview|maps/[^/]+|audio/[0-9a-f]{64}|"
+    r"attachments(?:/[0-9a-f]{24}(?:/discard)?)?|"
+    r"seats/[0-9a-f]{24}/avatar(?:/delete)?|"
+    r"npcs/[0-9a-f]{24}/avatar(?:/delete)?|"
+    r"cards/[^/]+/avatar(?:/delete)?|"
+    r"background(?:/reset|/assets/[0-9a-f]{24})?"
+    r"))?"
+)
+AVATAR_GET_ROUTE = re.compile(r"/api/avatars/([0-9a-f]{24})")
+AGENT_AVATAR_ROUTE = re.compile(r"/api/agents/([0-9a-f]{24})/avatar(?:/(delete))?")
+UPLOAD_POST_ROUTE = re.compile(
+    r"/api/(?:me/avatar|agents/[0-9a-f]{24}/avatar|"
+    r"rooms/[0-9a-f]+/(?:attachments|background|"
+    r"(?:seats/[0-9a-f]{24}|npcs/[0-9a-f]{24}|cards/[^/]+)/avatar))"
+)
+UPLOAD_CONTENT_TYPES = frozenset(
+    {"image/png", "image/jpeg", "image/webp", "image/gif", "application/octet-stream"}
 )
 CHARACTER_ROUTE = re.compile(
     r"/api/characters(?:/(parse)|/([0-9a-f]{24})(?:/(duplicate|delete))?)?"
 )
 ADMIN_ACCOUNT = re.compile(r"/api/admin/users/([0-9a-f]{24})(?:/(password|sessions|delete))?")
-FAIL_STAGES = frozenset({"wake", "generate", "parse", "policy", "submit", "unknown"})
+FAIL_STAGES = frozenset(
+    {"wake", "generate", "parse", "policy", "submit", "media", "unknown"}
+)
 
 
 def _env_bool(name):
@@ -201,6 +225,7 @@ def agent_download():
         "bridge/deepseek_qq.py",
         "bridge/qq_install.py",
         "bridge/client.py",
+        "bridge/media.py",
         "integrations/mcp_stdio.py",
         "integrations/deepseek_qq/host.mjs",
         "integrations/deepseek_qq/qq-bridge.patch",
@@ -216,6 +241,15 @@ def agent_download():
         "sha256": hashlib.sha256(package).hexdigest(),
         "python": ">=3.11",
     }
+
+
+def _bridge_event(event, media_capable):
+    """Adapt a detached public event, never the stored message or receipt."""
+    event.pop("avatar", None)
+    attachments = event.get("attachments")
+    if attachments and not media_capable:
+        notice = f"【含 {len(attachments)} 张图片，旧版未接收图像。请升级桥接及配套客户端后重试，勿猜测图中内容。】"
+        event["text"] = notice + event.get("text", "")
 
 
 class LoginNeeded(Exception):
@@ -252,7 +286,7 @@ class App:
 
     def session(self, con, token, required=True):
         row = con.execute(
-            """SELECT u.id,u.name,u.site_role,s.expires FROM users u JOIN sessions s ON u.id=s.user
+            """SELECT u.id,u.name,u.site_role,u.avatar_id,s.expires FROM users u JOIN sessions s ON u.id=s.user
                WHERE s.key=? AND s.expires>? AND u.disabled=0 AND u.reset_required=0""",
             (digest(token), time.time()),
         ).fetchone()
@@ -356,7 +390,7 @@ class App:
         admin.require_room_open(con, room["id"])
         return room, seat
 
-    def jobs(self, con, state, seat):
+    def jobs(self, con, state, seat, *, media_capable=True):
         result = []
         for job in scheduler.jobs(state, seat["id"]):
             original = job.get("event", {})
@@ -374,7 +408,9 @@ class App:
                     or event["version"] != original.get("version", 1)
                 ):
                     continue
-                job = dict(job, event=rooms.public_event(event), text=event["text"])
+                projected = rooms.public_event(event)
+                _bridge_event(projected, media_capable)
+                job = dict(job, event=projected, text=projected["text"])
             result.append(job)
         return result
 
@@ -797,12 +833,18 @@ def export(con, state, seat, mode):
         if mode == "story" and channel != "ic":
             continue
         text = prose_only(event["text"]) if mode == "story" else event["text"]
-        if not text:
+        attachments = event.get("attachments") or []
+        if not text and not attachments:
             continue
+        parts = []
+        if text:
+            parts.append(html.escape(text))
+        if attachments:
+            parts.append(f"[图片附件 ×{len(attachments)}]")
         color = int(hashlib.sha256(event["seat"].encode()).hexdigest()[:4], 16) % 360
         items.append(
             f'<article><b style="color:hsl({color} 42% 34%)">{html.escape(event["identity"])}</b> '
-            f"<small>{html.escape(channel.upper())}</small><p>{html.escape(text)}</p></article>"
+            f"<small>{html.escape(channel.upper())}</small><p>{'&#10;'.join(parts)}</p></article>"
         )
     title = html.escape(state["name"])
     return (
@@ -833,13 +875,16 @@ def response(code, value, mime="application/json; charset=utf-8", headers=None):
         [
             ("X-Content-Type-Options", "nosniff"),
             ("Referrer-Policy", "no-referrer"),
+        ]
+    )
+    if "content-security-policy" not in extra_keys:
+        base_headers.append(
             (
                 "Content-Security-Policy",
                 "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'",
-            ),
-            *extra.items(),
-        ]
-    )
+            )
+        )
+    base_headers.extend(extra.items())
     return Response(code, base_headers, body)
 
 
@@ -923,12 +968,7 @@ class Handler:
         auth = self.headers.get("Authorization", "")
         return session, auth[7:] if auth.startswith("Bearer ") else ""
 
-    def body(self):
-        if self.headers.get_content_type() != "application/json":
-            raise ValueError("请求须使用 JSON")
-        length = len(self.request.body)
-        if not 2 <= length <= MAX_REQUEST_BODY:
-            raise ValueError("请求大小无效")
+    def _check_origin(self):
         origin = self.headers.get("Origin")
         if origin and not _origin_matches_host(
             origin,
@@ -936,10 +976,69 @@ class Handler:
             secure_cookie=self.server.secure_cookie,
         ):
             raise PermissionError("来源不匹配")
+
+    def body(self):
+        if self.headers.get_content_type() != "application/json":
+            raise ValueError("请求须使用 JSON")
+        length = len(self.request.body)
+        if not 2 <= length <= MAX_REQUEST_BODY:
+            raise ValueError("请求大小无效")
+        self._check_origin()
         data = json.loads(self.request.body)
         if not isinstance(data, dict):
             raise ValueError("请求必须是 JSON 对象")
         return data
+
+    def upload_body(self, params):
+        ctype = self.headers.get_content_type()
+        if ctype == "application/json":
+            payload = self.body()
+            raw_data = payload.get("data")
+            if not isinstance(raw_data, str) or not raw_data.strip():
+                raise ValueError("缺少图片数据")
+            text = raw_data.strip()
+            if text.startswith("data:"):
+                header, sep, encoded = text.partition(",")
+                if not sep or not header.lower().endswith(";base64"):
+                    raise ValueError("图片 Data URL 格式无效")
+                declared = header[5:-7].strip().lower()
+                if declared not in media.ALLOWED_MIMES:
+                    raise ValueError("仅支持 PNG、JPEG、WebP 或 GIF 位图文件")
+                text = encoded
+            try:
+                raw = base64.b64decode(text, validate=True)
+            except ValueError as exc:
+                raise ValueError("图片 Base64 数据无效") from exc
+            return {
+                "raw": raw,
+                "filename": payload.get("filename", ""),
+                "requestId": payload.get("requestId"),
+                "scope": payload.get("scope"),
+            }
+        if ctype not in UPLOAD_CONTENT_TYPES:
+            raise ValueError("仅支持 PNG、JPEG、WebP 或 GIF 位图文件")
+        self._check_origin()
+        raw = self.request.body
+        if not 0 < len(raw) <= MAX_REQUEST_BODY:
+            raise ValueError("上传图片大小无效")
+        raw_filename = self.headers.get("X-Filename")
+        filename = (
+            unquote(raw_filename)
+            if raw_filename is not None
+            else params.get("filename", [""])[0]
+        )
+        request_id = self.headers.get("X-Request-Id")
+        if request_id is None:
+            request_id = params.get("requestId", [None])[0]
+        scope = self.headers.get("X-Background-Scope")
+        if scope is None:
+            scope = params.get("scope", [None])[0]
+        return {
+            "raw": raw,
+            "filename": filename,
+            "requestId": request_id,
+            "scope": scope,
+        }
 
     async def poll(self, room, token, after, delay):
         app = self.server.app
@@ -1016,7 +1115,45 @@ class Handler:
                 file.read_bytes(),
                 mimetypes.guess_type(rel)[0] or "application/octet-stream",
             )
-        data = self.body() if post else {}
+        upload_post = post and bool(UPLOAD_POST_ROUTE.fullmatch(path))
+        data = (
+            self.upload_body(params)
+            if upload_post
+            else (self.body() if post else {})
+        )
+        avatar_get = AVATAR_GET_ROUTE.fullmatch(path) if not post else None
+        if avatar_get:
+            with app.db.transaction(False) as con:
+                user = app.user(con, session)
+                body, img_mime, etag = media.read_avatar(
+                    con, user["id"], avatar_get[1]
+                )
+            img_headers = media.image_headers(etag)
+            if _etag_matches(self.headers.get("If-None-Match"), img_headers["ETag"]):
+                return self.send(304, b"", img_mime, img_headers)
+            return self.send(200, body, img_mime, img_headers)
+        if post and path in ("/api/me/avatar", "/api/me/avatar/delete"):
+            with app.db.transaction(True) as con:
+                user = app.user(con, session)
+                if path.endswith("/delete"):
+                    if set(data) - {"requestId"}:
+                        raise ValueError("操作参数无效")
+                    result = media.reset_user_avatar(con, user["id"])
+                else:
+                    result = media.set_user_avatar(con, user["id"], data["raw"])
+            return self.send(200, result)
+        agent_avatar = AGENT_AVATAR_ROUTE.fullmatch(path) if post else None
+        if agent_avatar:
+            with app.db.transaction(True) as con:
+                user = app.user(con, session)
+                account = agent_accounts.owned(con, agent_avatar[1], user["id"])
+                if agent_avatar[2] == "delete":
+                    if set(data) - {"requestId"}:
+                        raise ValueError("操作参数无效")
+                    result = media.reset_agent_avatar(con, account)
+                else:
+                    result = media.set_agent_avatar(con, account, data["raw"])
+            return self.send(200, result)
         if path.startswith("/api/admin/") or path == "/api/admin":
             with app.db.transaction(write=post) as con:
                 actor = app.user(con, session)
@@ -1053,6 +1190,12 @@ class Handler:
             token, user = app.db.authenticate(
                 data.get("name"), data.get("password"), path.endswith("register")
             )
+            with app.db.transaction() as con:
+                row = con.execute(
+                    "SELECT avatar_id FROM users WHERE id=?", (user["id"],)
+                ).fetchone()
+                aid = (row["avatar_id"] or None) if row else None
+            user = dict(user, avatar=media.avatar_url(aid), avatarId=aid)
             return self.send(
                 200,
                 {"user": user},
@@ -1180,6 +1323,7 @@ class Handler:
             return self.send(200, result)
         if path.startswith("/api/bridge/"):
             command = path.removeprefix("/api/bridge/")
+            media_capable = self.headers.get("X-BYOH-Media") == "1"
             if not post and command == "state":
                 need_maintain = False
                 with app.db.transaction(False) as con:
@@ -1213,6 +1357,8 @@ class Handler:
                                 through,
                                 start,
                             )
+                            for event in page:
+                                _bridge_event(event, media_capable)
                             result = {"events": page, "next": more}
                     elif not post and command == "state":
                         since = int(params.get("since", ["-1"])[0])
@@ -1220,6 +1366,9 @@ class Handler:
                             state.get("accessRevision", 0) <= since <= state["revision"]
                         )
                         view = rooms.project(con, state, seat, with_events=False)
+                        if not media_capable:
+                            # Legacy workers persist adapted messages in their snapshots.
+                            view["mediaUpgradeRequired"] = True
                         view["eventsComplete"] = not delta
                         view["events"], more = rooms.event_page(
                             con,
@@ -1229,6 +1378,8 @@ class Handler:
                             state["revision"],
                             0,
                         )
+                        for event in view["events"]:
+                            _bridge_event(event, media_capable)
                         controls = view.pop("controls")
                         pending = [
                             dict(
@@ -1244,7 +1395,7 @@ class Handler:
                             for r in controls
                             if r["status"] == "pending"
                         ]
-                        jobs = app.jobs(con, state, seat)
+                        jobs = app.jobs(con, state, seat, media_capable=media_capable)
                         if (
                             not jobs
                             and not scheduler.busy(state, seat["id"])
@@ -1301,22 +1452,40 @@ class Handler:
         with app.db.transaction(
             post and not (match and match[2] == "card-import/preview")
         ) as con:
-            if bearer and match and (match[2] or "").startswith("maps/") and not post:
+            if (
+                bearer
+                and match
+                and (match[2] or "").startswith(("maps/", "attachments/"))
+                and not post
+            ):
                 state, ai = app.key(con, bearer, "lease")
                 rooms.allow(state["id"] == match[1])
-                scene_id = match[2][5:]
-                etag = scenes.image_etag(state, ai, scene_id)
-                headers["ETag"] = etag
-                headers["Vary"] = "Cookie, Authorization"
-                if "v" in params or "rev" in params:
-                    headers["Cache-Control"] = "private, no-cache"
-                if _etag_matches(self.headers.get("If-None-Match"), etag):
-                    status_code = 304
-                    result = b""
+                if match[2].startswith("maps/"):
+                    scene_id = match[2][5:]
+                    etag = scenes.image_etag(state, ai, scene_id)
+                    headers["ETag"] = etag
+                    headers["Vary"] = "Cookie, Authorization"
+                    if "v" in params or "rev" in params:
+                        headers["Cache-Control"] = "private, no-cache"
+                    if _etag_matches(self.headers.get("If-None-Match"), etag):
+                        status_code = 304
+                        result = b""
+                    else:
+                        load_map_image(con, state, scene_id)
+                        result = scenes.image(state, ai, scene_id)
+                        mime = "image/png"
                 else:
-                    load_map_image(con, state, scene_id)
-                    result = scenes.image(state, ai, scene_id)
-                    mime = "image/png"
+                    att_id = match[2][12:]
+                    variant = params.get("variant", ["original"])[0]
+                    body, mime, etag = media.read_attachment(
+                        con, state, ai, att_id, variant=variant
+                    )
+                    headers.update(media.image_headers(etag))
+                    if _etag_matches(self.headers.get("If-None-Match"), headers["ETag"]):
+                        status_code = 304
+                        result = b""
+                    else:
+                        result = body
             else:
                 user = app.user(con, session, not (path == "/api/me" and not post))
                 if not post and path == "/api/me":
@@ -1449,6 +1618,101 @@ class Handler:
                             raise LookupError()
                         result = asset["body"]
                         mime = asset["mime"]
+                    elif post and match[2] == "attachments":
+                        admin.require_room_open(con, state["id"])
+                        result = media.upload_attachment(
+                            con,
+                            state,
+                            seat,
+                            data["raw"],
+                            filename=data.get("filename", ""),
+                            request_id=data.get("requestId"),
+                        )
+                    elif post and (match[2] or "").endswith("/discard") and match[2].startswith("attachments/"):
+                        result = media.discard_attachment(con, state, seat, match[2].split("/")[1])
+                    elif not post and (match[2] or "").startswith("attachments/"):
+                        att_id = match[2][12:]
+                        variant = params.get("variant", ["original"])[0]
+                        body, mime, etag = media.read_attachment(
+                            con, state, seat, att_id, variant=variant
+                        )
+                        headers.update(media.image_headers(etag))
+                        if _etag_matches(
+                            self.headers.get("If-None-Match"), headers["ETag"]
+                        ):
+                            status_code = 304
+                            result = b""
+                        else:
+                            result = body
+                    elif post and (match[2] or "").startswith("seats/"):
+                        admin.require_room_open(con, state["id"])
+                        parts = match[2].split("/")
+                        if len(parts) == 4 and parts[3] == "delete":
+                            if set(data) - {"requestId"}:
+                                raise ValueError("操作参数无效")
+                            result = media.reset_seat_avatar(con, state, seat, parts[1])
+                        else:
+                            result = media.set_seat_avatar(
+                                con, state, seat, parts[1], data["raw"]
+                            )
+                        save(con, state)
+                    elif post and (match[2] or "").startswith("npcs/"):
+                        admin.require_room_open(con, state["id"])
+                        parts = match[2].split("/")
+                        if len(parts) == 4 and parts[3] == "delete":
+                            if set(data) - {"requestId"}:
+                                raise ValueError("操作参数无效")
+                            result = media.reset_npc_avatar(con, state, seat, parts[1])
+                        else:
+                            result = media.set_npc_avatar(
+                                con, state, seat, parts[1], data["raw"]
+                            )
+                        save(con, state)
+                    elif post and (match[2] or "").startswith("cards/"):
+                        admin.require_room_open(con, state["id"])
+                        parts = match[2].split("/")
+                        card_id = unquote(parts[1])
+                        if len(parts) == 4 and parts[3] == "delete":
+                            if set(data) - {"requestId"}:
+                                raise ValueError("操作参数无效")
+                            result = media.reset_card_avatar(con, state, seat, card_id)
+                        else:
+                            result = media.set_card_avatar(
+                                con, state, seat, card_id, data["raw"]
+                            )
+                        save(con, state)
+                    elif post and match[2] == "background":
+                        admin.require_room_open(con, state["id"])
+                        scope = data.get("scope") or "personal"
+                        result, room_changed = media.set_background(
+                            con, state, seat, data["raw"], scope=scope
+                        )
+                        if room_changed:
+                            save(con, state)
+                    elif post and match[2] == "background/reset":
+                        admin.require_room_open(con, state["id"])
+                        if set(data) - {"scope", "mode"}:
+                            raise ValueError("操作参数无效")
+                        scope = data.get("scope", "personal")
+                        mode = data.get("mode", "inherit")
+                        result, room_changed = media.reset_background(
+                            con, state, seat, scope=scope, mode=mode
+                        )
+                        if room_changed:
+                            save(con, state)
+                    elif not post and (match[2] or "").startswith("background/assets/"):
+                        asset_id = match[2][18:]
+                        body, mime, etag = media.read_background_asset(
+                            con, state["id"], user["id"], asset_id
+                        )
+                        headers.update(media.image_headers(etag))
+                        if _etag_matches(
+                            self.headers.get("If-None-Match"), headers["ETag"]
+                        ):
+                            status_code = 304
+                            result = b""
+                        else:
+                            result = body
                     else:
                         raise LookupError()
                 else:

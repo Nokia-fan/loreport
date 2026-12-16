@@ -1,5 +1,7 @@
 """Exercise the downloaded portable bridge against a disposable site and profile."""
 
+import base64
+import io
 import json
 import os
 import queue
@@ -11,6 +13,9 @@ import time
 import unittest
 from multiprocessing import AuthenticationError, connection
 from pathlib import Path
+from unittest.mock import patch
+
+from PIL import Image
 
 from test_room import Player
 
@@ -223,6 +228,47 @@ class PortableBridgeTests(unittest.TestCase):
             )
         self.assertIsNone(self.worker.poll())
         self.assertEqual(self.tool("status")["status"], "ready")
+
+    def test_downloaded_worker_mcp_pixels_and_legacy_client_notice(self):
+        agent = self.owner.api("/api/agents", {"name": "Viewer", "requestId": uid()})
+        self.start(agent)
+        sid = self.move(self.a)
+        self.ready(self.a)
+        buf = io.BytesIO()
+        rgb = (41, 186, 124)
+        Image.new("RGB", (18, 24), rgb).save(buf, format="PNG")
+        attachment = self.owner.api(
+            f"/api/rooms/{self.a}/attachments",
+            {"data": base64.b64encode(buf.getvalue()).decode("ascii"), "filename": "clue.png"},
+        )["attachment"]
+        eid = self.owner.action(self.a, "chat.send", {
+            "attachments": [attachment["id"]], "mentions": [sid],
+        })["id"]
+        turn = self.next_turn(self.a)
+        self.assertEqual(turn["job"]["text"], "")
+        # Pre-media clients use the original authenticated next_turn envelope.
+        descriptor = load_json(self.exchange / portable.ROUTE)
+        descriptor.pop("media")
+        with patch.object(portable.client, "load_json", return_value=descriptor):
+            old = portable.exchange_tool(self.exchange, "next_turn", {})
+        self.assertIn("升级桥接", old["job"]["text"])
+        self.assertEqual(old["key"], turn["key"])
+        for name, args in (
+            ("next_turn", {}),
+            ("read_image", {"eventId": eid, "attachmentId": attachment["id"]}),
+        ):
+            response = self.rpc("tools/call", {
+                "name": name, "arguments": {"key": turn["key"], **args},
+            })
+            self.assertFalse(response.get("isError"))
+            content = response["content"]
+            self.assertNotIn("升级桥接", content[0]["text"])
+            images = [part for part in content if part["type"] == "image"]
+            self.assertEqual(len(images), 1)
+            with Image.open(io.BytesIO(base64.b64decode(images[0]["data"]))) as decoded:
+                self.assertEqual(decoded.size, (18, 24))
+                self.assertEqual(decoded.convert("RGB").getpixel((3, 4)), rgb)
+        self.assertEqual(self.tool("reply", key=turn["key"], text="Got it"), {"queued": True})
 
     def test_downloaded_worker_one_stdio_session_for_legacy_room_second_room_and_lounge(
         self,

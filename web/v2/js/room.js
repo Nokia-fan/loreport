@@ -18,6 +18,15 @@ import {
 import { createCombatPanel } from "./combat-panel.js";
 import { createDicePanel } from "./dice-panel.js";
 import { agentConnectionLabel, inviteSiteInfo, mentionNotice } from "/agents.js";
+import { createMediaClient } from "/media-shared.js";
+import {
+  closeAllMediaDialogs,
+  createAvatarNode,
+  createBackdropController,
+  openAvatarDialog,
+  openBackdropDialog,
+  updateAvatarNode,
+} from "/media-ui.js";
 import { clear, copyText, el, openModal, toast, uid } from "./dom.js";
 import { createIdleChatDock } from "./idle-chat.js";
 import { createScenesPanel } from "./scenes-panel.js";
@@ -49,6 +58,8 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
   let lastRightTabsKey = "";
   let lastAudioTrack = "";
   let lastEffectId = null;
+  let activeBackdropDialog = null;
+  const media = createMediaClient({ onAuthInvalid });
 
   // Unread tracking per channel
   let unreadSeeded = false;
@@ -250,6 +261,119 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
     workspace.classList.toggle("open-right", mobileDrawer === "right");
   }
 
+  function refreshRoomSnapshot() {
+    if (poller && !destroyed) {
+      poller.needFullSnapshot = true;
+      poller.poke();
+    }
+  }
+
+  function openRoomBackdrop(triggerEl = backdropBtn) {
+    if (!currentView || currentView.siteArchived) return;
+    activeBackdropDialog = openBackdropDialog({
+      roomName: currentView.name || "当前战役",
+      desktopBackground: currentView.desktopBackground,
+      variant: "v2",
+      triggerEl,
+      onAuthInvalid,
+      onUpload: (file, opts) => media.uploadRoomBackground(roomId, file, opts),
+      onReset: (opts) => media.resetRoomBackground(roomId, opts),
+      onChanged: (nextBg) => {
+        if (currentView) {
+          currentView = { ...currentView, desktopBackground: nextBg };
+          studioPanel.update(currentView);
+        }
+        backdropCtrl.apply(nextBg);
+        refreshRoomSnapshot();
+      },
+    });
+  }
+
+  function openSelfAvatarDialog(triggerEl = null) {
+    if (!currentView || currentView.siteArchived) return;
+    openAvatarDialog({
+      title: "我的头像",
+      subtitle: "更改后立即应用于你在本团的新消息与大厅个人资料（历史消息快照保持不变）。",
+      currentUrl: currentView.me?.avatar ?? user?.avatar ?? null,
+      fallbackText: currentView.me?.name || user?.name || "?",
+      kind: "human",
+      variant: "v2",
+      triggerEl,
+      onAuthInvalid,
+      onUpload: (file, { requestId }) => media.uploadMyAvatar(file, { requestId }),
+      onReset: () => media.deleteMyAvatar(),
+      onSaved: (res, { action }) => {
+        const nextAvatar = res?.user ? (res.user.avatar ?? null) : (res?.avatar ?? null);
+        if (user) user.avatar = nextAvatar;
+        if (currentView) {
+          const nextMe = currentView.me ? { ...currentView.me, avatar: nextAvatar } : currentView.me;
+          const nextSeats = (currentView.seats || []).map((seat) =>
+            seat.id === currentView.me?.id ? { ...seat, avatar: nextAvatar } : seat
+          );
+          currentView = { ...currentView, me: nextMe, seats: nextSeats };
+          renderLeftRail(currentView, true);
+          stage.update(currentView);
+          studioPanel.update(currentView);
+        }
+        toast(action === "reset" ? "已恢复默认头像" : "已更新我的头像", "ok");
+        refreshRoomSnapshot();
+      },
+    });
+  }
+
+  function openAiSeatAvatarDialog(seat, triggerEl = null) {
+    if (!seat || seat.kind !== "ai" || seat.admin !== user?.id || !currentView || currentView.siteArchived) {
+      return;
+    }
+    const isLobbyAgent = Boolean(seat.agentId);
+    openAvatarDialog({
+      title: `AI 头像 · ${seat.name}`,
+      subtitle: isLobbyAgent
+        ? "更改后将在大厅「我的 AI」及该 AI 入桌后的新消息中生效（历史消息快照保持不变）。"
+        : "为本桌旧式 AI 席位设置独立头像。",
+      currentUrl: seat.avatar || null,
+      fallbackText: seat.name,
+      kind: "ai",
+      variant: "v2",
+      triggerEl,
+      onAuthInvalid,
+      onUpload: (file, { requestId }) =>
+        isLobbyAgent
+          ? media.uploadAgentAvatar(seat.agentId, file, { requestId })
+          : media.uploadSeatAvatar(roomId, seat.id, file, { requestId }),
+      onReset: () =>
+        isLobbyAgent
+          ? media.deleteAgentAvatar(seat.agentId)
+          : media.deleteSeatAvatar(roomId, seat.id),
+      onSaved: (res, { action }) => {
+        const nextAvatar = res?.agent && typeof res.agent === "object"
+          ? (res.agent.avatar ?? null)
+          : (res?.seat && typeof res.seat === "object" ? (res.seat.avatar ?? null) : (res?.avatar ?? null));
+        if (currentView) {
+          const nextSeats = (currentView.seats || []).map((item) =>
+            item.id === seat.id || (isLobbyAgent && item.agentId === seat.agentId)
+              ? { ...item, avatar: nextAvatar }
+              : item
+          );
+          currentView = { ...currentView, seats: nextSeats };
+          renderLeftRail(currentView, true);
+          studioPanel.update(currentView);
+        }
+        toast(action === "reset" ? "已恢复 AI 默认头像" : "已更新 AI 头像", "ok");
+        refreshRoomSnapshot();
+      },
+    });
+  }
+
+  const backdropBtn = el("button", {
+    type: "button",
+    class: "btn-ghost btn-sm",
+    title: "自定义本团桌面背景（不影响其他战役和战术地图）",
+    "data-testid": "room-backdrop-btn",
+    hidden: true,
+    onClick: () => openRoomBackdrop(backdropBtn),
+  }, "🖼 背景");
+
   const topbar = el(
     "header",
     { class: "topbar" },
@@ -268,6 +392,7 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
       "div",
       { class: "topbar-right" },
       inviteBtn,
+      backdropBtn,
       muteBtn,
       el("button", {
         type: "button",
@@ -288,6 +413,9 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
   const stage = createStageTimeline({
     roomId,
     act,
+    variant: "v2",
+    onAuthInvalid,
+    onRefreshView: refreshRoomSnapshot,
     onOpenQuickDice: () => {
       selectRightTab("dice");
       if (window.innerWidth <= 980) setMobileDrawer("right");
@@ -357,6 +485,47 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
             },
           }, "派入本桌");
 
+          const avatarNode = createAvatarNode({
+            url: agent.avatar || null,
+            name: agent.name,
+            fallbackText: agent.name,
+            kind: "ai",
+            size: "sm",
+          });
+          const avatarBtn = el("button", {
+            type: "button",
+            class: "btn-xs btn-soft",
+            "data-testid": `bring-agent-avatar-btn-${agent.id}`,
+            title: `修改或重置 ${agent.name} 的头像`,
+            onClick: (event) => {
+              openAvatarDialog({
+                title: `AI 头像 · ${agent.name}`,
+                subtitle: "更改后将在大厅「我的 AI」与该 AI 入桌后的新消息中生效（历史消息快照保持不变）。",
+                currentUrl: agent.avatar || null,
+                fallbackText: agent.name,
+                kind: "ai",
+                variant: "v2",
+                triggerEl: event.currentTarget,
+                onAuthInvalid,
+                onUpload: (file, { requestId }) => media.uploadAgentAvatar(agent.id, file, { requestId }),
+                onReset: () => media.deleteAgentAvatar(agent.id),
+                onSaved: (res, { action }) => {
+                  const nextAvatar = res?.agent ? (res.agent.avatar ?? null) : (res?.avatar ?? null);
+                  agent.avatar = nextAvatar;
+                  updateAvatarNode(avatarNode, {
+                    url: nextAvatar,
+                    name: agent.name,
+                    fallbackText: agent.name,
+                    kind: "ai",
+                  });
+                  avatarBtn.textContent = nextAvatar ? "更换头像" : "设置头像";
+                  toast(action === "reset" ? "已恢复 AI 默认头像" : "已更新 AI 头像", "ok");
+                  refreshRoomSnapshot();
+                },
+              });
+            },
+          }, agent.avatar ? "更换头像" : "设置头像");
+
           listHost.append(
             el(
               "div",
@@ -366,13 +535,24 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
                 { class: "tool-card-head" },
                 el(
                   "div",
-                  null,
-                  el("strong", { style: { fontSize: "13px" } }, agent.name),
-                  el("div", { class: "field-hint" }, `${agentConnectionLabel(agent)} · ${here ? "已在本桌" : resolveRoomName(agent.activeRoom)}`)
+                  { style: { display: "flex", alignItems: "center", gap: "9px", minWidth: "0" } },
+                  avatarNode,
+                  el(
+                    "div",
+                    { style: { minWidth: "0" } },
+                    el("strong", { style: { fontSize: "13px" } }, agent.name),
+                    el("div", { class: "field-hint" }, `${agentConnectionLabel(agent)} · ${here ? "已在本桌" : resolveRoomName(agent.activeRoom)}`)
+                  )
                 ),
-                here
-                  ? el("span", { class: "badge badge-ok" }, "已在本桌")
-                  : el("div", { style: { display: "flex", gap: "6px", alignItems: "center" } }, roleSel, bringBtn)
+                el(
+                  "div",
+                  { style: { display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap" } },
+                  avatarBtn,
+                  here
+                    ? el("span", { class: "badge badge-ok" }, "已在本桌")
+                    : roleSel,
+                  here ? null : bringBtn
+                )
               )
             )
           );
@@ -411,8 +591,11 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
   });
   const colLeft = el("aside", { class: "room-col-left", "aria-label": "频道、席位与左侧闲聊" }, leftTopPane, idleChat.el);
 
-  // ---- Center Column ----
+  // ---- Center Column (isolated per-campaign desktop background host) ----
   const colCenter = el("main", { class: "room-col-center" }, stage.el);
+  const backdropCtrl = createBackdropController(colCenter, {
+    onLoadError: (msg) => toast(msg, "warn"),
+  });
 
   // ---- Right Tool Atelier (Ruleset-Filtered) ----
   const dicePanel = createDicePanel({ act });
@@ -421,6 +604,7 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
     roomId,
     variant: "v2",
     onAuthInvalid,
+    onRefreshView: refreshRoomSnapshot,
     actionId: () => uid("vault-import"),
     onQuickRollAttribute: (cardId, attrKey) => {
       dicePanel.prefillAttributeRoll(cardId, attrKey);
@@ -433,6 +617,10 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
     roomId,
     user,
     act,
+    variant: "v2",
+    onAuthInvalid,
+    onOpenBackdrop: (btn) => openRoomBackdrop(btn),
+    onRefreshView: refreshRoomSnapshot,
     onBringAgent: openBringAgentModal,
     manageAgentHref: "/v2/#agents",
     getActiveChannel: () => stage.getChannel(),
@@ -620,8 +808,9 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
     const digest = JSON.stringify({
       activeCh,
       kind: view.kind,
+      siteArchived: Boolean(view.siteArchived),
       seats: (view.seats || []).map((s) => ({
-        id: s.id, name: s.name, role: s.role, kind: s.kind, status: s.status, admin: s.admin, health: s.health,
+        id: s.id, name: s.name, role: s.role, kind: s.kind, status: s.status, admin: s.admin, agentId: s.agentId || null, health: s.health, avatar: s.avatar || null,
       })),
       threads,
       meId: view.me?.id,
@@ -797,6 +986,27 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
           }, "⚡")
         : null;
 
+      const isSelfSeat = s.id === view.me?.id;
+      const canEditAiAvatar = s.kind === "ai" && s.admin === user?.id && !view.siteArchived;
+      const aiAvatarBtn = canEditAiAvatar
+        ? el("button", {
+            type: "button",
+            class: "btn-ghost btn-xs",
+            "data-testid": `seat-ai-avatar-btn-${s.id}`,
+            title: `修改或重置 ${s.name} 的头像`,
+            onClick: (event) => openAiSeatAvatarDialog(s, event.currentTarget),
+          }, "头像")
+        : null;
+      const selfAvatarBtn = isSelfSeat && !view.siteArchived
+        ? el("button", {
+            type: "button",
+            class: "btn-ghost btn-xs",
+            "data-testid": "seat-self-avatar-btn",
+            title: "修改或重置我的头像",
+            onClick: (event) => openSelfAvatarDialog(event.currentTarget),
+          }, "头像")
+        : null;
+
       seatList.append(
         el(
           "div",
@@ -805,6 +1015,15 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
             "div",
             { class: "seat-row-main" },
             el("span", { class: `agent-status-dot${meta.dotClass ? ` ${meta.dotClass}` : ""}`, title: meta.title }),
+            createAvatarNode({
+              url: s.avatar || null,
+              name: s.name,
+              fallbackText: s.name,
+              kind: s.kind === "ai" ? "ai" : "human",
+              size: "xs",
+              className: "seat-avatar",
+              testId: `seat-avatar-${s.id}`,
+            }),
             el("span", { class: "seat-name" }, s.name),
             el("span", { class: "badge", style: { fontSize: "10px", padding: "0 5px" } }, s.kind === "ai" ? `AI·${ROLE_LABELS[s.role] || s.role}` : (ROLE_LABELS[s.role] || s.role)),
             isThinking
@@ -818,10 +1037,14 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
                 ? el("span", { class: `badge ${meta.badgeClass}`, style: { fontSize: "10px", padding: "0 5px" }, title: meta.title }, meta.label)
                 : null
           ),
-          s.id !== view.me?.id
-            ? el(
+          isSelfSeat
+            ? selfAvatarBtn
+              ? el("div", { class: "seat-row-actions" }, selfAvatarBtn)
+              : null
+            : el(
                 "div",
                 { class: "seat-row-actions" },
+                aiAvatarBtn,
                 el("button", {
                   type: "button",
                   class: "btn-ghost btn-xs",
@@ -833,7 +1056,6 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
                 }, "@"),
                 wakeBtn
               )
-            : null
         )
       );
     }
@@ -1012,6 +1234,8 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
     } else {
       inviteBtn.hidden = true;
     }
+    backdropBtn.hidden = Boolean(view.siteArchived);
+    backdropCtrl.apply(view.desktopBackground);
 
     // Avoid duplicating OOC side-by-side in Lounge rooms!
     idleChat.el.hidden = view.kind === "lounge";
@@ -1041,11 +1265,21 @@ export function mountRoomView(root, { roomId, user, rooms = [], onLeave, onAuthI
   });
   poller.start();
 
+  const onPageHide = () => {
+    closeAllMediaDialogs();
+  };
+  window.addEventListener("pagehide", onPageHide);
+
   return {
     destroy() {
       destroyed = true;
+      window.removeEventListener("pagehide", onPageHide);
       if (poller) poller.stop();
+      closeAllMediaDialogs();
+      activeBackdropDialog = null;
+      backdropCtrl.destroy();
       sheetPanel.destroy?.();
+      studioPanel.destroy?.();
       stage.destroy();
       bgmAudio.pause();
       sfxAudio.pause();

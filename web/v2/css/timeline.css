@@ -649,3 +649,81 @@
   align-items: center;
   justify-content: space-between;
 }
+
+/* ---- Message Avatars, Attachments & Idle Chat Media ---- */
+.msg-speaker .msg-avatar {
+  flex-shrink: 0;
+}
+
+.msg-attachments-host {
+  margin-top: 6px;
+  min-width: 0;
+}
+
+.msg-body[hidden] + .msg-attachments-host {
+  margin-top: 2px;
+}
+
+.idle-msg-speaker {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.idle-msg-attachments {
+  margin-top: 4px;
+}
+
+.seat-row-main .seat-avatar {
+  flex-shrink: 0;
+}
+
+/* ---- V2 Per-Campaign Desktop Background Readability (strictly .room-col-center) ---- */
+.room-col-center[data-has-backdrop="1"] .stage-header,
+.room-col-center[data-has-backdrop="1"] .stage-composer {
+  background: rgba(20, 24, 34, 0.84);
+  backdrop-filter: blur(8px);
+}
+
+.room-col-center[data-has-backdrop="1"] .msg-card {
+  background: rgba(20, 24, 34, 0.86);
+  backdrop-filter: blur(6px);
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+.room-col-center[data-has-backdrop="1"] .msg-card.channel-ooc {
+  background: rgba(22, 32, 46, 0.86);
+}
+
+.room-col-center[data-has-backdrop="1"] .msg-card.channel-dm {
+  background: rgba(34, 24, 44, 0.86);
+}
+
+[data-theme="light"] .room-col-center[data-has-backdrop="1"] .stage-header,
+[data-theme="light"] .room-col-center[data-has-backdrop="1"] .stage-composer {
+  background: rgba(250, 249, 245, 0.88);
+}
+
+[data-theme="light"] .room-col-center[data-has-backdrop="1"] .msg-card {
+  background: rgba(255, 255, 255, 0.9);
+  border-color: rgba(20, 24, 34, 0.12);
+}
+
+[data-theme="light"] .room-col-center[data-has-backdrop="1"] .msg-card.channel-ooc {
+  background: rgba(240, 248, 253, 0.9);
+}
+
+[data-theme="light"] .room-col-center[data-has-backdrop="1"] .msg-card.channel-dm {
+  background: rgba(249, 242, 252, 0.9);
+}
+
+@media (max-width: 640px) {
+  .stage-composer {
+    padding: 10px 12px 12px;
+  }
+
+  .stage-timeline {
+    padding: 14px 12px 24px;
+  }
+}

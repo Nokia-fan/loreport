@@ -5,6 +5,23 @@
 
 import { hasPerm, isRoomWritable, isSeatThinking } from "./contract.js";
 import { mentionNotice } from "/agents.js";
+import {
+  buildChatIdempotencyKey,
+  buildEventMediaSignature,
+  createAttachmentQueue,
+  createMediaClient,
+  encodePortrayalValue,
+  normalizeNpcIdentities,
+} from "/media-shared.js";
+import {
+  bindComposerMediaInputs,
+  createAvatarNode,
+  createComposerAttachmentsBar,
+  createPortrayalControl,
+  openImageLightbox,
+  openNpcManagerDialog,
+  renderMessageAttachments,
+} from "/media-ui.js";
 import { appendChildren, clear, createImeGuard, el, formatTime, openModal, toast, uid } from "./dom.js";
 
 const NEAR_BOTTOM_THRESHOLD = 96;
@@ -19,20 +36,46 @@ const PORTRAYAL_LABELS = {
   system: "系统",
 };
 
-export function createStageTimeline({ roomId = "", act, onOpenQuickDice, onChannelChange, emptyState, compactComposer = false }) {
+export function createStageTimeline({
+  roomId = "",
+  act,
+  onOpenQuickDice,
+  onChannelChange,
+  emptyState,
+  compactComposer = false,
+  variant = "v2",
+  onAuthInvalid = null,
+  onRefreshView = null,
+}) {
   let currentView = null;
   let activeChannel = "ic"; // "ic" | "ooc" | "dm/<id>" | "terminal/<seatId>"
   let searchFilter = "";
   let searchOpen = false;
   let sending = false;
+  let destroyed = false;
+  let composerWritable = false;
+  let activeNpcDialog = null;
   const pendingByChannel = new Map();
   let selectedMentions = []; // seatIds
   const draftByChannel = new Map(); // channel -> unsent textarea text
+  const draftRevisionByChannel = new Map();
   let isNearBottom = true;
   let scrollingToBottom = false;
   let scrollSettleTimer = null;
   let unreadWhileScrolledUp = 0;
   let lastSeenMaxId = 0;
+
+  const resolveRoomId = () => roomId || currentView?.id || currentView?.room?.id || "";
+  const media = createMediaClient({ onAuthInvalid });
+
+  function isImageUploadAllowed() {
+    return Boolean(
+      currentView &&
+      composerWritable &&
+      activeChannel !== "system" &&
+      !activeChannel.startsWith("terminal/")
+    );
+  }
 
   function draftStorageKey(channel) {
     const rid = roomId || currentView?.id || "";
@@ -266,12 +309,65 @@ export function createStageTimeline({ roomId = "", act, onOpenQuickDice, onChann
   }, "场外 OOC");
   const channelSeg = el("div", { class: "segmented" }, modeIcBtn, modeOocBtn);
 
-  const npcAliasSelect = el(
-    "select",
-    { class: "composer-select-inline", hidden: true, "aria-label": "代演 NPC", "data-testid": "composer-npc-alias" },
-    el("option", { value: "" }, "以本人身份")
-  );
-  const proxySpeakerBadge = el("span", { class: "badge badge-accent", hidden: true });
+  const attachQueue = createAttachmentQueue({
+    roomId,
+    client: media,
+    uploadFn: (file, { requestId, signal }) =>
+      media.uploadRoomAttachment(resolveRoomId(), file, { requestId, signal }),
+    canDiscard: (id, channel) => !pendingByChannel.get(channel)?.attachmentIds.includes(id),
+    onChange: (_items, ch) => {
+      if (ch === activeChannel) syncAttachmentUi();
+    },
+    onError: (msg) => {
+      if (msg) toast(msg, "error");
+    },
+  });
+
+  const attachBar = createComposerAttachmentsBar({
+    queue: attachQueue,
+    onOpenLightbox: (list, idx, btn) => openImageLightbox(list, idx, { triggerEl: btn, variant }),
+    testIdPrefix: "composer",
+  });
+
+  const attachBtn = el("button", {
+    type: "button",
+    class: "btn-ghost btn-sm composer-attach-btn",
+    title: "添加图片（支持选图、粘贴截图或拖拽）",
+    "data-testid": "composer-image-btn",
+    onClick: () => mediaInputs.openPicker(),
+  }, "🖼 图片");
+
+  function openNpcManager(triggerEl) {
+    if (!currentView) return;
+    const canManage =
+      isRoomWritable(currentView) &&
+      currentView.kind !== "lounge" &&
+      (hasPerm(currentView, "npc") || hasPerm(currentView, "combat"));
+    activeNpcDialog = openNpcManagerDialog({
+      roomId: resolveRoomId(),
+      npcs: normalizeNpcIdentities(currentView),
+      canManage,
+      canManageCards: hasPerm(currentView, "cards"),
+      client: media,
+      variant,
+      triggerEl,
+      onAuthInvalid,
+      onSaveNpc: (payload) => act("npc.save", payload),
+      onDeleteNpc: (npc) => act("npc.delete", { id: npc.id }),
+      onSelectPortrayal: (npc) => {
+        portrayalCtrl.setValue(encodePortrayalValue(npc));
+        composerTextarea.focus();
+      },
+      onChanged: () => {
+        onRefreshView?.();
+      },
+    });
+  }
+
+  const portrayalCtrl = createPortrayalControl({
+    testIdPrefix: "composer",
+    onManageNpcs: (btn) => openNpcManager(btn),
+  });
 
   const mentionSelect = el(
     "select",
@@ -290,6 +386,7 @@ export function createStageTimeline({ roomId = "", act, onOpenQuickDice, onChann
   const quickDiceBtn = el("button", {
     type: "button",
     class: "btn-ghost btn-sm",
+    "data-testid": "composer-quick-dice",
     onClick: () => {
       if (onOpenQuickDice) onOpenQuickDice();
     },
@@ -327,8 +424,7 @@ export function createStageTimeline({ roomId = "", act, onOpenQuickDice, onChann
 
   const imeGuard = createImeGuard(composerTextarea);
   composerTextarea.addEventListener("input", () => {
-    // New text invalidates any prior failed action retry id
-    pendingByChannel.delete(activeChannel);
+    draftRevisionByChannel.set(activeChannel, (draftRevisionByChannel.get(activeChannel) || 0) + 1);
     saveStoredDraft(activeChannel, composerTextarea.value);
     updateCharCounter();
     autoResizeTextarea();
@@ -351,13 +447,36 @@ export function createStageTimeline({ roomId = "", act, onOpenQuickDice, onChann
     el(
       "div",
       { class: "composer-toolbar" },
-      el("div", { class: "composer-toolbar-left" }, channelSeg, npcAliasSelect, proxySpeakerBadge, mentionSelect),
+      el("div", { class: "composer-toolbar-left" }, channelSeg, attachBtn, mentionSelect),
       el("div", { class: "composer-toolbar-right" }, quickDiceBtn)
     ),
+    portrayalCtrl.el,
     mentionChipsWrap,
+    attachBar.el,
     el("div", { class: "composer-input-row" }, composerTextarea, sendBtn),
     noticeBar
   );
+
+  const mediaInputs = bindComposerMediaInputs({
+    formEl: stageComposer,
+    textareaEl: composerTextarea,
+    dropZoneEl: stageComposer,
+    queue: attachQueue,
+    isDisabled: () => !isImageUploadAllowed() || sending,
+    onError: (msg) => {
+      if (msg) toast(msg, "error");
+    },
+  });
+
+  function syncAttachmentUi() {
+    const allowed = isImageUploadAllowed();
+    attachBtn.hidden = !allowed;
+    attachBtn.disabled = !allowed || sending;
+    attachBar.sync(allowed ? attachQueue.getItems(activeChannel) : [], { disabled: !allowed || sending });
+    const uploading = allowed && attachQueue.hasUploading(activeChannel);
+    const hasErr = allowed && attachQueue.hasErrors(activeChannel);
+    sendBtn.disabled = !composerWritable || sending || uploading || hasErr;
+  }
 
   root.append(stageHeader, timelineWrap, draftDock, stageComposer);
 
@@ -511,8 +630,9 @@ export function createStageTimeline({ roomId = "", act, onOpenQuickDice, onChann
     const speakerWrap = el("div", { class: "msg-speaker" });
     const metaWrap = el("div", { class: "msg-meta" });
     const bodyEl = el("div", { class: "msg-body" });
+    const attachmentsHost = el("div", { class: "msg-attachments-host", hidden: true });
 
-    card.append(el("div", { class: "msg-header" }, speakerWrap, metaWrap), bodyEl);
+    card.append(el("div", { class: "msg-header" }, speakerWrap, metaWrap), bodyEl, attachmentsHost);
     populateEventNode(card, ev, canManageChat);
     return card;
   }
@@ -529,11 +649,16 @@ export function createStageTimeline({ roomId = "", act, onOpenQuickDice, onChann
             ? "dm"
             : "ic";
 
-    card.className = `msg-card channel-${chType}${ev.hidden ? " is-hidden" : ""}${ev.kind === "ai" ? " is-ai" : ""}`;
-    const [header, bodyEl] = card.children;
+    const showAvatar = !isTerminal && chType !== "system";
+    card.className = `msg-card channel-${chType}${ev.hidden ? " is-hidden" : ""}${ev.kind === "ai" ? " is-ai" : ""}${showAvatar ? " has-avatar" : ""}`;
+    const [header, bodyEl, attachmentsHost] = card.children;
     const [speakerWrap, metaWrap] = header.children;
     clear(speakerWrap);
     clear(metaWrap);
+    if (attachmentsHost) {
+      clear(attachmentsHost);
+      attachmentsHost.hidden = true;
+    }
 
     if (isTerminal) {
       const isChatMessage = ev.operation === "message" || (!ev.operation && ev.name);
@@ -555,6 +680,7 @@ export function createStageTimeline({ roomId = "", act, onOpenQuickDice, onChann
       if (ev.result !== undefined && ev.result !== null) {
         parts.push(typeof ev.result === "string" ? ev.result : JSON.stringify(ev.result, null, 2));
       }
+      bodyEl.hidden = false;
       bodyEl.textContent = parts.join("\n") || "（无正文）";
       card.dataset.searchText = `${titleText} ${ev.name || ""} ${bodyEl.textContent}`;
       return;
@@ -562,6 +688,21 @@ export function createStageTimeline({ roomId = "", act, onOpenQuickDice, onChann
 
     const hostLabel = ev.portrayal === "host" && ev.identity === "主持 · " + ev.name;
     const identity = compactComposer && hostLabel ? ev.name : ev.identity || ev.name || (chType === "system" ? "系统" : "未知席位");
+    if (showAvatar) {
+      const avatarKind = ev.portrayal === "npc" ? "npc" : ev.kind === "ai" ? "ai" : "human";
+      // Strictly render the immutable snapshot `ev.avatar` recorded at send time
+      speakerWrap.append(
+        createAvatarNode({
+          url: ev.avatar || null,
+          name: identity,
+          fallbackText: identity,
+          kind: avatarKind,
+          size: "sm",
+          className: "msg-avatar",
+          testId: "msg-avatar",
+        })
+      );
+    }
     speakerWrap.append(el("span", { class: "msg-identity" }, identity));
 
     if (ev.name && ev.name !== identity) {
@@ -624,12 +765,27 @@ export function createStageTimeline({ roomId = "", act, onOpenQuickDice, onChann
 
     metaWrap.append(el("span", { class: "msg-time" }, formatTime(ev.at)));
 
+    let attNames = "";
     if (ev.hidden) {
+      bodyEl.hidden = false;
       bodyEl.textContent = "（此消息已被主持隐藏）";
     } else {
-      bodyEl.textContent = ev.text || "";
+      const text = ev.text || "";
+      const attGrid = renderMessageAttachments(ev.attachments, {
+        onOpenLightbox: (list, idx, btn) => openImageLightbox(list, idx, { triggerEl: btn, variant }),
+        onImageLoad: () => {
+          if (isNearBottom) scrollToBottom(false);
+        },
+      });
+      bodyEl.textContent = text;
+      bodyEl.hidden = !text && Boolean(attGrid);
+      if (attGrid && attachmentsHost) {
+        attachmentsHost.append(attGrid);
+        attachmentsHost.hidden = false;
+        attNames = (ev.attachments || []).map((a) => a?.name || "").filter(Boolean).join(" ");
+      }
     }
-    card.dataset.searchText = `${identity} ${ev.name || ""} ${bodyEl.textContent}`;
+    card.dataset.searchText = `${identity} ${ev.name || ""} ${bodyEl.textContent} ${attNames}`;
   }
 
   function getVisibleItemsForActiveChannel(view) {
@@ -750,42 +906,6 @@ export function createStageTimeline({ roomId = "", act, onOpenQuickDice, onChann
     modeIcBtn.classList.toggle("active", activeChannel === "ic");
     modeOocBtn.classList.toggle("active", activeChannel === "ooc");
 
-    // NPC alias dropdown: during combat, ONLY allow the active proxySpeaker (prevents 403!)
-    const inCombat = view.game?.mode === "combat";
-    const proxy = view.game?.proxy;
-    const proxiedUnit = (inCombat && proxy && proxy.seat === view.me?.id)
-      ? (view.game?.initiative || []).find((u) => u.id === proxy.unit && !u.hidden)
-      : null;
-
-    if (activeChannel === "ic" && inCombat) {
-      npcAliasSelect.hidden = true;
-      npcAliasSelect.value = "";
-      if (proxiedUnit) {
-        proxySpeakerBadge.hidden = false;
-        proxySpeakerBadge.textContent = `🎭 战斗代演：${proxiedUnit.name}`;
-      } else {
-        proxySpeakerBadge.hidden = true;
-      }
-    } else {
-      proxySpeakerBadge.hidden = true;
-      const aliases = Array.isArray(view.npcAliases) ? view.npcAliases : [];
-      const showAliases = activeChannel === "ic" && aliases.length > 0;
-      npcAliasSelect.hidden = !showAliases;
-      if (showAliases) {
-        const prevVal = npcAliasSelect.value;
-        const existing = [...npcAliasSelect.options].map((o) => o.value).join("\u0000");
-        const nextSig = ["", ...aliases].join("\u0000");
-        if (existing !== nextSig) {
-          clear(npcAliasSelect);
-          npcAliasSelect.appendChild(el("option", { value: "" }, "以本人身份"));
-          for (const a of aliases) {
-            npcAliasSelect.appendChild(el("option", { value: a }, `代演：${a}`));
-          }
-          npcAliasSelect.value = aliases.includes(prevVal) ? prevVal : "";
-        }
-      }
-    }
-
     // Mention dropdown (preserve)
     const seats = (view.seats || []).filter((s) => s.id !== view.me?.id);
     const seatSig = seats.map((s) => `${s.id}:${s.name}`).join("|");
@@ -837,8 +957,53 @@ export function createStageTimeline({ roomId = "", act, onOpenQuickDice, onChann
     }
     terminalReqBtn.hidden = !writable || !activeChannel.startsWith("terminal/");
 
+    // NPC portrayal control: sync after channel `writable` is known so read-only
+    // listening hosts in DM threads do not see an interactive portrayal bar.
+    // During combat IC, ONLY allow active proxySpeaker (prevents 403).
+    const inCombat = view.game?.mode === "combat";
+    const proxy = view.game?.proxy;
+    const proxiedUnit = (inCombat && proxy && proxy.seat === view.me?.id)
+      ? (view.game?.initiative || []).find((u) => u.id === proxy.unit && !u.hidden)
+      : null;
+    const canPortrayChannel = activeChannel === "ic" || activeChannel.startsWith("dm/");
+    const canNpcPerm =
+      isRoomWritable(view) &&
+      view.kind !== "lounge" &&
+      (hasPerm(view, "npc") || hasPerm(view, "combat"));
+    const allNpcIdentities = normalizeNpcIdentities(view);
+
+    if (activeChannel === "ic" && inCombat) {
+      const proxyCard = proxiedUnit?.card
+        ? (view.game?.cards || []).find((c) => c.id === proxiedUnit.card)
+        : null;
+      portrayalCtrl.sync({
+        view,
+        me: view.me,
+        npcIdentities: proxiedUnit ? allNpcIdentities : [],
+        combatProxy: proxiedUnit
+          ? {
+              name: proxiedUnit.name,
+              cardId: proxiedUnit.card || null,
+              avatar: proxyCard?.avatar || null,
+            }
+          : null,
+        canManageNpcs: canNpcPerm,
+        visible: writable && Boolean(proxiedUnit),
+      });
+    } else {
+      portrayalCtrl.sync({
+        view,
+        me: view.me,
+        npcIdentities: canNpcPerm ? allNpcIdentities : [],
+        combatProxy: null,
+        canManageNpcs: canNpcPerm,
+        visible: writable && canPortrayChannel && canNpcPerm,
+      });
+    }
+
+    composerWritable = writable;
     composerTextarea.disabled = !writable;
-    sendBtn.disabled = !writable || sending;
+    syncAttachmentUi();
     if (!writable) {
       composerTextarea.placeholder = reason;
     } else if (activeChannel === "ic") {
@@ -917,7 +1082,7 @@ export function createStageTimeline({ roomId = "", act, onOpenQuickDice, onChann
       const key = String(item.id);
       const digest = item._isControl
         ? `ctrl|${item.status || ""}|${item.text || ""}|${item.content || ""}|${JSON.stringify(item.result ?? "")}`
-        : `${item.version || 1}|${item.hidden ? 1 : 0}|${item.text || ""}|${item.identity || ""}|${canManageChat ? 1 : 0}`;
+        : `${item.version || 1}|${item.hidden ? 1 : 0}|${item.text || ""}|${item.identity || ""}|${item.name || ""}|${item.portrayal || ""}|${canManageChat ? 1 : 0}|${buildEventMediaSignature(item)}`;
 
       const existing = renderedEvents.get(key);
       if (existing) {
@@ -955,38 +1120,65 @@ export function createStageTimeline({ roomId = "", act, onOpenQuickDice, onChann
   }
 
   async function submitMessage() {
-    if (sending || !currentView) return;
-    const text = composerTextarea.value.trim();
-    if (!text) return;
-
-    sending = true;
-    sendBtn.disabled = true;
+    if (sending || !currentView || !composerWritable) return;
     const channel = activeChannel;
-    const data = { channel, text };
-    if (activeChannel === "ic" && !npcAliasSelect.hidden && npcAliasSelect.value) {
-      data.as = npcAliasSelect.value;
+    const canAttach = isImageUploadAllowed();
+    if (canAttach && attachQueue.hasUploading(channel)) {
+      toast("图片仍在上传中，请等待上传完成后发送", "info");
+      return;
     }
-    if (!activeChannel.startsWith("terminal/") && selectedMentions.length > 0) {
+    if (canAttach && attachQueue.hasErrors(channel)) {
+      toast("有图片上传失败，请重试或移除失败图片后再发送", "error");
+      return;
+    }
+
+    const text = composerTextarea.value.trim();
+    const attachmentIds = canAttach ? attachQueue.getReadyAttachmentIds(channel) : [];
+    if (!text && attachmentIds.length === 0) return;
+
+    const draftRevision = draftRevisionByChannel.get(channel) || 0;
+    sending = true;
+    syncAttachmentUi();
+    const data = { channel, text };
+    if (attachmentIds.length > 0) {
+      data.attachments = attachmentIds;
+    }
+    if ((channel === "ic" || channel.startsWith("dm/")) && !portrayalCtrl.el.hidden) {
+      Object.assign(data, portrayalCtrl.getPayload());
+    }
+    if (!channel.startsWith("terminal/") && selectedMentions.length > 0) {
       data.mentions = [...selectedMentions];
     }
 
-    const signature = JSON.stringify(data);
+    const signature = buildChatIdempotencyKey({
+      channel,
+      text,
+      attachments: attachmentIds,
+      as: data.as || "",
+      asNpc: data.asNpc || "",
+      mentions: data.mentions || [],
+    });
     let attempt = pendingByChannel.get(channel);
     if (attempt?.signature !== signature) {
-      attempt = { signature, id: uid("chat") };
+      attempt = { signature, id: uid("chat"), attachmentIds };
       pendingByChannel.set(channel, attempt);
     }
     try {
       const response = await act("chat.send", data, attempt.id);
+      if (destroyed) return;
       const delivery = mentionNotice(response, currentView?.seats);
       if (delivery && activeChannel === channel && composerTextarea.isConnected) toast(delivery, "info", 6000);
       if (pendingByChannel.get(channel) === attempt) {
         pendingByChannel.delete(channel);
-        saveStoredDraft(channel, "");
+        const draftChanged = (draftRevisionByChannel.get(channel) || 0) !== draftRevision;
+        if (!draftChanged) saveStoredDraft(channel, "");
+        if (attachmentIds.length) attachQueue.clearChannel(channel);
         if (activeChannel === channel) {
-          composerTextarea.value = "";
-          updateCharCounter();
-          autoResizeTextarea();
+          if (!draftChanged) {
+            composerTextarea.value = "";
+            updateCharCounter();
+            autoResizeTextarea();
+          }
           selectedMentions = [];
           mentionSelect.value = "";
           renderMentionChips();
@@ -994,14 +1186,18 @@ export function createStageTimeline({ roomId = "", act, onOpenQuickDice, onChann
         }
       }
     } catch (err) {
-      if (err.status >= 400 && err.status < 500 && pendingByChannel.get(channel) === attempt) {
+      if (destroyed) return;
+      if (err.status >= 400 && err.status < 500 && err.status !== 408 && pendingByChannel.get(channel) === attempt) {
         pendingByChannel.delete(channel);
       }
-      toast(err.message || "发送失败", "error");
+      // Keep textarea text and uploaded attachments intact on send failure for safe retry
+      toast(err.message || "发送失败，已保留当前输入内容，可直接重试", "error");
     } finally {
       sending = false;
-      updateComposerChrome(currentView);
-      if (activeChannel === channel && document.activeElement === sendBtn) composerTextarea.focus();
+      if (!destroyed) {
+        updateComposerChrome(currentView);
+        if (activeChannel === channel && document.activeElement === sendBtn) composerTextarea.focus();
+      }
     }
   }
 
@@ -1009,6 +1205,8 @@ export function createStageTimeline({ roomId = "", act, onOpenQuickDice, onChann
     if (activeChannel === nextChannel) return;
     saveStoredDraft(activeChannel, composerTextarea.value);
     activeChannel = nextChannel;
+    portrayalCtrl.resetToSelf();
+    attachQueue.setChannel(activeChannel);
     searchFilter = "";
     searchInput.value = "";
     searchOpen = false;
@@ -1028,6 +1226,8 @@ export function createStageTimeline({ roomId = "", act, onOpenQuickDice, onChann
       updateStageHeader(currentView);
       updateComposerChrome(currentView);
       syncMessages(currentView, true);
+    } else {
+      syncAttachmentUi();
     }
     if (onChannelChange) onChannelChange(activeChannel);
   }
@@ -1044,11 +1244,19 @@ export function createStageTimeline({ roomId = "", act, onOpenQuickDice, onChann
       else updateJumpButtonVisibility();
     },
     destroy() {
+      destroyed = true;
       resizeObserver?.disconnect();
       if (scrollSettleTimer) {
         clearTimeout(scrollSettleTimer);
         scrollSettleTimer = null;
       }
+      if (activeNpcDialog?.dialog?.open) {
+        try { activeNpcDialog.dialog.close(); } catch {}
+      }
+      activeNpcDialog = null;
+      attachQueue.destroy();
+      mediaInputs.destroy();
+      attachBar.destroy();
     },
     update(view) {
       const isFirstLoad = currentView === null;
@@ -1057,6 +1265,7 @@ export function createStageTimeline({ roomId = "", act, onOpenQuickDice, onChann
       // In lounge rooms, default main stage to OOC
       if (isFirstLoad && view.kind === "lounge" && activeChannel === "ic") {
         activeChannel = "ooc";
+        attachQueue.setChannel("ooc");
       }
       if (isFirstLoad) {
         const restored = loadStoredDraft(activeChannel);
@@ -1076,7 +1285,12 @@ export function createStageTimeline({ roomId = "", act, onOpenQuickDice, onChann
       for (const channel of new Set([...draftByChannel.keys(), ...pendingByChannel.keys()])) {
         if (allowed.has(channel)) continue;
         saveStoredDraft(channel, "");
+        draftRevisionByChannel.delete(channel);
         pendingByChannel.delete(channel);
+        attachQueue.clearChannel(channel);
+      }
+      if (activeNpcDialog?.dialog?.open) {
+        activeNpcDialog.updateNpcs(normalizeNpcIdentities(view));
       }
 
       updateStageHeader(view);
@@ -1086,3 +1300,5 @@ export function createStageTimeline({ roomId = "", act, onOpenQuickDice, onChann
     },
   };
 }
+
+export { createStageTimeline as createTimeline };

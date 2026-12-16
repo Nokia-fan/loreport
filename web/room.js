@@ -1,6 +1,34 @@
 import { renderGame } from "./game.js";
 import { renderScenes } from "./scenes.js";
 import { agentAddress, agentInstructions, copyAgentInstructions, inviteSiteInfo, legacyAiSeatNote, mentionNotice } from "./agents.js";
+import {
+  buildChatIdempotencyKey,
+  buildEventMediaSignature,
+  createAttachmentQueue,
+  createMediaClient,
+  encodePortrayalValue,
+  isPersistedNpcId,
+  moduleNpc,
+  normalizeAttachments,
+  normalizeDesktopBackground,
+  normalizeNpcIdentities,
+  resolvePortrayalSelection,
+  sanitizeMediaUrl,
+} from "./media-shared.js";
+import {
+  bindComposerMediaInputs,
+  closeAllMediaDialogs,
+  createAvatarNode,
+  createBackdropController,
+  createComposerAttachmentsBar,
+  createPortrayalControl,
+  openAvatarDialog,
+  openBackdropDialog,
+  openImageLightbox,
+  openNpcManagerDialog,
+  renderMessageAttachments,
+  updateAvatarNode,
+} from "./media-ui.js";
 
 const esc = (value) =>
   String(value ?? "").replace(
@@ -274,7 +302,7 @@ export function mountRoom(root, ctx) {
   const roomHash = ctx.roomId
     ? `#room/${encodeURIComponent(ctx.roomId)}`
     : location.hash || "";
-  root.innerHTML = `<div class="room-shell"><header class="room-header"><div><span class="room-eyebrow">LOREPORT / 跑团工作台</span><div class="room-title-row"><h1 data-room-name>房间</h1><span class="room-ruleset-badge" data-room-ruleset hidden></span></div></div><div class="room-header-actions"><button class="room-icon-button" type="button" data-action="full-chat" aria-pressed="false">聊天全屏</button><span class="room-live"><i></i> <span data-room-state>实时房间</span></span><button class="room-icon-button" data-action="archive" data-archive>结团封存</button><button class="room-icon-button" data-action="freeze" data-freeze>冻结 AI</button><button class="room-icon-button" data-action="invite">邀请</button><button class="room-icon-button" data-action="settings">房间设置</button><button class="room-icon-button room-danger-button" type="button" data-action="leave-room" data-leave-room hidden>退出房间</button><nav class="room-ui-switcher" aria-label="界面切换" data-testid="ui-switcher"><a class="room-ui-switcher-item active" href="/?ui=classic${esc(roomHash)}" data-action="switch-ui" data-ui-version="classic" data-testid="ui-switch-classic" aria-current="page" title="经典界面">经典</a><a class="room-ui-switcher-item" href="/v2/${esc(roomHash)}" data-action="switch-ui" data-ui-version="v2" data-testid="ui-switch-v2" title="Studio V2 工坊">V2</a><a class="room-ui-switcher-item" href="/v3/${esc(roomHash)}" data-action="switch-ui" data-ui-version="v3" data-testid="ui-switch-v3" title="幕间跑团桌 V3">V3</a></nav><button class="room-icon-button" data-action="leave">离开</button></div></header><div class="room-layout"><aside class="room-sidebar"><div data-navigation></div><div data-members></div><div data-audio></div></aside><main class="room-main"><div class="room-main-top"><div><span class="room-eyebrow">ROOM CHANNEL</span><h2 data-channel-title>场内叙事</h2><p data-channel-hint></p></div><button class="room-icon-button" data-action="thread">＋ 新建私聊</button></div><div class="room-thinking-banner" data-thinking-banner role="status" aria-live="polite" hidden><span class="room-thinking-dot" aria-hidden="true"></span><span data-thinking-text></span></div><div class="room-messages-wrap"><div class="room-messages" data-messages tabindex="0" aria-label="聊天消息流"></div><button class="room-jump-bottom" type="button" data-action="scroll-bottom" data-jump-bottom hidden aria-label="回到底部"><span class="room-jump-icon" aria-hidden="true">↓</span><span data-jump-label>回到底部</span><span class="room-jump-badge" data-jump-count hidden>0</span></button></div><div data-composer></div></main><div class="room-divider" role="separator" tabindex="0" aria-label="调整聊天和工具区宽度" aria-orientation="vertical" aria-valuemin="0" aria-valuemax="100" aria-valuenow="38"></div><aside class="room-workspace"><div class="room-workspace-head"><div><span class="room-eyebrow" data-workspace-eyebrow>TABLE TOOLS</span><h2 data-workspace-title>游戏桌面</h2></div><button class="room-icon-button" data-action="expand" title="展开工具区">↗</button></div><div class="room-tabs"><button data-panel="game">战斗与角色</button><button data-panel="scenes">地图与线索</button><button data-panel="library">模组与 NPC</button><button data-panel="review">草稿与记录<span class="room-tab-badge" data-draft-badge hidden></span></button></div><div class="room-workspace-content"><div data-game></div><div data-scenes hidden></div><div data-library hidden></div><div data-review hidden></div></div></aside></div><div data-modal></div></div>`;
+  root.innerHTML = `<div class="room-shell"><header class="room-header"><div><span class="room-eyebrow">LOREPORT / 跑团工作台</span><div class="room-title-row"><h1 data-room-name>房间</h1><span class="room-ruleset-badge" data-room-ruleset hidden></span></div></div><div class="room-header-actions"><button class="room-icon-button" type="button" data-action="full-chat" aria-pressed="false">聊天全屏</button><span class="room-live"><i></i> <span data-room-state>实时房间</span></span><button class="room-icon-button" data-action="archive" data-archive>结团封存</button><button class="room-icon-button" data-action="freeze" data-freeze>冻结 AI</button><button class="room-icon-button" data-action="invite">邀请</button><button class="room-icon-button" type="button" data-action="room-backdrop" data-backdrop data-testid="room-backdrop-btn">桌面背景</button><button class="room-icon-button" data-action="settings">房间设置</button><button class="room-icon-button room-danger-button" type="button" data-action="leave-room" data-leave-room hidden>退出房间</button><nav class="room-ui-switcher" aria-label="界面切换" data-testid="ui-switcher"><a class="room-ui-switcher-item active" href="/?ui=classic${esc(roomHash)}" data-action="switch-ui" data-ui-version="classic" data-testid="ui-switch-classic" aria-current="page" title="经典界面">经典</a><a class="room-ui-switcher-item" href="/v2/${esc(roomHash)}" data-action="switch-ui" data-ui-version="v2" data-testid="ui-switch-v2" title="Studio V2 工坊">V2</a><a class="room-ui-switcher-item" href="/v3/${esc(roomHash)}" data-action="switch-ui" data-ui-version="v3" data-testid="ui-switch-v3" title="幕间跑团桌 V3">V3</a></nav><button class="room-icon-button" data-action="leave">离开</button></div></header><div class="room-layout"><aside class="room-sidebar"><div data-navigation></div><div data-members></div><div data-audio></div></aside><main class="room-main"><div class="room-main-top"><div><span class="room-eyebrow">ROOM CHANNEL</span><h2 data-channel-title>场内叙事</h2><p data-channel-hint></p></div><button class="room-icon-button" data-action="thread">＋ 新建私聊</button></div><div class="room-thinking-banner" data-thinking-banner role="status" aria-live="polite" hidden><span class="room-thinking-dot" aria-hidden="true"></span><span data-thinking-text></span></div><div class="room-messages-wrap"><div class="room-messages" data-messages tabindex="0" aria-label="聊天消息流"></div><button class="room-jump-bottom" type="button" data-action="scroll-bottom" data-jump-bottom hidden aria-label="回到底部"><span class="room-jump-icon" aria-hidden="true">↓</span><span data-jump-label>回到底部</span><span class="room-jump-badge" data-jump-count hidden>0</span></button></div><div data-composer></div></main><div class="room-divider" role="separator" tabindex="0" aria-label="调整聊天和工具区宽度" aria-orientation="vertical" aria-valuemin="0" aria-valuemax="100" aria-valuenow="38"></div><aside class="room-workspace"><div class="room-workspace-head"><div><span class="room-eyebrow" data-workspace-eyebrow>TABLE TOOLS</span><h2 data-workspace-title>游戏桌面</h2></div><button class="room-icon-button" data-action="expand" title="展开工具区">↗</button></div><div class="room-tabs"><button data-panel="game">战斗与角色</button><button data-panel="scenes">地图与线索</button><button data-panel="library">模组与 NPC</button><button data-panel="review">草稿与记录<span class="room-tab-badge" data-draft-badge hidden></span></button></div><div class="room-workspace-content"><div data-game></div><div data-scenes hidden></div><div data-library hidden></div><div data-review hidden></div></div></aside></div><div data-modal></div></div>`;
   const q = (s) => root.querySelector(s);
   const shell = q(".room-shell");
   const layout = q(".room-layout");
@@ -378,6 +406,35 @@ export function mountRoom(root, ctx) {
     );
   const controlTargets = () => controlSeats().filter((s) => !isStandby(s));
   const notify = (msg, type = "error") => ctx.notify?.(msg, type);
+  const mediaApi = createMediaClient({ onAuthInvalid: ctx.onAuthInvalid });
+  const canManageNpcs = () =>
+    !view.archived &&
+    !view.siteArchived &&
+    view.kind !== "lounge" &&
+    (can("npc") || can("combat"));
+  const canSendImages = () =>
+    !view.siteArchived &&
+    channel !== "system" &&
+    !channel.startsWith("terminal/") &&
+    !(view.archived && channel === "ic") &&
+    !(channel === "ic" && mySeat()?.role === "observer") &&
+    !(channel.startsWith("dm/") && !canWriteThread());
+  const backdropCtrl = createBackdropController(q(".room-main"), {
+    onLoadError: (msg) => {
+      if (!destroyed) notify(msg, "error");
+    },
+  });
+  let activeBackdropDialog = null;
+  let activeNpcDialog = null;
+  let activeSeatAvatarDialog = null;
+  let activeModuleAvatarDialog = null;
+  const closeDialogSafely = (dlg) => {
+    if (dlg?.open) {
+      try {
+        dlg.close();
+      } catch {}
+    }
+  };
   const runRaw = async (op, data, clientId) => {
     if (view.siteArchived) {
       throw new Error("站点管理员已将房间设为只读");
@@ -740,9 +797,13 @@ export function mountRoom(root, ctx) {
     return { state, text, reason, tooltip };
   };
   const updateMemberNode = (btn, s, lounge) => {
-    const avatar = btn.querySelector(".room-avatar");
-    avatar.style.setProperty("--avatar-color", color(s.id));
-    avatar.textContent = (s.name || "?").slice(0, 1);
+    const avatar = btn.querySelector(".lp-avatar");
+    updateAvatarNode(avatar, {
+      url: s.avatar || null,
+      name: s.name || "",
+      fallbackText: s.name || "?",
+      kind: s.kind === "ai" ? "ai" : "human",
+    });
     btn.querySelector(".room-member-info strong").textContent = s.name || "";
     btn.querySelector(".room-member-info small").textContent =
       `${lounge ? "" : `${label(s.role)} · `}${label(s.kind)} · ${label(s.status)}`;
@@ -770,7 +831,16 @@ export function mountRoom(root, ctx) {
     const btn = dom("button", "room-member");
     btn.type = "button";
     btn.dataset.seat = s.id;
-    const avatar = dom("span", "room-avatar");
+    const avatar = createAvatarNode({
+      url: s.avatar || null,
+      name: s.name || "",
+      fallbackText: s.name || "?",
+      kind: s.kind === "ai" ? "ai" : "human",
+      size: "md",
+      shape: "rounded",
+      className: "room-member-avatar",
+      testId: `member-avatar-${s.id}`,
+    });
     const info = dom("span", "room-member-info");
     info.append(dom("strong"), dom("small"));
     const healthBadge = dom("span", "room-health-badge");
@@ -791,6 +861,7 @@ export function mountRoom(root, ctx) {
       list.map((s) => [
         s.id,
         s.name,
+        s.avatar || "",
         s.role,
         s.kind,
         s.status,
@@ -809,6 +880,7 @@ export function mountRoom(root, ctx) {
       const itemSig = JSON.stringify([
         lounge,
         s.name,
+        s.avatar || "",
         s.role,
         s.kind,
         s.status,
@@ -1152,9 +1224,32 @@ export function mountRoom(root, ctx) {
     const voice = portrait(event);
     const speaker = identity(event);
     article.className = `room-message room-message-voice-${voice}${event.hidden ? " is-hidden" : ""}`;
-    const avatar = dom("span", `room-avatar room-avatar-${voice}`, speaker.slice(0, 1));
+    // Strictly render the immutable event snapshot avatar (never look up live seat/NPC avatar).
+    const avatar = dom("span", `room-avatar room-avatar-${voice}`);
     avatar.setAttribute("aria-hidden", "true");
     avatar.style.setProperty("--avatar-color", portraitColor(event, voice));
+    avatar.append(dom("span", "room-avatar-fallback", speaker.slice(0, 1)));
+    const safeAvatarUrl =
+      voice !== "system" ? sanitizeMediaUrl(event.avatar) : null;
+    if (safeAvatarUrl) {
+      const img = dom("img", "room-avatar-img");
+      img.alt = "";
+      img.loading = "lazy";
+      img.decoding = "async";
+      img.draggable = false;
+      img.addEventListener("load", () => {
+        avatar.classList.add("has-avatar-img");
+      });
+      img.addEventListener("error", () => {
+        img.remove();
+        avatar.classList.remove("has-avatar-img");
+      });
+      img.src = safeAvatarUrl;
+      avatar.append(img);
+      if (img.complete && img.naturalWidth > 0) {
+        avatar.classList.add("has-avatar-img");
+      }
+    }
     const body = dom("div", "room-message-body");
     const meta = dom("div", "room-message-meta");
     meta.append(
@@ -1177,12 +1272,33 @@ export function mountRoom(root, ctx) {
       editBtn.hidden = archived;
       meta.append(editBtn);
     }
-    const textEl = dom(
-      "div",
-      "room-message-text",
-      event.hidden && !manageable ? "此消息已隐藏" : event.text,
-    );
-    body.append(meta, textEl);
+    const visibleAttachments =
+      event.hidden && !manageable ? [] : normalizeAttachments(event.attachments);
+    const displayText =
+      event.hidden && !manageable ? "此消息已隐藏" : (event.text || "");
+    body.append(meta);
+    if (displayText || !visibleAttachments.length) {
+      body.append(dom("div", "room-message-text", displayText));
+    }
+    if (visibleAttachments.length) {
+      const attGrid = renderMessageAttachments(visibleAttachments, {
+        testIdPrefix: "msg",
+        onOpenLightbox: (list, idx, trigger) => {
+          openImageLightbox(list, idx, {
+            triggerEl: trigger,
+            variant: "classic",
+          });
+        },
+        onImageLoad: () => {
+          if (stickToBottom && !jumpScrollPending) {
+            messagesBox.scrollTop = messagesBox.scrollHeight;
+            lastMessagesScrollTop = messagesBox.scrollTop;
+          }
+          updateJumpButton();
+        },
+      });
+      if (attGrid) body.append(attGrid);
+    }
     article.replaceChildren(avatar, body);
   };
 
@@ -1331,6 +1447,7 @@ export function mountRoom(root, ctx) {
         event.portrayal,
         event.at,
         event.seat,
+        buildEventMediaSignature(event),
         manageable,
         archived,
       ]);
@@ -1419,30 +1536,64 @@ export function mountRoom(root, ctx) {
   const composerForm = dom("form", "room-composer");
   composerForm.dataset.form = "chat";
   const composerTools = dom("div", "room-composer-tools");
-  const asLabel = dom("label");
-  const asSelect = dom("select");
-  asSelect.name = "as";
-  asLabel.append(document.createTextNode("发言身份 "), asSelect);
+  const openRoomNpcManager = (triggerEl = null) => {
+    closeDialogSafely(activeNpcDialog?.dialog);
+    activeNpcDialog = openNpcManagerDialog({
+      roomId: ctx.roomId || view.id || "",
+      npcs: normalizeNpcIdentities(view),
+      canManage: canManageNpcs(),
+      canManageCards: can("cards") || can("*"),
+      onSaveNpc: (npcData) => runRaw("npc.save", npcData),
+      onDeleteNpc: (npc) => runRaw("npc.delete", { id: npc.id }),
+      onSelectPortrayal: (npc) => {
+        const canPortrayHere =
+          channel === "ic" || (channel.startsWith("dm/") && canWriteThread());
+        if (!canPortrayHere) {
+          channel = "ic";
+          unreadByChannel.delete(channel);
+          render();
+        }
+        portrayalCtrl.setValue(encodePortrayalValue(npc));
+      },
+      onAuthInvalid: ctx.onAuthInvalid,
+      client: mediaApi,
+      triggerEl,
+      variant: "classic",
+    });
+  };
+  const portrayalCtrl = createPortrayalControl({
+    onManageNpcs: (btn) => openRoomNpcManager(btn),
+    testIdPrefix: "composer",
+  });
   const mentionLabel = dom("label");
   const mentionSelect = dom("select");
   mentionSelect.name = "mention";
   mentionLabel.append(document.createTextNode("提及 "), mentionSelect);
   const icHint = dom("span", "", "括号可用于行内场外话");
-  composerTools.append(asLabel, mentionLabel, icHint);
+  composerTools.append(portrayalCtrl.el, mentionLabel, icHint);
   const composerTextarea = dom("textarea");
   composerTextarea.name = "text";
   composerTextarea.setAttribute("aria-label", "消息");
   composerTextarea.rows = 3;
   composerTextarea.maxLength = 16000;
-  composerTextarea.required = true;
   const composerBottom = dom("div", "room-composer-bottom");
+  const imagePickBtn = dom("button", "room-icon-button room-image-btn", "＋ 图片");
+  imagePickBtn.type = "button";
+  imagePickBtn.dataset.testid = "composer-image-btn";
+  imagePickBtn.title = "添加图片（支持选择、粘贴截图或拖拽）";
+  const composerHintSpan = dom(
+    "span",
+    "room-composer-hint",
+    "Enter 发送 · Shift + Enter 换行",
+  );
   const controlBtn = dom("button", "room-icon-button", "本机操作请求");
   controlBtn.type = "button";
   controlBtn.dataset.action = "control";
   const sendBtn = dom("button", "room-primary", "发送 ↗");
   sendBtn.type = "submit";
   composerBottom.append(
-    dom("span", "", "Enter 发送 · Shift + Enter 换行"),
+    imagePickBtn,
+    composerHintSpan,
     controlBtn,
     sendBtn,
   );
@@ -1451,12 +1602,55 @@ export function mountRoom(root, ctx) {
     "room-muted room-small",
     `${standbyReason}，本机操作暂不可用。`,
   );
+  const pendingChatIds = new Map();
+  let attachmentsBar = null;
+  const syncComposerMediaState = () => {
+    const imagesAllowed = canSendImages();
+    imagePickBtn.hidden = !imagesAllowed;
+    imagePickBtn.disabled = !imagesAllowed || sending;
+    attachmentsBar?.sync(
+      imagesAllowed ? attachmentQueue.getItems(channel) : [],
+      { disabled: sending || !imagesAllowed },
+    );
+    sendBtn.disabled = sending || (imagesAllowed && attachmentQueue.hasUploading(channel));
+  };
+  const attachmentQueue = createAttachmentQueue({
+    roomId: ctx.roomId || "",
+    client: mediaApi,
+    canDiscard: (id, ch) => !pendingChatIds.get(ch)?.attachmentIds.includes(id),
+    onChange: (_items, ch) => {
+      if (ch === channel) syncComposerMediaState();
+    },
+    onError: (msg) => {
+      if (msg && !destroyed) notify(msg, "error");
+    },
+  });
+  attachmentsBar = createComposerAttachmentsBar({
+    queue: attachmentQueue,
+    testIdPrefix: "composer",
+    onOpenLightbox: (list, idx, trigger) => {
+      openImageLightbox(list, idx, { triggerEl: trigger, variant: "classic" });
+    },
+  });
   composerForm.append(
     composerTools,
     composerTextarea,
+    attachmentsBar.el,
     composerBottom,
     controlUnavailableEl,
   );
+  const composerMediaInputs = bindComposerMediaInputs({
+    formEl: composerForm,
+    textareaEl: composerTextarea,
+    dropZoneEl: composerForm,
+    queue: attachmentQueue,
+    isDisabled: () => sending || !canSendImages() || !composerForm.isConnected,
+    onError: (msg) => {
+      if (msg && !destroyed) notify(msg, "error");
+    },
+  });
+  const onImagePickClick = () => composerMediaInputs.openPicker();
+  imagePickBtn.addEventListener("click", onImagePickClick);
   let composerChannel = null;
   const channelDrafts = new Map();
   const channelDraftSeq = new Map();
@@ -1510,27 +1704,39 @@ export function mountRoom(root, ctx) {
     const terminalStandby = isStandby(terminalSeat());
     const controlAvailable = controlTargets().length > 0;
     const controlUnavailable = !controlAvailable && controlSeats().some(isStandby);
-    const aliases = (() => {
-      const g = view.game || {};
-      if (g.mode === "combat") {
-        const proxy = g.proxy || {};
-        return proxy.seat === myId()
-          ? (g.initiative || [])
-              .filter((u) => u.id === proxy.unit)
-              .map((u) => u.name)
-          : [];
+    const g = view.game || {};
+    const inCombatIc = g.mode === "combat" && channel === "ic";
+    let combatProxy = null;
+    if (inCombatIc) {
+      const proxy = g.proxy || {};
+      if (proxy.seat === myId()) {
+        const unit = (g.initiative || []).find(
+          (u) => u.id === proxy.unit && !u.hidden,
+        );
+        if (unit) {
+          const card = unit.card && g.cards?.find((c) => c.id === unit.card);
+          combatProxy = { name: unit.name, cardId: unit.card || null, avatar: card?.avatar || null };
+        }
       }
-      return view.npcAliases || [];
-    })();
+    }
+    const npcList = normalizeNpcIdentities(view);
+    const manageNpcs = canManageNpcs();
+    const myCurrentSeat = mySeat();
     const signature = JSON.stringify([
       channel,
       view.archived,
       view.siteArchived,
       view.kind,
       myId(),
-      mySeat()?.role,
+      myCurrentSeat?.role,
+      myCurrentSeat?.name,
+      myCurrentSeat?.avatar || "",
+      typeof view.me === "object" ? view.me?.avatar || "" : "",
       canWriteThread(),
-      aliases,
+      manageNpcs,
+      inCombatIc,
+      combatProxy,
+      npcList.map((n) => [n.id, n.name, n.avatar || "", n.source]),
       terminalStandby,
       controlAvailable,
       controlUnavailable,
@@ -1544,6 +1750,14 @@ export function mountRoom(root, ctx) {
     composerChannel = channel;
     composerBox.dataset.channel = channel;
     composerBox.dataset.signature = signature;
+    attachmentQueue.setChannel(channel);
+
+    if (!sameChannel) {
+      composerTextarea.value = readDraft(channel);
+      portrayalCtrl.resetToSelf();
+      mention = "";
+      mentionSelect.value = "";
+    }
 
     let noteText = "";
     if (view.siteArchived) {
@@ -1555,7 +1769,7 @@ export function mountRoom(root, ctx) {
     } else if (view.archived && channel === "ic") {
       noteText = "本团已封存，场内记录只读；可前往场外或私聊复盘。";
     } else if (
-      (channel === "ic" && mySeat()?.role === "observer") ||
+      (channel === "ic" && myCurrentSeat?.role === "observer") ||
       (channel.startsWith("dm/") && !canWriteThread())
     ) {
       noteText = "当前席位可查阅此频道。";
@@ -1571,23 +1785,44 @@ export function mountRoom(root, ctx) {
     if (composerBox.firstChild !== composerForm || composerBox.childNodes.length !== 1) {
       composerBox.replaceChildren(composerForm);
     }
-    if (!sameChannel) {
-      composerTextarea.value = readDraft(channel);
-      asSelect.value = "";
-      mention = "";
-      mentionSelect.value = "";
-    }
-    const showAliases = aliases.length > 0 && channel === "ic";
-    asLabel.hidden = !showAliases;
-    asSelect.disabled = !showAliases;
-    if (showAliases) {
-      syncSelectOptions(
-        asSelect,
-        [["", "当前席位 / 中立主持"], ...aliases.map((name) => [name, name])],
-        "",
-      );
-    } else {
-      asSelect.value = "";
+    const canPortrayChannel =
+      channel === "ic" || (channel.startsWith("dm/") && canWriteThread());
+    const showPortrayal =
+      canPortrayChannel &&
+      view.kind !== "lounge" &&
+      !view.archived &&
+      !view.siteArchived &&
+      myCurrentSeat?.role !== "observer" &&
+      (inCombatIc ? Boolean(combatProxy) : npcList.length > 0 || manageNpcs);
+    portrayalCtrl.sync({
+      view,
+      me: myCurrentSeat,
+      npcIdentities: npcList,
+      combatProxy,
+      canManageNpcs: manageNpcs,
+      visible: showPortrayal,
+    });
+    if (showPortrayal && !combatProxy) {
+      const nameCounts = new Map();
+      for (const n of npcList) {
+        nameCounts.set(n.name, (nameCounts.get(n.name) || 0) + 1);
+      }
+      for (const opt of portrayalCtrl.selectEl.options) {
+        if (!opt.value) continue;
+        const sel = resolvePortrayalSelection(opt.value, npcList);
+        if (sel.npc?.name) {
+          const dup = (nameCounts.get(sel.npc.name) || 0) > 1;
+          const suffix = dup
+            ? sel.npc.source === "card"
+              ? " · 角色卡"
+              : sel.npc.source === "module"
+                ? " · 模组"
+                : ""
+            : "";
+          const desired = `${sel.npc.name}${suffix}`;
+          if (opt.textContent !== desired) opt.textContent = desired;
+        }
+      }
     }
     syncSelectOptions(
       mentionSelect,
@@ -1602,29 +1837,34 @@ export function mountRoom(root, ctx) {
     icHint.hidden = channel !== "ic";
     const placeholder =
       channel === "ic"
-        ? "写下行动、台词，或一段故事…"
+        ? "写下行动、台词，或粘贴/拖入图片…"
         : channel === "ooc" && view.kind !== "lounge" && !view.archived
-          ? "场外闲聊（不会打断场内 AI 思考）…"
+          ? "场外闲聊（不会打断场内 AI 思考，支持发图）…"
           : channel.startsWith("terminal/")
             ? "向 AI 管理员终端发送消息…"
-            : "输入消息…";
+            : "输入消息或添加图片…";
     if (composerTextarea.placeholder !== placeholder)
       composerTextarea.placeholder = placeholder;
     controlBtn.hidden = !controlAvailable;
     controlUnavailableEl.hidden = !controlUnavailable;
+    syncComposerMediaState();
   };
 
   const library = () => {
     const container = q("[data-library]");
-    const archived = !!view.archived;
+    const archived = !!view.archived || !!view.siteArchived;
     const canCards = can("cards");
     const canCombat = can("combat");
     const canModules = can("modules");
+    const manageNpcs = canManageNpcs();
+    const npcList = normalizeNpcIdentities(view);
     const signature = JSON.stringify([
       view.modules,
+      npcList.map((n) => [n.id, n.name, n.avatar || "", n.moduleId || ""]),
       canCards,
       canCombat,
       canModules,
+      manageNpcs,
       archived,
     ]);
     if (signature === container.dataset.signature) return;
@@ -1638,11 +1878,20 @@ export function mountRoom(root, ctx) {
     const head = dom("div", "room-panel-heading");
     const headTitle = dom("div");
     headTitle.append(dom("h3", "", "模组与 NPC"));
+    const headBtns = dom("div", "room-panel-heading-actions");
+    if (manageNpcs) {
+      const manageNpcBtn = dom("button", "room-small-button", "管理 NPC 头像");
+      manageNpcBtn.type = "button";
+      manageNpcBtn.dataset.action = "manage-npcs";
+      manageNpcBtn.dataset.testid = "library-manage-npcs";
+      headBtns.append(manageNpcBtn);
+    }
     const newBtn = dom("button", "room-small-button", "＋ 新建");
     newBtn.type = "button";
     newBtn.dataset.action = "module-new";
     newBtn.hidden = archived || !canModules;
-    head.append(headTitle, newBtn);
+    headBtns.append(newBtn);
+    head.append(headTitle, headBtns);
 
     const listWrap = dom("div", "room-library-list");
     const modules = view.modules || [];
@@ -1651,6 +1900,7 @@ export function mountRoom(root, ctx) {
     } else {
       for (const m of modules) {
         const template = isTemplate(m.kind);
+        const linkedNpc = template ? moduleNpc(npcList, m) : null;
         const fields = [
           m.appearance,
           ...Object.entries(m.core || {}).map(([key, value]) => `${key} ${value}`),
@@ -1663,11 +1913,26 @@ export function mountRoom(root, ctx) {
         ].filter(Boolean);
         const card = dom("article", "room-library-card");
         const info = dom("div");
-        info.append(
+        const titleLine = dom("div", "room-library-card-head");
+        if (template) {
+          titleLine.append(
+            createAvatarNode({
+              url: linkedNpc?.avatar || null,
+              name: m.name || "NPC",
+              fallbackText: m.name || "N",
+              kind: "npc",
+              size: "sm",
+              testId: `library-npc-avatar-${m.id}`,
+            }),
+          );
+        }
+        const titleMeta = dom("div", "room-library-card-title");
+        titleMeta.append(
           dom("span", "room-chip", moduleType[m.kind] || moduleType.module),
           dom("h4", "", m.name || ""),
-          dom("p", "", m.text || ""),
         );
+        titleLine.append(titleMeta);
+        info.append(titleLine, dom("p", "", m.text || ""));
         if (template && fields.length) {
           const details = dom("details");
           details.dataset.moduleDetail = String(m.id);
@@ -1678,6 +1943,17 @@ export function mountRoom(root, ctx) {
           info.append(details);
         }
         const actionsWrap = dom("div");
+        if (template && manageNpcs && (!linkedNpc?.cardId || canCards)) {
+          const avBtn = dom(
+            "button",
+            "",
+            linkedNpc?.avatar ? "更换头像" : "设置头像",
+          );
+          avBtn.type = "button";
+          avBtn.dataset.moduleAvatar = m.id;
+          avBtn.dataset.testid = `library-npc-avatar-btn-${m.id}`;
+          actionsWrap.append(avBtn);
+        }
         if (template && canCards) {
           const spawnBtn = dom("button", "", "生成角色卡");
           spawnBtn.type = "button";
@@ -1872,6 +2148,12 @@ export function mountRoom(root, ctx) {
       : "冻结 AI";
     q('[data-action="settings"]').hidden =
       lounge || view.siteArchived || mySeat()?.role !== "kp";
+    const backdropBtn = q("[data-backdrop]");
+    if (backdropBtn) {
+      backdropBtn.hidden = view.siteArchived || mySeat()?.kind !== "human";
+    }
+    backdropCtrl.apply(view.desktopBackground);
+    activeNpcDialog?.updateNpcs?.(normalizeNpcIdentities(view));
     q('[data-action="invite"]').hidden =
       lounge || view.siteArchived || !view.invite;
     q("[data-leave-room]").hidden =
@@ -1944,7 +2226,7 @@ export function mountRoom(root, ctx) {
           ["fuzzy", "模糊伤势"],
         ],
         s.teamHP,
-      )}</select></label><div class="room-form-row"><label>规则名称<input name="rule" maxlength="48" required value="${esc(s.rule || "通用")}"></label><label data-dnd-dc-field ${ruleset === "coc" ? "hidden" : ""}>D&amp;D 默认难度<input name="dndDC" type="number" min="1" max="40" required value="${esc(s.dndDC ?? 10)}"></label></div><div class="room-form-row"><label>公屏 AI 连续回复上限<input type="number" name="publicLimit" min="0" max="100" value="${esc(s.publicLimit ?? 3)}"></label><label>私聊 AI 连续回复上限<input type="number" name="privateLimit" min="0" max="100" value="${esc(s.privateLimit ?? 3)}"></label></div><label class="room-check"><input type="checkbox" name="cardApproval" ${s.cardApproval ? "checked" : ""}> 玩家角色卡修改需审核</label><label class="room-check"><input type="checkbox" name="map_move_approval" ${s.map_move_approval ? "checked" : ""}> 玩家移动棋子需审核</label><label class="room-check"><input type="checkbox" name="frozen" ${s.frozen ? "checked" : ""}> 冻结所有 AI 自动响应</label><button class="room-primary">保存设置</button></form>`,
+      )}</select></label><div class="room-form-row"><label>规则名称<input name="rule" maxlength="48" required value="${esc(s.rule || "通用")}"></label><label data-dnd-dc-field ${ruleset === "coc" ? "hidden" : ""}>D&amp;D 默认难度<input name="dndDC" type="number" min="1" max="40" required value="${esc(s.dndDC ?? 10)}"></label></div><div class="room-form-row"><label>公屏 AI 连续回复上限<input type="number" name="publicLimit" min="0" max="100" value="${esc(s.publicLimit ?? 3)}"></label><label>私聊 AI 连续回复上限<input type="number" name="privateLimit" min="0" max="100" value="${esc(s.privateLimit ?? 3)}"></label></div><label class="room-check"><input type="checkbox" name="cardApproval" ${s.cardApproval ? "checked" : ""}> 玩家角色卡修改需审核</label><label class="room-check"><input type="checkbox" name="map_move_approval" ${s.map_move_approval ? "checked" : ""}> 玩家移动棋子需审核</label><label class="room-check"><input type="checkbox" name="frozen" ${s.frozen ? "checked" : ""}> 冻结所有 AI 自动响应</label><div class="room-form-actions"><button class="room-primary">保存设置</button><button type="button" class="room-icon-button" data-action="room-backdrop">桌面背景设置</button></div></form>`,
     );
   };
   const seatModal = (s) => {
@@ -1980,8 +2262,17 @@ export function mountRoom(root, ctx) {
       s.id !== myId() &&
       !isOwnerHumanSeat;
     const health = seatHealthInfo(s);
+    const avatarEditMode = view.siteArchived
+      ? ""
+      : s.kind === "human" && s.id === myId()
+        ? "self"
+        : s.kind === "ai" && !s.agentId && manager
+          ? "seat"
+          : s.kind === "ai" && s.agentId && s.owner === myUser()
+            ? "agent"
+            : "";
     showModal(
-      `${modalHead(s.name)}<div class="room-identity-card"><span class="room-avatar" style="--avatar-color:${color(s.id)}">${esc((s.name || "?").slice(0, 1))}</span><div><strong>${esc(s.name)}</strong><p>${esc(label(s.kind))} · ${esc(label(s.status))}</p><code title="真实席位 ID">${esc(s.id)}</code>${s.kind === "ai" ? `<p>本体标识：${esc(s.persona)}</p>` : ""}${health ? `<p class="room-health-note" data-health="${esc(health.state)}">${esc(health.tooltip)}</p>` : ""}</div></div><form data-form="seat" class="room-form"><input type="hidden" name="seat" value="${esc(s.id)}">${rename ? `<label>${s.agentId ? "房内显示名称" : "显示名称"}<input name="name" value="${esc(s.name)}" required></label>` : ""}${
+      `${modalHead(s.name)}<div class="room-identity-card"><span data-seat-modal-avatar></span><div><strong>${esc(s.name)}</strong><p>${esc(label(s.kind))} · ${esc(label(s.status))}</p><code title="真实席位 ID">${esc(s.id)}</code>${s.kind === "ai" ? `<p>本体标识：${esc(s.persona)}</p>` : ""}${health ? `<p class="room-health-note" data-health="${esc(health.state)}">${esc(health.tooltip)}</p>` : ""}${avatarEditMode ? `<div class="room-identity-actions"><button type="button" class="room-small-button" data-seat-avatar="${esc(s.id)}" data-seat-avatar-mode="${esc(avatarEditMode)}" data-testid="seat-edit-avatar">${s.avatar ? "更换头像" : "设置头像"}</button></div>` : ""}</div></div><form data-form="seat" class="room-form"><input type="hidden" name="seat" value="${esc(s.id)}">${rename ? `<label>${s.agentId ? "房内显示名称" : "显示名称"}<input name="name" value="${esc(s.name)}" required></label>` : ""}${
         steward
           ? `<label>跑团职能<select name="role">${opts(
               [
@@ -2021,6 +2312,16 @@ export function mountRoom(root, ctx) {
             )}</select></label>`
           : ""
       }${canDraft ? `<label class="room-check"><input type="checkbox" name="draft" ${s.draft ? "checked" : ""}> 发言前审核草稿</label>` : ""}${manager && s.agentId ? '<p class="room-dialog-intro">这个席位已绑定到站点 AI。可在<a href="#">大厅的「我的 AI」</a>管理连接和所在房间。</p>' : ""}<div class="room-form-actions">${rename || steward || manager || canDraft ? '<button class="room-primary">保存席位</button>' : ""}${s.kind === "ai" && reviewers ? `<button type="button" data-wake="${esc(s.id)}" aria-describedby="room-wake-note">唤醒 AI</button>` : ""}${canPairSeat(s.id) ? `<button type="button" data-action="pair-seat" data-pair-seat="${esc(s.id)}">连接 Agent</button><button type="button" data-key="${esc(s.id)}">重置接入凭证</button>` : ""}${canRemoveSeat ? `<button type="button" class="room-danger-button" data-remove-seat="${esc(s.id)}">移出房间</button>` : ""}</div>${s.kind === "ai" && reviewers ? `<p id="room-wake-note" class="room-dialog-intro" hidden>${standbyReason}，暂时无法唤醒。</p>` : ""}</form>`,
+    );
+    q("[data-seat-modal-avatar]")?.replaceWith(
+      createAvatarNode({
+        url: s.avatar || null,
+        name: s.name || "",
+        fallbackText: s.name || "?",
+        kind: s.kind === "ai" ? "ai" : "human",
+        size: "lg",
+        shape: "rounded",
+      }),
     );
     updateAgentActions();
   };
@@ -2152,8 +2453,10 @@ export function mountRoom(root, ctx) {
       localMuted = !localMuted;
       saveLocalAudioPrefs();
       syncLocalAudioUi();
-    } else if (action === "leave") ctx.leave?.();
-    else if (action === "leave-room") {
+    } else if (action === "leave") {
+      closeAllMediaDialogs();
+      ctx.leave?.();
+    } else if (action === "leave-room") {
       if (
         view.kind === "lounge" ||
         view.siteArchived ||
@@ -2167,6 +2470,7 @@ export function mountRoom(root, ctx) {
       if (target) target.disabled = true;
       try {
         await run("room.leave", {});
+        closeAllMediaDialogs();
         notify("已退出房间", "success");
         ctx.leave?.();
       } finally {
@@ -2275,7 +2579,32 @@ export function mountRoom(root, ctx) {
       }
       replayDraw();
     } else if (action === "settings") settingsModal();
-    else if (action === "pair-seat") {
+    else if (action === "room-backdrop") {
+      if (view.siteArchived || mySeat()?.kind !== "human") return;
+      closeModal();
+      closeDialogSafely(activeBackdropDialog);
+      activeBackdropDialog = openBackdropDialog({
+        roomName: view.name || "当前战役",
+        desktopBackground: view.desktopBackground,
+        onUpload: (file, { scope, requestId }) =>
+          mediaApi.uploadRoomBackground(ctx.roomId || view.id, file, {
+            scope,
+            requestId,
+          }),
+        onReset: ({ scope, mode }) =>
+          mediaApi.resetRoomBackground(ctx.roomId || view.id, { scope, mode }),
+        onChanged: (nextBg) => {
+          view.desktopBackground = normalizeDesktopBackground(nextBg);
+          backdropCtrl.apply(view.desktopBackground);
+          notify("桌面背景已更新", "success");
+        },
+        onAuthInvalid: ctx.onAuthInvalid,
+        triggerEl: target,
+        variant: "classic",
+      });
+    } else if (action === "manage-npcs") {
+      openRoomNpcManager(target);
+    } else if (action === "pair-seat") {
       const seat = target.dataset.pairSeat;
       if (canPairSeat(seat)) await openOnboarding(seat);
     } else if (action === "pair-issue" && onboarding) {
@@ -2398,6 +2727,129 @@ export function mountRoom(root, ctx) {
           showModal(
             `${modalHead("修正时间线")}<form data-form="timeline" class="room-form"><input type="hidden" name="event" value="${esc(ev.id)}"><label>消息内容<textarea name="text" rows="7">${esc(ev.text)}</textarea></label><div class="room-form-actions"><button class="room-primary" name="mode" value="edit">保存修订</button><button name="mode" value="restore">回滚上一版本</button>${ev.hidden ? "" : `<button name="mode" value="hide">隐藏消息</button>`}</div></form>`,
           );
+        return;
+      }
+      if (t.dataset.seatAvatar) {
+        const seatId = t.dataset.seatAvatar;
+        const mode = t.dataset.seatAvatarMode || "";
+        const s = seats().find((x) => x.id === seatId);
+        if (!s || !mode) return;
+        closeDialogSafely(activeSeatAvatarDialog);
+        activeSeatAvatarDialog = openAvatarDialog({
+          title:
+            mode === "self"
+              ? "我的头像"
+              : `AI 头像 · ${s.name || "AI"}`,
+          subtitle:
+            mode === "self"
+              ? "保存后将用于之后的聊天发言与席位展示，已发历史消息保持原快照。"
+              : "独立设置该 AI 的头像，不会与其他 AI 或本人头像混用。",
+          currentUrl: s.avatar || null,
+          fallbackText: s.name || "?",
+          kind: s.kind === "ai" ? "ai" : "human",
+          variant: "classic",
+          triggerEl: t,
+          onAuthInvalid: ctx.onAuthInvalid,
+          onUpload: (file, opts) => {
+            if (mode === "self") return mediaApi.uploadMyAvatar(file, opts);
+            if (mode === "agent" && s.agentId)
+              return mediaApi.uploadAgentAvatar(s.agentId, file, opts);
+            return mediaApi.uploadSeatAvatar(
+              ctx.roomId || view.id,
+              s.id,
+              file,
+              opts,
+            );
+          },
+          onReset: () => {
+            if (mode === "self") return mediaApi.deleteMyAvatar();
+            if (mode === "agent" && s.agentId)
+              return mediaApi.deleteAgentAvatar(s.agentId);
+            return mediaApi.deleteSeatAvatar(ctx.roomId || view.id, s.id);
+          },
+          onSaved: (res, { action: saveAction }) => {
+            const nextUrl = sanitizeMediaUrl(
+              res?.avatar ?? res?.user?.avatar ?? res?.agent?.avatar ?? null,
+            );
+            s.avatar = nextUrl;
+            const liveSeat = seats().find((x) => x.id === seatId);
+            if (liveSeat) liveSeat.avatar = nextUrl;
+            if (mode === "self" && typeof view.me === "object" && view.me) {
+              view.me.avatar = nextUrl;
+            }
+            const modalAv = q(".room-identity-card .lp-avatar");
+            if (modalAv) {
+              updateAvatarNode(modalAv, {
+                url: nextUrl,
+                name: s.name || "",
+                fallbackText: s.name || "?",
+                kind: s.kind === "ai" ? "ai" : "human",
+              });
+            }
+            if (t.isConnected) {
+              t.textContent = nextUrl ? "更换头像" : "设置头像";
+            }
+            members();
+            if (mode === "self") composer();
+            notify(
+              saveAction === "reset" ? "已恢复默认头像" : "头像已更新",
+              "success",
+            );
+          },
+        });
+        return;
+      }
+      if (t.dataset.moduleAvatar) {
+        const m = (view.modules || []).find(
+          (x) => x.id === t.dataset.moduleAvatar,
+        );
+        if (!m || !canManageNpcs()) return;
+        const npcList = normalizeNpcIdentities(view);
+        const linkedNpc = moduleNpc(npcList, m);
+        let resolvedNpcId = linkedNpc?.id || "";
+        const ensureModuleNpcId = async () => {
+          if (isPersistedNpcId(resolvedNpcId)) return resolvedNpcId;
+          const saved = await runRaw("npc.save", {
+            name: m.name,
+            moduleId: m.id,
+          });
+          const nextId = saved?.id || saved?.npc?.id || "";
+          if (!isPersistedNpcId(nextId)) {
+            throw new Error("服务端未返回 NPC 身份 ID");
+          }
+          resolvedNpcId = nextId;
+          return resolvedNpcId;
+        };
+        closeDialogSafely(activeModuleAvatarDialog);
+        activeModuleAvatarDialog = openAvatarDialog({
+          title: `NPC 头像 · ${m.name}`,
+          subtitle: "更改后仅应用于后续以该 NPC 身份发送的消息，历史消息快照不变。",
+          currentUrl: linkedNpc?.avatar || null,
+          fallbackText: m.name || "N",
+          kind: "npc",
+          variant: "classic",
+          triggerEl: t,
+          onAuthInvalid: ctx.onAuthInvalid,
+          onUpload: async (file, opts) => {
+            const nid = await ensureModuleNpcId();
+            return mediaApi.uploadNpcAvatar(
+              ctx.roomId || view.id,
+              nid,
+              file,
+              opts,
+            );
+          },
+          onReset: async () => {
+            const nid = await ensureModuleNpcId();
+            return mediaApi.deleteNpcAvatar(ctx.roomId || view.id, nid);
+          },
+          onSaved: (_res, { action: saveAction }) => {
+            notify(
+              saveAction === "reset" ? "已恢复默认 NPC 头像" : "NPC 头像已更新",
+              "success",
+            );
+          },
+        });
         return;
       }
       if (t.dataset.moduleEdit) {
@@ -2588,19 +3040,57 @@ export function mountRoom(root, ctx) {
     const type = form.dataset.form;
     const submitter = e.submitter;
     if (type === "chat") {
-      const text = String(data.text || "").trim();
-      if (!text || sending || isStandby(terminalSeat())) return;
+      if (sending || isStandby(terminalSeat())) return;
       const sentChannel = channel;
+      const text = String(composerTextarea.value || "").trim();
+      const imagesAllowed = canSendImages();
+      if (imagesAllowed && attachmentQueue.hasUploading(sentChannel)) {
+        notify("图片仍在上传中，请稍候完成后再发送。", "info");
+        return;
+      }
+      if (imagesAllowed && attachmentQueue.hasErrors(sentChannel)) {
+        notify("存在上传失败的图片，请先重试或移除后再发送。", "error");
+        return;
+      }
+      const attachmentIds = imagesAllowed
+        ? attachmentQueue.getReadyAttachmentIds(sentChannel)
+        : [];
+      if (!text && !attachmentIds.length) return;
       const sentDraftSeq = channelDraftSeq.get(sentChannel) || 0;
-      const payload = { channel, text };
-      if (data.as) payload.as = data.as;
-      if (data.mention) payload.mentions = [data.mention];
+      const portrayalPayload =
+        sentChannel === "ic" ||
+        (sentChannel.startsWith("dm/") && canWriteThread())
+          ? portrayalCtrl.getPayload()
+          : {};
+      const payload = { channel: sentChannel, text };
+      if (attachmentIds.length) payload.attachments = attachmentIds;
+      if (portrayalPayload.asNpc) payload.asNpc = portrayalPayload.asNpc;
+      else if (portrayalPayload.as) payload.as = portrayalPayload.as;
+      const mentions = data.mention ? [data.mention] : [];
+      if (mentions.length) payload.mentions = mentions;
+
+      const idemKey = buildChatIdempotencyKey({
+        channel: sentChannel,
+        text,
+        attachments: attachmentIds,
+        as: payload.as || "",
+        asNpc: payload.asNpc || "",
+        mentions,
+      });
+      let pendingSend = pendingChatIds.get(sentChannel);
+      if (!pendingSend || pendingSend.key !== idemKey) {
+        pendingSend = { key: idemKey, id: ctx.actionId(), attachmentIds };
+        pendingChatIds.set(sentChannel, pendingSend);
+      }
+
       sending = true;
-      sendBtn.disabled = true;
+      syncComposerMediaState();
       try {
-        const response = await run("chat.send", payload);
+        const response = await run("chat.send", payload, pendingSend.id);
+        if (destroyed) return;
+        pendingChatIds.delete(sentChannel);
         const delivery = mentionNotice(response, seats());
-        if (delivery && !destroyed && channel === sentChannel) notify(delivery, "info");
+        if (delivery && channel === sentChannel) notify(delivery, "info");
         const draftChanged =
           (channelDraftSeq.get(sentChannel) || 0) !== sentDraftSeq;
         const savedDraft = readDraft(sentChannel);
@@ -2615,15 +3105,21 @@ export function mountRoom(root, ctx) {
         ) {
           current.value = "";
         }
+        if (attachmentIds.length) {
+          attachmentQueue.clearChannel(sentChannel);
+        }
         if (channel === sentChannel) {
           mention = "";
           mentionSelect.value = "";
           scrollMessagesToBottom(false);
         }
-      } catch (_) {
+      } catch (err) {
+        if (err.status >= 400 && err.status < 500 && err.status !== 408) {
+          pendingChatIds.delete(sentChannel);
+        }
       } finally {
         sending = false;
-        sendBtn.disabled = false;
+        if (!destroyed) syncComposerMediaState();
       }
       return;
     }
@@ -2900,6 +3396,21 @@ export function mountRoom(root, ctx) {
     destroy() {
       destroyed = true;
       clearOnboarding();
+      closeDialogSafely(activeBackdropDialog);
+      closeDialogSafely(activeNpcDialog?.dialog);
+      closeDialogSafely(activeSeatAvatarDialog);
+      closeDialogSafely(activeModuleAvatarDialog);
+      activeBackdropDialog = null;
+      activeNpcDialog = null;
+      activeSeatAvatarDialog = null;
+      activeModuleAvatarDialog = null;
+      closeAllMediaDialogs();
+      attachmentQueue.destroy();
+      attachmentsBar.destroy();
+      composerMediaInputs.destroy();
+      imagePickBtn.removeEventListener("click", onImagePickClick);
+      backdropCtrl.destroy();
+      pendingChatIds.clear();
       clearTimeout(jumpScrollTimer);
       messagesResizeObserver?.disconnect();
       messagesBox.removeEventListener("scroll", onMessagesScroll);

@@ -153,6 +153,21 @@
   color: var(--ink-primary);
 }
 
+.user-chip-btn {
+  cursor: pointer;
+  transition: background var(--transition-fast), border-color var(--transition-fast);
+}
+
+.user-chip-btn:hover {
+  background: var(--bg-surface-hover);
+  border-color: var(--accent-border);
+}
+
+.user-chip-btn:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}
+
 .user-avatar {
   width: 22px;
   height: 22px;
@@ -650,6 +665,8 @@
   flex-direction: column;
   min-height: 0;
   overflow: hidden;
+  position: relative;
+  z-index: 2;
 }
 
 .mobile-drawer-btn {

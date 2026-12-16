@@ -97,10 +97,12 @@ def filtered(ctx, view, a, *, public=False):
             continue
         if a.after is not None and event["at"] < a.after or a.before is not None and event["at"] > a.before:
             continue
-        text, asides = split_asides(event["text"])
-        if story and not text:
+        raw_text = event.get("text") or ""
+        text, asides = split_asides(raw_text)
+        has_atts = bool(event.get("attachments")) and not event.get("hidden")
+        if story and not text and not has_atts:
             continue
-        items.append(dict(event, text=text if story else event["text"], aside=[] if story else asides))
+        items.append(dict(event, text=text if story else raw_text, aside=[] if story else asides))
     return items
 
 
@@ -116,6 +118,20 @@ def history(ctx, a):
 
 def md_text(value):
     return re.sub(r"([\\\x60*_{}\[\]()#+.!|>~-])", r"\\\1", html.escape(str(value), quote=False))
+
+
+def _attachment_summary(item):
+    atts = item.get("attachments")
+    if item.get("hidden") or not isinstance(atts, list) or not atts:
+        return ""
+    labels = [
+        str(att.get("name") or att.get("id") or "image")
+        for att in atts
+        if isinstance(att, dict)
+    ]
+    if not labels:
+        return ""
+    return f"[图片×{len(labels)}: {', '.join(labels)}]"
 
 
 def render_text(view, events, fmt, a):
@@ -134,11 +150,16 @@ def render_text(view, events, fmt, a):
         if a.identities:
             parts.append(item["identity"])
         label = " · ".join(parts)
-        body = "〔已隐藏〕" if item.get("hidden") else item["text"]
+        if item.get("hidden"):
+            body = "〔已隐藏〕"
+        else:
+            raw_body = item.get("text") or ""
+            att_tag = _attachment_summary(item)
+            body = f"{raw_body}\n{att_tag}".strip() if att_tag else raw_body
         if fmt == "md":
             if label:
                 lines.extend(["**" + md_text(label) + "**", ""])
-            lines.extend("> " + md_text(line) for line in body.splitlines())
+            lines.extend("> " + md_text(line) for line in (body.splitlines() or [""]))
             lines.append("")
         else:
             lines.append((label + "　" if label else "") + body)
@@ -152,9 +173,12 @@ def filtered_html(view, events):
               html.escape(view["name"]), "</h1>"]
     for event in events:
         color = int(hashlib.sha256(event["seat"].encode()).hexdigest()[:4], 16) % 360
+        raw_body = event.get("text") or ""
+        att_tag = _attachment_summary(event)
+        body = f"{raw_body}\n{att_tag}".strip() if att_tag else raw_body
         pieces.extend([f'<article><b style="color:hsl({color} 42% 34%)">', html.escape(event["identity"]),
                        "</b> <small>", html.escape(event["channel"].upper()), "</small><p>",
-                       html.escape(event["text"]), "</p></article>"])
+                       html.escape(body), "</p></article>"])
     return "".join(pieces) + "</html>"
 
 

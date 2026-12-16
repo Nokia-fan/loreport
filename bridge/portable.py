@@ -15,7 +15,7 @@ from pathlib import Path
 
 from integrations import mcp_stdio
 
-from . import client, device, persona, turn_context
+from . import client, device, media, persona, turn_context
 
 CODE = re.compile(r"a1_[A-Za-z0-9_-]{43}")
 ROUTE = "portable.json"
@@ -44,6 +44,8 @@ def _has_local_work(adapter):
                 and (adapter.receipts.get(key) or {}).get("result") != "rejected"
             ):
                 return True
+            if client._needs_media_refresh(adapter.root, key):
+                return True
         return False
     except (OSError, client.BridgeError, ValueError):
         return False
@@ -54,7 +56,7 @@ def _exchange_snapshot(adapter):
         active = client.load_json(adapter.root / "active.json", {})
         keys = tuple(active.get("active", ())) if isinstance(active, dict) else ()
         requests = tuple(
-            key
+            (key, client._needs_media_refresh(adapter.root, key))
             for key in keys
             if isinstance(key, str)
             and (adapter.root / (key + ".request.json")).exists()
@@ -471,6 +473,8 @@ class Worker:
             adapter.receipts.clear()
             adapter.pending_replies.clear()
             client.prune_job_cache(memory, [])
+            with contextlib.suppress(client.BridgeError, OSError):
+                media.prune_cache(memory.root, [])
         self.notify_state()
 
     def verify_exchange(self):
@@ -571,9 +575,12 @@ class Worker:
                     and self.access_revision != revision
                 ):
                     self.reset_exchange()
-                cursor = client.load_json(memory.root / "sync.json", {}).get("cursor")
+                cursor = memory.sync_cursor()
+                memory_root = memory.root
+                prior_events = memory._load_snapshot().get("events", [])
                 lease = self.server.lease
                 epoch = self.poll_epoch
+                known_jobs = set(self._last_jobs or ())
                 has_local_work = _has_local_work(adapter)
                 wait = (
                     LONG_POLL_WAIT
@@ -664,6 +671,23 @@ class Worker:
                 self.notify_state()
                 return ("backoff", None)
         elapsed = time.monotonic() - started
+        prefetched_media = None
+        cur_jobs = _jobs_signature(state.get("jobs")) if isinstance(state, dict) else ()
+        incoming_access = state.get("view", {}).get("accessRevision") if cur_jobs else None
+        if cur_jobs and (
+            has_local_work
+            or not known_jobs.issuperset(cur_jobs)
+            or (type(incoming_access) is int and incoming_access != revision)
+        ):
+            with contextlib.suppress(client.BridgeError, OSError, ValueError):
+                prefetched_media = media.prefetch_state_media(
+                    self.server,
+                    memory_root,
+                    state,
+                    prior_events,
+                    lease=lease,
+                    write_cache=False,
+                )
 
         # Phase 3: apply state under self.lock, guard against stale epochs and old servers.
         with self.lock:
@@ -676,7 +700,6 @@ class Worker:
             prev_receipts = dict(adapter.receipts)
             prev_pending = set(adapter.pending_replies)
             prev_jobs = self._last_jobs
-            cur_jobs = _jobs_signature(state.get("jobs"))
             try:
                 synced_access = state.get("view", {}).get("accessRevision")
                 if (
@@ -695,13 +718,16 @@ class Worker:
                         return ("retry_now", None)
                     memory, adapter = self.route
                 revision = self.target["accessRevision"]
+                process_kwargs = {"state": state}
+                if prefetched_media:
+                    process_kwargs["prefetched_media"] = prefetched_media
                 result_access = client.process_once(
                     self.server,
                     memory,
                     adapter,
                     self.target["admin"],
                     self.policy,
-                    state=state,
+                    **process_kwargs,
                 )
                 if result_access != revision:
                     self.reset_exchange()
@@ -818,7 +844,7 @@ class Worker:
                 raise ValueError("invalid wake_fail request")
             reason = client.sanitize_failure_reason(args.get("reason"), limit=200)
             stage = args.get("stage", "generate")
-            if stage not in ("wake", "generate", "parse", "policy", "submit"):
+            if stage not in client.FAIL_STAGES:
                 stage = "generate"
             target_arg = args.get("target")
             if (
@@ -930,7 +956,193 @@ class Worker:
             "turn": dict(turn, target=self.status()["target"]) if turn else None,
         }
 
+    def _read_image(self, args):
+        if not isinstance(args, dict):
+            raise ValueError("tool arguments must be an object")
+        allowed_keys = {
+            "key",
+            "event",
+            "eventId",
+            "id",
+            "attachmentId",
+            "mediaId",
+            "includeData",
+            "jobScope",
+        }
+        if set(args) - allowed_keys:
+            raise ValueError("invalid read_image arguments")
+        key = args.get("key")
+        if not mcp_stdio.valid_turn_key(key):
+            raise ValueError("invalid turn key")
+        event_id = args.get("eventId") if "eventId" in args else args.get("event")
+        if type(event_id) not in (int, str) or not str(event_id).strip():
+            raise ValueError("invalid event id")
+        att_id = (
+            args.get("attachmentId")
+            if "attachmentId" in args
+            else args.get("mediaId")
+            if "mediaId" in args
+            else args.get("id")
+        )
+        if not media.valid_attachment_id(att_id):
+            raise ValueError("invalid attachment id")
+        include_data = args.get("includeData", False)
+        if type(include_data) is not bool:
+            raise ValueError("includeData must be a boolean")
+        job_scope = args.get("jobScope")
+        if job_scope is not None:
+            if (
+                not isinstance(job_scope, dict)
+                or set(job_scope) != {"jobId", "channel", "room", "seat", "accessRevision"}
+                or not all(
+                    isinstance(job_scope[f], str) and job_scope[f].strip()
+                    for f in ("jobId", "channel", "room", "seat")
+                )
+                or type(job_scope["accessRevision"]) is not int
+                or job_scope["accessRevision"] < 0
+            ):
+                raise ValueError("invalid jobScope")
+
+        # Phase 1: verify active turn and capture immutable recall context under self.lock.
+        if not self.lock.acquire(timeout=2):
+            raise ExchangeDeadline("The local bridge is synchronizing the room.")
+        try:
+            if not self.verify_exchange() or not self.ready or self.route is None or not self.server.lease:
+                raise ExchangeDeadline("The bridge is refreshing authorization.")
+            memory, adapter = self.route
+            active_keys = mcp_stdio.active(adapter.root, require_live=True)
+            resolved_key = None
+            source = None
+            if key in active_keys:
+                resolved_key = key
+                source = mcp_stdio._source(adapter.root, resolved_key)
+                snapshot = source.get("context", {}).get("snapshot", {})
+                job = source.get("job", {})
+                if (
+                    self.target is None
+                    or snapshot.get("accessRevision") != self.access_revision
+                    or snapshot.get("id") != self.target["room"]
+                    or job.get("seat") != self.target["seat"]
+                ):
+                    raise ValueError("turn not active in the selected room")
+                if job_scope is not None and (
+                    str(job.get("id")) != job_scope["jobId"]
+                    or job.get("channel") != job_scope["channel"]
+                    or snapshot.get("id") != job_scope["room"]
+                    or job.get("seat") != job_scope["seat"]
+                    or snapshot.get("accessRevision") != job_scope["accessRevision"]
+                ):
+                    raise ValueError("turn not active in the selected room")
+            elif job_scope is not None:
+                if (
+                    self.target is None
+                    or job_scope["room"] != self.target["room"]
+                    or job_scope["seat"] != self.target["seat"]
+                    or job_scope["accessRevision"] != self.access_revision
+                ):
+                    raise ValueError("turn not active in the selected room")
+                for cand_key in active_keys:
+                    if mcp_stdio.regular(adapter.root / (cand_key + ".response.json")):
+                        continue
+                    try:
+                        cand_source = mcp_stdio._source(adapter.root, cand_key)
+                    except (ValueError, OSError, client.BridgeError):
+                        continue
+                    cand_snap = cand_source.get("context", {}).get("snapshot", {})
+                    cand_job = cand_source.get("job", {})
+                    cand_step = cand_job.get("step", 0)
+                    if (
+                        cand_snap.get("id") == self.target["room"]
+                        and cand_job.get("seat") == self.target["seat"]
+                        and cand_snap.get("accessRevision") == self.access_revision
+                        and str(cand_job.get("id")) == job_scope["jobId"]
+                        and cand_job.get("channel") == job_scope["channel"]
+                        and type(cand_step) is int
+                        and cand_step > 0
+                    ):
+                        resolved_key = cand_key
+                        source = cand_source
+                        break
+                if resolved_key is None or source is None:
+                    raise ValueError("turn not active in the selected room")
+                snapshot = source.get("context", {}).get("snapshot", {})
+                job = source.get("job", {})
+            else:
+                raise ValueError("turn not active in the selected room")
+            full_events = memory._load_snapshot().get("events")
+            epoch = self.poll_epoch
+            lease = self.server.lease
+            expected_access = self.access_revision
+            memory_root = memory.root
+            room_id = snapshot.get("id")
+        except (client.HTTPFailure, client.TransportError):
+            self.ready = False
+            self.reason = "The bridge could not verify the active room. Retrying."
+            self.notify_state()
+            raise ExchangeDeadline(self.reason) from None
+        finally:
+            self.lock.release()
+
+        # Phase 2: network download & byte validation strictly in memory outside self.lock.
+        try:
+            result = media.recall_turn_image(
+                self.server,
+                memory_root,
+                job,
+                snapshot,
+                event_id,
+                att_id,
+                full_events=full_events,
+                lease=lease,
+                include_bytes=True,
+                include_data=include_data,
+                write_cache=False,
+                materialize=False,
+            )
+        except media.MediaError as exc:
+            if exc.retryable:
+                raise ExchangeDeadline(str(exc)) from None
+            raise ValueError(str(exc)) from None
+
+        # Phase 3: re-verify turn and access revision under self.lock before writing to disk.
+        if not self.lock.acquire(timeout=2):
+            raise ExchangeDeadline("The local bridge is synchronizing the room.")
+        try:
+            valid = (
+                epoch == self.poll_epoch
+                and not self.revoked
+                and self.ready
+                and self.route is not None
+                and self.access_revision == expected_access
+                and resolved_key in mcp_stdio.active(self.route[1].root, require_live=True)
+            )
+            if not valid:
+                raise ExchangeDeadline("The room's access changed. Retry after refreshing the turn.")
+            raw = result.pop("bytes")
+            cache_pending = bool(result.pop("cachePending", False))
+            cur_memory, cur_adapter = self.route
+            if cache_pending:
+                with contextlib.suppress(client.BridgeError, OSError):
+                    media.persist_cache_entry(
+                        cur_memory.root,
+                        room_id,
+                        {**result, "bytes": raw},
+                    )
+            ev_tag = media._safe_event_tag(result["eventId"])
+            ext = media.extension_for_mime(result["mime"])
+            filename = f"recall_e{ev_tag}_{result['id']}{ext}"
+            local_path, rel_path = media.materialize_image(
+                cur_adapter.root, resolved_key, filename=filename, raw=raw
+            )
+            result["localPath"] = local_path
+            result["relPath"] = rel_path
+        finally:
+            self.lock.release()
+        return result
+
     def tool(self, name, args):
+        if name == "read_image":
+            return self._read_image(args)
         waking = name in ("wake_poll", "wake_reply", "wake_receipt", "wake_fail")
         if not waking and name not in ("next_turn", "reply", "status"):
             raise ValueError("unknown tool")
@@ -1093,6 +1305,26 @@ class LocalExchange:
             )
         except (ExchangeOffline, PairingRevoked, ExchangeDeadline, ValueError, OSError):
             return None
+
+    def read_image(self, turn, event_id, att_id, *, include_data=False):
+        from . import wake
+
+        if self.worker.revoked or self.worker.stopping.is_set():
+            raise wake.BridgeStopped("The paired bridge has stopped.")
+        try:
+            return self.worker.tool(
+                "read_image",
+                {
+                    "key": turn["key"],
+                    "eventId": event_id,
+                    "attachmentId": att_id,
+                    "includeData": bool(include_data),
+                },
+            )
+        except (ExchangeOffline, PairingRevoked) as exc:
+            raise wake.BridgeStopped("The paired bridge has stopped.") from exc
+        except ExchangeDeadline as exc:
+            raise wake.BridgeUnverified(str(exc)) from None
 
     def current_seq(self):
         return self.worker.state_seq
@@ -1408,9 +1640,10 @@ def ipc_connection(exchange, name, args, *, reply_timeout=90):
         with connection.Client(
             address, family=family, authkey=bytes.fromhex(secret)
         ) as endpoint:
-            endpoint.send_bytes(
-                json.dumps({"name": name, "args": args}).encode("utf-8")
-            )
+            request = {"name": name, "args": args}
+            if name == "next_turn" and descriptor.get("media") == 1:
+                request["media"] = 1
+            endpoint.send_bytes(json.dumps(request).encode("utf-8"))
             if not endpoint.poll(reply_timeout):
                 raise ExchangeDeadline(
                     "The local Agent bridge did not respond in time."
@@ -1449,15 +1682,46 @@ def exchange_tool(exchange, name, args):
     return turn_context.project(result, args)
 
 
+def _legacy_turn(answer):
+    """An older MCP process drops attachment metadata when projecting a new worker's turn."""
+    if not isinstance(answer, dict) or "job" not in answer:
+        return answer
+
+    def adapt(event):
+        if not media.event_has_attachments(event):
+            return event
+        notice = "【含图片，旧客户端未接收图像。请升级桥接及配套客户端后重试，勿猜测图中内容。】"
+        return dict(event, text=notice + event.get("text", ""))
+
+    job = answer["job"]
+    event = adapt(job.get("event"))
+    if event is not job.get("event"):
+        job = dict(job, event=event, text=event["text"])
+    context = answer.get("context", {})
+    snapshot = context.get("snapshot", {})
+    if snapshot.get("events"):
+        events = [adapt(item) for item in snapshot["events"]]
+        context = dict(context, snapshot=dict(snapshot, events=events))
+    return dict(answer, job=job, context=context)
+
+
 def handle_call(peer, tool, sent=None):
     with peer:
         try:
             if not peer.poll(5):
                 return
             payload = json.loads(peer.recv_bytes(client.MAX_FILE))
-            if not isinstance(payload, dict) or set(payload) != {"name", "args"}:
+            if not isinstance(payload, dict):
                 raise ValueError("invalid local exchange request")
-            result = {"answer": tool(payload["name"], payload["args"])}
+            capable = payload.get("name") == "next_turn" and payload.get("media") == 1
+            if capable:
+                del payload["media"]
+            if set(payload) != {"name", "args"}:
+                raise ValueError("invalid local exchange request")
+            answer = tool(payload["name"], payload["args"])
+            if payload["name"] == "next_turn" and not capable:
+                answer = _legacy_turn(answer)
+            result = {"answer": answer}
         except ExchangeDeadline as exc:
             result = {"error": str(exc), "retryable": True}
         except (
@@ -1537,7 +1801,7 @@ def listen(exchange, tool, stack, *, sent=None):
     closed = threading.Event()
     with listener:
         client.atomic_json(
-            exchange / ROUTE, {"version": 1, "address": address, "key": key.hex()}
+            exchange / ROUTE, {"version": 1, "address": address, "key": key.hex(), "media": 1}
         )
         threading.Thread(
             target=accept_calls, args=(listener, tool, closed, sent), daemon=True

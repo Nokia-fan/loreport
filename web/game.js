@@ -5,6 +5,8 @@ import {
   resolvePendingCardTitle,
 } from "./character-vault.js";
 import { openImportFromVaultDialog } from "./character-vault-ui.js";
+import { createMediaClient } from "./media-shared.js";
+import { createAvatarNode, openAvatarDialog } from "./media-ui.js";
 
 export function renderGame(container, ctx) {
   const { act, notify } = ctx;
@@ -20,6 +22,8 @@ export function renderGame(container, ctx) {
   let cardToolsInitialized = false;
   let lastEditedCardId = "";
   let activeImportDialog = null;
+  let activeNpcAvatarDialog = null;
+  const mediaApi = createMediaClient({ onAuthInvalid: ctx.onAuthInvalid });
 
   const RULESET_META = {
     coc: {
@@ -921,8 +925,63 @@ export function renderGame(container, ctx) {
         (node) => node.dataset.gameDetail,
       ),
     );
+    const { writable, gmCards } = getState();
     box.replaceChildren();
-    add(box, el("h4", c.name + (c.npc ? " · NPC" : "")));
+    if (c.npc) {
+      const head = el("div", null, "game-card-head");
+      head.append(
+        createAvatarNode({
+          url: c.avatar || null,
+          name: c.name || "NPC",
+          fallbackText: c.name || "N",
+          kind: "npc",
+          size: "sm",
+          testId: `game-npc-avatar-${c.id}`,
+        }),
+        el("h4", c.name + " · NPC"),
+      );
+      if (writable && gmCards) {
+        const avBtn = el(
+          "button",
+          c.avatar ? "更换头像" : "设置头像",
+          "game-npc-avatar-btn",
+        );
+        avBtn.type = "button";
+        avBtn.dataset.testid = `game-npc-avatar-btn-${c.id}`;
+        avBtn.addEventListener("click", () => {
+          if (activeNpcAvatarDialog?.open) {
+            try {
+              activeNpcAvatarDialog.close();
+            } catch {}
+          }
+          const roomId = ctx.roomId || latestView.id || "";
+          activeNpcAvatarDialog = openAvatarDialog({
+            title: `NPC 头像 · ${c.name}`,
+            subtitle:
+              "更改后仅应用于后续以该 NPC 身份发送的新消息，已发历史消息快照不变。",
+            currentUrl: c.avatar || null,
+            fallbackText: c.name || "N",
+            kind: "npc",
+            variant: "classic",
+            triggerEl: avBtn,
+            onAuthInvalid: ctx.onAuthInvalid,
+            onUpload: (file, opts) =>
+              mediaApi.uploadCardAvatar(roomId, c.id, file, opts),
+            onReset: () => mediaApi.deleteCardAvatar(roomId, c.id),
+            onSaved: (_res, { action }) => {
+              notify?.(
+                action === "reset" ? "已恢复默认 NPC 头像" : "NPC 头像已更新",
+                "success",
+              );
+            },
+          });
+        });
+        head.append(avBtn);
+      }
+      box.append(head);
+    } else {
+      add(box, el("h4", c.name));
+    }
     if (c.appearance) add(box, el("p", "外貌：" + c.appearance));
     if (c.core) {
       const values = Object.entries(c.core)
@@ -956,7 +1015,6 @@ export function renderGame(container, ctx) {
         ),
       );
     }
-    const { writable } = getState();
     Object.entries(c.archive || {}).forEach(([k, v]) => {
       const d = el("details");
       d.dataset.gameDetail = JSON.stringify([c.id, k]);
@@ -1800,7 +1858,7 @@ export function renderGame(container, ctx) {
       cardNodes,
       cards,
       (c) => c.id,
-      (c) => JSON.stringify([c, writable]),
+      (c) => JSON.stringify([c, writable, gmCards]),
       (c) => {
         const box = el("article", null, "game-card");
         renderCardBody(box, c);
@@ -1820,6 +1878,12 @@ export function renderGame(container, ctx) {
     if (!writable && activeImportDialog) {
       activeImportDialog.close?.();
       activeImportDialog = null;
+    }
+    if ((!writable || !gmCards) && activeNpcAvatarDialog?.open) {
+      try {
+        activeNpcAvatarDialog.close();
+      } catch {}
+      activeNpcAvatarDialog = null;
     }
     createNpcWrap.hidden = !(writable && gmCards);
     if (writable && gmCards) {
@@ -2015,6 +2079,12 @@ export function renderGame(container, ctx) {
     destroy() {
       activeImportDialog?.close?.();
       activeImportDialog = null;
+      if (activeNpcAvatarDialog?.open) {
+        try {
+          activeNpcAvatarDialog.close();
+        } catch {}
+      }
+      activeNpcAvatarDialog = null;
       bindings.clear();
       chosenFiles.clear();
       cardNodes.clear();

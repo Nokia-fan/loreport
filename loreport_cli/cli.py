@@ -64,6 +64,16 @@ def audio_download(ctx, a):
     return {"path": a.out, "bytes": len(body)}
 
 
+def attachment_download(ctx, a):
+    rid = ctx.room_id()
+    if not re.fullmatch(r"[0-9a-f]{24}", a.attachment_id):
+        raise CLIError("图片附件 ID 须为 24 位十六进制字符", 2)
+    query = {"variant": a.variant} if a.variant and a.variant != "orig" else None
+    body = ctx.client.get_bytes(f"/api/rooms/{rid}/attachments/{a.attachment_id}", query)
+    atomic_write(a.out, body)
+    return {"path": a.out, "bytes": len(body), "attachmentId": a.attachment_id}
+
+
 def parser():
     root = Parser(prog="loreport", description="幕间人类席位命令行")
     globals_for(root)
@@ -95,6 +105,10 @@ def parser():
     p = add("audio download", audio_download, "下载房间音频")
     p.add_argument("sha256")
     p.add_argument("--out", required=True)
+    p = add("attachment download", attachment_download, "下载授权的聊天图片附件")
+    p.add_argument("attachment_id")
+    p.add_argument("--out", required=True)
+    p.add_argument("--variant", choices=("orig", "thumb"), default="orig")
     p = add("action", action, "按现有协议提交人类房间动作")
     optional_room(p)
     p.add_argument("op")

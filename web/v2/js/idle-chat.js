@@ -6,6 +6,8 @@
 
 import { isSeatThinking } from "./contract.js";
 import { mentionNotice } from "/agents.js";
+import { buildEventMediaSignature } from "/media-shared.js";
+import { createAvatarNode, openImageLightbox, renderMessageAttachments } from "/media-ui.js";
 import { createImeGuard, el, formatShortTime, toast, uid } from "./dom.js";
 
 export function createIdleChatDock({ act, onOpenFullOoc }) {
@@ -185,30 +187,66 @@ export function createIdleChatDock({ act, onOpenFullOoc }) {
       }
 
       const shouldAutoScroll = isNearBottom;
+      const populateIdle = (entry, ev) => {
+        const authorName = ev.identity || ev.name || "成员";
+        const avatarKind = ev.portrayal === "npc" ? "npc" : ev.kind === "ai" ? "ai" : "human";
+        entry.authorWrap.replaceChildren(
+          createAvatarNode({
+            url: ev.avatar || null,
+            name: authorName,
+            fallbackText: authorName,
+            kind: avatarKind,
+            size: "xs",
+            className: "idle-msg-avatar",
+          }),
+          el("span", { class: "idle-msg-author" }, authorName)
+        );
+        entry.timeEl.textContent = formatShortTime(ev.at);
+        const text = ev.text || "";
+        const attGrid = renderMessageAttachments(ev.attachments, {
+          compact: true,
+          testIdPrefix: "idle-msg",
+          onOpenLightbox: (list, idx, btn) => openImageLightbox(list, idx, { triggerEl: btn, variant: "v2" }),
+          onImageLoad: () => {
+            if (isNearBottom) feed.scrollTop = feed.scrollHeight;
+          },
+        });
+        entry.body.textContent = text;
+        entry.body.hidden = !text && Boolean(attGrid);
+        entry.attachmentsHost.replaceChildren();
+        if (attGrid) {
+          entry.attachmentsHost.append(attGrid);
+          entry.attachmentsHost.hidden = false;
+        } else {
+          entry.attachmentsHost.hidden = true;
+        }
+      };
+
       for (const ev of items) {
         const key = String(ev.id);
-        const digest = `${ev.version || 1}|${ev.text || ""}|${ev.identity || ev.name || ""}`;
+        const digest = `${ev.version || 1}|${ev.text || ""}|${ev.identity || ev.name || ""}|${ev.portrayal || ""}|${buildEventMediaSignature(ev)}`;
         const existing = rendered.get(key);
         if (existing) {
           if (existing.digest !== digest) {
-            existing.body.textContent = ev.text || "";
+            populateIdle(existing, ev);
             existing.digest = digest;
           }
         } else {
-          const body = el("div", { class: "idle-msg-body" }, ev.text || "");
+          const authorWrap = el("span", { class: "idle-msg-speaker" });
+          const timeEl = el("span", { class: "idle-msg-time" });
+          const body = el("div", { class: "idle-msg-body" });
+          const attachmentsHost = el("div", { class: "idle-msg-attachments", hidden: true });
           const node = el(
             "div",
             { class: "idle-msg", "data-testid": "idle-chat-message" },
-            el(
-              "div",
-              { class: "idle-msg-head" },
-              el("span", { class: "idle-msg-author" }, ev.identity || ev.name || "成员"),
-              el("span", { class: "idle-msg-time" }, formatShortTime(ev.at))
-            ),
-            body
+            el("div", { class: "idle-msg-head" }, authorWrap, timeEl),
+            body,
+            attachmentsHost
           );
+          const entry = { node, authorWrap, timeEl, body, attachmentsHost, digest };
+          populateIdle(entry, ev);
           feed.appendChild(node);
-          rendered.set(key, { node, body, digest });
+          rendered.set(key, entry);
         }
       }
 

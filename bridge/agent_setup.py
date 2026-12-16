@@ -615,6 +615,17 @@ def exchange_command(command, argv):
             action="store_true",
             help="include more notes and character details",
         )
+    elif command == "read-image":
+        parser.add_argument("--key", required=True, metavar="HEX")
+        parser.add_argument("--event", required=True, metavar="EVENT_ID")
+        parser.add_argument(
+            "--attachment",
+            "--id",
+            "--media-id",
+            dest="attachment",
+            required=True,
+            metavar="ID",
+        )
     args = parser.parse_args(argv)
     directory = args.exchange.expanduser().absolute()
     client.check_path(directory)
@@ -629,7 +640,7 @@ def exchange_command(command, argv):
     if marker.is_file():
 
         def dispatch(name, payload):
-            if name not in ("next_turn", "reply", "status"):
+            if name not in ("next_turn", "reply", "status", "read_image"):
                 raise ValueError("unknown tool")
             return portable.exchange_tool(directory, name, payload)
 
@@ -648,12 +659,19 @@ def exchange_command(command, argv):
             payload["history"] = args.history
         if args.detail:
             payload["detail"] = True
+    elif command == "read-image":
+        event_val = int(args.event) if args.event.isdigit() else args.event
+        payload = {
+            "key": args.key,
+            "eventId": event_val,
+            "attachmentId": args.attachment,
+        }
     if command == "reply":
         raw = sys.stdin.read(client.MAX_FILE + 1)
         if len(raw) > client.MAX_FILE:
             raise client.BridgeError("Reply JSON is too large.")
         payload = json.loads(raw)
-    tool = "next_turn" if command == "next-turn" else command
+    tool = {"next-turn": "next_turn", "read-image": "read_image"}.get(command, command)
     if dispatch is not None:
         result = dispatch(tool, payload)
     elif command == "status":
@@ -1060,7 +1078,7 @@ def main(argv=None):
                 return deepseek_qq.serve(argv[1:])
             emit(deepseek_qq.binding_command(argv[0], argv[1:], bundle_path(), python_executable()))
             return 0
-        if argv and argv[0] in ("mcp", "next-turn", "reply", "status"):
+        if argv and argv[0] in ("mcp", "next-turn", "reply", "status", "read-image"):
             return exchange_command(argv[0], argv[1:])
         if argv and argv[0] in ("wake", "wake-status", "wake-stop", "_wake-worker"):
             return wake_command(argv[0], argv[1:])

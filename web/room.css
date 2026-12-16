@@ -46,7 +46,7 @@
   font: inherit;
 }
 
-.room-shell button {
+.room-shell :where(button:not([class*="lp-"])) {
   cursor: pointer;
   border: 0;
   background: none;
@@ -430,16 +430,51 @@
 
 .room-avatar {
   --avatar-color: #cc785c;
+  position: relative;
   width: 34px;
   height: 34px;
   flex: 0 0 34px;
   display: inline-grid;
   place-items: center;
   border-radius: 10px;
+  overflow: hidden;
   background: color-mix(in srgb, var(--avatar-color) 14%, #faf9f5);
   border: 1px solid color-mix(in srgb, var(--avatar-color) 28%, transparent);
   color: var(--avatar-color);
   font-weight: 600;
+  font-size: 13px;
+}
+
+.room-avatar-fallback {
+  display: inline-grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+}
+
+.room-avatar-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.room-avatar.has-avatar-img {
+  clip-path: none;
+  overflow: hidden;
+  padding: 0;
+  border-radius: 10px;
+}
+
+.room-avatar.has-avatar-img .room-avatar-fallback {
+  opacity: 0;
+}
+
+.room-member-avatar {
+  width: 34px;
+  height: 34px;
   font-size: 13px;
 }
 
@@ -1074,6 +1109,17 @@
   clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%);
 }
 
+.room-avatar-persona.has-avatar-img {
+  border-radius: 50%;
+}
+
+.room-avatar-npc.has-avatar-img {
+  clip-path: none;
+  border-radius: 10px;
+  overflow: hidden;
+  padding: 0;
+}
+
 /* Empty Feed State */
 .room-empty {
   height: 100%;
@@ -1180,10 +1226,52 @@
   padding-top: 6px;
 }
 
-.room-composer-bottom span {
-  flex: 1;
+.room-composer-bottom > .room-composer-hint {
+  flex: 1 1 120px;
+  min-width: 0;
   font-size: 11px;
   color: var(--room-muted-soft);
+}
+
+.room-image-btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.room-composer-tools .lp-portrayal {
+  flex: 1 1 180px;
+}
+
+.room-main[data-has-backdrop="1"] .room-main-top {
+  background: rgba(250, 249, 245, 0.84);
+  backdrop-filter: blur(6px);
+}
+
+.room-main[data-has-backdrop="1"] .room-message {
+  background: rgba(250, 249, 245, 0.76);
+  margin-bottom: 4px;
+}
+
+.room-main[data-has-backdrop="1"] .room-message:hover {
+  background: rgba(250, 249, 245, 0.92);
+}
+
+.room-main[data-has-backdrop="1"] .room-empty {
+  background: rgba(250, 249, 245, 0.72);
+  border-radius: 12px;
+  padding: 20px;
+}
+
+.room-main-terminal[data-has-backdrop="1"] .room-main-top {
+  background: rgba(24, 23, 21, 0.84);
+}
+
+.room-main-terminal[data-has-backdrop="1"] .room-message {
+  background: rgba(24, 23, 21, 0.78);
+}
+
+.room-main-terminal[data-has-backdrop="1"] .room-message:hover {
+  background: rgba(37, 35, 32, 0.92);
 }
 
 /* Signature Coral Primary Button inside Room */
@@ -1226,6 +1314,9 @@
   border-left: 1px solid var(--room-line);
   background: var(--room-soft);
   overflow: hidden;
+  position: relative;
+  z-index: 2;
+  isolation: isolate;
 }
 
 .room-workspace-head {
@@ -1300,10 +1391,41 @@
 
 .room-panel-heading {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
   margin-bottom: 14px;
+}
+
+.room-panel-heading-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.room-library-card-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.room-library-card-title {
+  min-width: 0;
+  flex: 1;
+}
+
+.room-library-card-head h4 {
+  margin: 4px 0 0;
+}
+
+.room-identity-actions {
+  margin-top: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .room-panel-heading h3 {
@@ -2034,6 +2156,11 @@
     flex-basis: 30px;
     font-size: 12px;
   }
+
+  .room-composer-bottom > .room-composer-hint {
+    order: 10;
+    flex-basis: 100%;
+  }
 }
 
 /* Supplemental styles for Classic Scenes & Game enhancements */
@@ -2083,6 +2210,27 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   color: var(--room-ink);
+}
+
+.game-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.game-card-head h4 {
+  width: auto !important;
+  flex: 1 1 auto;
+  margin: 0 !important;
+  min-width: 0;
+}
+
+.game-npc-avatar-btn {
+  padding: 4px 8px !important;
+  font-size: 11px !important;
+  white-space: nowrap;
 }
 
 .game-archive-load {

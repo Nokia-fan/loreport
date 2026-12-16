@@ -1,6 +1,13 @@
 import { mergeEvents } from "./lobby-events.js";
 import { mountLobbyAgents, withPairDeadline } from "./agents.js";
 import { guardVaultHashNavigation, mountPersonalCards } from "./character-vault-ui.js";
+import { createMediaClient, sanitizeMediaUrl } from "./media-shared.js";
+import {
+  closeAllMediaDialogs,
+  createAvatarNode,
+  openAvatarDialog,
+  updateAvatarNode,
+} from "./media-ui.js";
 
 const app = document.querySelector("#app");
 const notices = document.querySelector("#notices");
@@ -12,6 +19,7 @@ let routeEpoch = 0;
 let sessionEpoch = 0;
 let destroyLobbyAgents;
 let destroyLobbyVault;
+let activeLobbyAvatarDialog = null;
 let noticeTimer;
 const adminPath = /^\/admin\/?$/.test(location.pathname);
 const accountChannel = !adminPath && typeof BroadcastChannel === "function"
@@ -253,6 +261,7 @@ function stopRoom() {
     room.instance?.destroy();
     room = null;
   }
+  closeAllMediaDialogs();
 }
 
 async function refreshSession() {
@@ -275,12 +284,20 @@ function stopLobbyAgents() {
 function stopLobbyVault() {
   destroyLobbyVault?.();
   destroyLobbyVault = null;
+  if (activeLobbyAvatarDialog?.open) {
+    try {
+      activeLobbyAvatarDialog.close();
+    } catch {}
+  }
+  activeLobbyAvatarDialog = null;
+  closeAllMediaDialogs();
 }
 
 function handleAuthInvalid(error) {
   stopLobbyAgents();
   stopLobbyVault();
   stopRoom();
+  closeAllMediaDialogs();
   routeEpoch++;
   sessionEpoch++;
   session = { ...session, user: null, rooms: [] };
@@ -290,6 +307,8 @@ function handleAuthInvalid(error) {
     "error",
   );
 }
+
+const mediaApi = createMediaClient({ onAuthInvalid: handleAuthInvalid });
 
 function dateLabel(value) {
   if (!value) return "刚刚";
@@ -328,6 +347,7 @@ const brandMark = `<span class="lobby-mark" aria-hidden="true"><svg viewBox="0 0
 function renderAuth(mode = "login") {
   stopLobbyAgents();
   stopLobbyVault();
+  closeAllMediaDialogs();
   const { siteName, registrationsOpen } = session.settings;
   const name = escapeHTML(siteName);
   if (mode === "register" && !registrationsOpen) mode = "login";
@@ -429,12 +449,84 @@ function renderLobby() {
     session.user.isAdmin === true
       ? '<a class="lobby-admin-link" href="/admin">站点管理 <span aria-hidden="true">↗</span></a>'
       : "";
-  app.innerHTML = `<div class="lobby-shell"><header class="lobby-header"><a class="lobby-wordmark" href="#" aria-label="站点首页">${brandMark}<span class="lobby-site-name">${name} <small>BYOH</small></span></a><div class="header-account"><span class="account-name">${escapeHTML(session.user.name)}</span>${renderUiSwitcherHtml()}${adminLink}<button id="logout" class="text-button">退出登录</button></div></header>
-    <main class="lobby-main"><section class="lobby-intro"><div><p class="section-note">你的故事，从这里继续</p><h1>欢迎回来，${escapeHTML(session.user.name)}。</h1><p>召集同伴，打开一张桌子。接下来的故事，由你们来写。</p><div class="lobby-intro-actions"><button id="lounge" class="lounge-entry" type="button">去团友闲聊 <span aria-hidden="true">↗</span></button><a id="cards-entry" class="lounge-entry vault-entry" href="#cards" data-testid="lobby-cards-entry">我的角色卡 <span aria-hidden="true">↓</span></a></div></div><div class="intro-stamp" aria-hidden="true"><div class="intro-stamp-mark">✳</div><span>${name}</span><small>STORIES BEGIN HERE<br>HUMAN + AI TABLETOP</small></div></section>
+  app.innerHTML = `<div class="lobby-shell"><header class="lobby-header"><a class="lobby-wordmark" href="#" aria-label="站点首页">${brandMark}<span class="lobby-site-name">${name} <small>BYOH</small></span></a><div class="header-account"><button type="button" id="account-avatar-btn" class="account-name account-avatar-trigger" data-testid="lobby-my-avatar" title="点击修改我的头像"><span data-header-avatar-slot></span><span class="account-name-text">${escapeHTML(session.user.name)}</span></button>${renderUiSwitcherHtml()}${adminLink}<button id="logout" class="text-button">退出登录</button></div></header>
+    <main class="lobby-main"><section class="lobby-intro"><div><p class="section-note">你的故事，从这里继续</p><h1>欢迎回来，${escapeHTML(session.user.name)}。</h1><p>召集同伴，打开一张桌子。接下来的故事，由你们来写。</p><div class="lobby-intro-actions"><button id="lounge" class="lounge-entry" type="button">去团友闲聊 <span aria-hidden="true">↗</span></button><a id="cards-entry" class="lounge-entry vault-entry" href="#cards" data-testid="lobby-cards-entry">我的角色卡 <span aria-hidden="true">↓</span></a><button id="edit-avatar-btn" class="lounge-entry avatar-entry" type="button" data-testid="lobby-edit-avatar"><span data-intro-avatar-slot></span><span>更换头像</span></button></div></div><div class="intro-stamp" aria-hidden="true"><div class="intro-stamp-mark">✳</div><span>${name}</span><small>STORIES BEGIN HERE<br>HUMAN + AI TABLETOP</small></div></section>
     <div class="lobby-content"><div class="lobby-tables"><section class="rooms-section"><div class="section-heading"><div><p class="section-note">STORY TABLES</p><h2>我的房间 <span>${rooms.length}</span></h2></div><button class="refresh-button" id="refresh">刷新列表 <span aria-hidden="true">↻</span></button></div>
       <div class="room-list">${rooms.length ? rooms.map((item) => `<button class="room-row" data-room="${escapeHTML(item.id)}"><span class="room-symbol" aria-hidden="true">✳</span><span class="room-detail"><span class="room-title-line"><strong>${escapeHTML(item.name || "未命名房间")}</strong>${rulesetBadgeHtml(item)}</span><small>${escapeHTML(roomKind(item))} · ${escapeHTML(roleLabel(item.role))} · ${escapeHTML(seatsLabel(item.seats))}</small></span><span class="room-date">${escapeHTML(dateLabel(item.updated))}</span><span class="room-arrow" aria-hidden="true">↗</span></button>`).join("") : `<div class="empty-rooms"><span aria-hidden="true">✳</span><h3>这里还没有故事</h3><p>创建一个房间，或用邀请信息加入同伴。</p></div>`}</div>
     </section><section id="cards" class="lobby-vault" aria-labelledby="lobby-vault-title"></section><section class="lobby-agents" aria-labelledby="lobby-agents-title"></section></div><aside class="lobby-actions"><section class="action-block"><p class="section-note">开启一场故事</p><h2>创建房间</h2><p>开团前先确认规则，桌面功能会按所选规则精简。</p><form id="create-form"><label>房间名称<input name="name" required maxlength="80" placeholder="例如：雾中的旅人"></label><label>规则系统<select name="ruleset" required><option value="coc">CoC（克苏鲁的呼唤）</option><option value="dnd">D&amp;D（龙与地下城）</option><option value="custom" selected>自定义（完整功能）</option></select></label><p class="ruleset-preview" data-ruleset-hint>${escapeHTML(RULESET_META.custom.hint)}</p><label>规则名称 <span>选填</span><input name="rule" maxlength="48" placeholder="${escapeHTML(RULESET_META.custom.placeholder)}"></label><button class="primary" type="submit">创建房间 <span aria-hidden="true">↗</span></button></form></section>
       <section class="join-block"><h2>收到邀请了？</h2><p>输入邀请信息，加入同伴的房间。</p><form id="join-form"><label class="sr-only" for="invite">邀请信息</label><input id="invite" name="invite" required placeholder="输入邀请信息"><button type="submit">加入房间 <span aria-hidden="true">↗</span></button></form></section></aside></div></main><footer class="lobby-footer"><span>${name} · BYOH</span></footer></div>`;
+  const headerAvatarNode = createAvatarNode({
+    url: session.user?.avatar || null,
+    name: session.user?.name || "",
+    fallbackText: session.user?.name || "",
+    kind: "human",
+    size: "xs",
+    testId: "lobby-my-avatar-node",
+  });
+  app.querySelector("[data-header-avatar-slot]")?.replaceWith(headerAvatarNode);
+  const introAvatarNode = createAvatarNode({
+    url: session.user?.avatar || null,
+    name: session.user?.name || "",
+    fallbackText: session.user?.name || "",
+    kind: "human",
+    size: "xs",
+    testId: "lobby-intro-avatar-node",
+  });
+  app.querySelector("[data-intro-avatar-slot]")?.replaceWith(introAvatarNode);
+  const openMyAvatarModal = (triggerEl) => {
+    if (!session.user) return;
+    if (activeLobbyAvatarDialog?.open) {
+      try {
+        activeLobbyAvatarDialog.close();
+      } catch {}
+    }
+    activeLobbyAvatarDialog = openAvatarDialog({
+      title: "我的头像",
+      subtitle: "仅你本人可修改。保存后将用于之后的聊天发言与房内席位展示，已发送的历史消息头像保持不变。",
+      currentUrl: session.user?.avatar || null,
+      fallbackText: session.user?.name || "",
+      kind: "human",
+      variant: "classic",
+      triggerEl,
+      onAuthInvalid: handleAuthInvalid,
+      onUpload: (file, opts) => mediaApi.uploadMyAvatar(file, opts),
+      onReset: () => mediaApi.deleteMyAvatar(),
+      onSaved: (res, { action }) => {
+        const nextUrl = sanitizeMediaUrl(res?.avatar ?? res?.user?.avatar ?? null);
+        const nextId = res?.avatarId ?? res?.user?.avatarId ?? null;
+        if (session.user) {
+          session.user = {
+            ...session.user,
+            ...(res?.user || {}),
+            avatar: nextUrl,
+            avatarId: nextId,
+          };
+        }
+        updateAvatarNode(headerAvatarNode, {
+          url: nextUrl,
+          name: session.user?.name || "",
+          fallbackText: session.user?.name || "",
+          kind: "human",
+        });
+        updateAvatarNode(introAvatarNode, {
+          url: nextUrl,
+          name: session.user?.name || "",
+          fallbackText: session.user?.name || "",
+          kind: "human",
+        });
+        notify(
+          action === "reset" ? "已恢复默认头像" : "个人头像已更新",
+          "success",
+        );
+      },
+    });
+  };
+  app
+    .querySelector("#account-avatar-btn")
+    ?.addEventListener("click", (event) => openMyAvatarModal(event.currentTarget));
+  app
+    .querySelector("#edit-avatar-btn")
+    ?.addEventListener("click", (event) => openMyAvatarModal(event.currentTarget));
   mountAgents();
   mountVault();
   const focusCardsPanel = (smooth = false) => {
@@ -509,6 +601,7 @@ function renderLobby() {
     button.disabled = true;
     stopLobbyAgents();
     stopLobbyVault();
+    closeAllMediaDialogs();
     const epoch = ++routeEpoch;
     sessionEpoch++;
     try {
@@ -888,6 +981,7 @@ if (adminPath) {
     stopLobbyAgents();
     stopLobbyVault();
     stopRoom();
+    closeAllMediaDialogs();
     app.innerHTML = '<div class="boot" role="status">正在确认当前账号…</div>';
     const epoch = ++routeEpoch;
     try {
@@ -905,6 +999,7 @@ if (adminPath) {
     stopLobbyAgents();
     stopLobbyVault();
     stopRoom();
+    closeAllMediaDialogs();
     routeEpoch++;
     sessionEpoch++;
   });

@@ -1,5 +1,6 @@
 import { getRulesetMeta, getSeatStatusMeta, hasPerm, ROLE_LABELS } from "/v2/js/contract.js";
 import { inviteSiteInfo } from "/agents.js";
+import { createAvatarNode, updateAvatarNode } from "/media-ui.js";
 import { el, glyph, action, sheet, copyText, model, toast } from "./ui.js";
 import { bringAgent } from "./companions.js";
 
@@ -52,7 +53,7 @@ function invitation(code, { act, onRotated } = {}) {
   dialog.showModal();
 }
 
-export function partyPanel({ user, current, rooms, mention, refresh, act, getActiveChannel }) {
+export function partyPanel({ user, current, rooms, mention, refresh, act, getActiveChannel, onAuthInvalid }) {
   let view;
   let art;
   const roster = el("ul", { class: "party-list" });
@@ -80,6 +81,7 @@ export function partyPanel({ user, current, rooms, mention, refresh, act, getAct
       current,
       rooms,
       onMove: refresh,
+      onAuthInvalid,
       target: {
         name: view.name,
         id: view.id,
@@ -151,15 +153,25 @@ export function partyPanel({ user, current, rooms, mention, refresh, act, getAct
 
     for (const s of view.seats) {
       let row = rows.get(s.id);
+      const ai = s.kind === "ai";
       if (!row) {
-        const avatar = el("span", { class: "monogram", "aria-hidden": "true" });
+        const avatar = createAvatarNode({
+          url: s.avatar || null,
+          name: s.name || "",
+          fallbackText: s.name || "",
+          kind: ai ? "ai" : "human",
+          size: "md",
+          className: "monogram",
+          testId: `v3-seat-avatar-${s.id}`,
+        });
+        avatar.setAttribute("aria-hidden", "true");
         const name = el("strong");
         const role = el("small");
         const wake = el("button", { type: "button", class: "quiet wake-seat-btn", hidden: true }, "唤醒");
         const ping = action("@", () => mention(s.id), "quiet");
         const info = el("div", { class: "party-seat-info" }, name, role);
         const actionsWrap = el("div", { class: "party-seat-actions" }, wake, ping);
-        const item = el("li", null, avatar, info, actionsWrap);
+        const item = el("li", { dataset: { seatId: s.id } }, avatar, info, actionsWrap);
         row = { item, avatar, name, role, wake, ping, seatRef: s };
         wake.addEventListener("click", () => wakeSeat(row.seatRef, wake));
         rows.set(s.id, row);
@@ -167,11 +179,17 @@ export function partyPanel({ user, current, rooms, mention, refresh, act, getAct
       }
       row.seatRef = s;
       const self = s.id === view.me.id;
-      const ai = s.kind === "ai";
       const meta = getSeatStatusMeta(s);
       const status = ai ? meta.label : (self ? "我" : "");
       const caption = [ROLE_LABELS[s.role] || s.role, ai ? "AI" : "", status].filter(Boolean).join(" · ");
       const canWake = Boolean(ai && act && s.status !== "standby" && !view.siteArchived && (canChat || s.admin === user.id));
+
+      updateAvatarNode(row.avatar, {
+        url: s.avatar || null,
+        name: s.name || "",
+        fallbackText: s.name || "",
+        kind: ai ? "ai" : "human",
+      });
 
       if (
         row.name.textContent !== s.name ||
@@ -181,7 +199,6 @@ export function partyPanel({ user, current, rooms, mention, refresh, act, getAct
         row.item.classList.toggle("companion", ai);
         row.item.classList.toggle("is-failed", meta.key === "failed");
         row.item.classList.toggle("is-warn", meta.key === "retrying" || meta.key === "draft" || meta.key === "handover" || meta.key === "waiting");
-        row.avatar.replaceChildren(ai ? glyph("agent") : (Array.from(s.name || "?")[0] || "?"));
         row.name.textContent = s.name;
         row.role.textContent = caption;
         row.role.title = meta.title || "";

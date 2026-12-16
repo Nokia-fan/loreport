@@ -47,13 +47,21 @@ CODEX_INSTRUCTIONS = (
 )
 
 
-def _codex_instructions(turn):
+def _codex_instructions(turn, *, has_images=False, media_failure_warning=None):
     """Instructions for a projected turn, matching the Codex output schema."""
     from .persona import ROLE
 
     job = turn["job"]
     channel = job["channel"]
     base = CODEX_INSTRUCTIONS + ROLE + "\n"
+    if has_images:
+        base += (
+            "Chat images are attached via --image in exact chronological order matching "
+            "context.media.slots ([图 #1]..[图 #N]) and any recalled_media entries. "
+            "Base visual claims strictly on image pixels; never guess from filenames.\n"
+        )
+    if media_failure_warning:
+        base += f"{media_failure_warning}\n"
     if channel.startswith("dm/"):
         return (
             base
@@ -822,22 +830,31 @@ def _public_receipts(
     return result
 
 
-def _is_trigger_copy(item, channel, event_id, text):
-    return (
-        event_id is not None
-        and event_id != ""
-        and type(event_id) is not bool
-        and isinstance(text, str)
-        and bool(text)
-        and type(item.get("id")) is not bool
-        and item.get("id") == event_id
-        and item.get("channel") == channel
-        and item.get("text") == text
-    )
+def _is_trigger_copy(item, channel, event_id, text, *, trigger_event=None):
+    if (
+        event_id is None
+        or event_id == ""
+        or type(event_id) is bool
+        or type(item.get("id")) is bool
+        or item.get("id") != event_id
+        or item.get("channel") != channel
+    ):
+        return False
+    if isinstance(text, str) and bool(text):
+        return item.get("text") == text
+    if trigger_event is None:
+        return False
+    from . import media
+
+    trig_atts = media.event_attachment_ids(trigger_event)
+    if not trig_atts:
+        return False
+    item_text = item.get("text")
+    return (item_text in (None, "")) and media.event_attachment_ids(item) == trig_atts
 
 
 def _prompt(turn, *, omit_trigger=False, public_only=False, detail=False):
-    from . import turn_context
+    from . import media, turn_context
 
     job, context = turn.get("job"), turn.get("context", {})
     if not isinstance(job, dict) or not isinstance(context, dict):
@@ -865,7 +882,15 @@ def _prompt(turn, *, omit_trigger=False, public_only=False, detail=False):
     )
     if not _safe_event({**event, "channel": channel}, channel, audience):
         raise WakeTransportError("回合来源的可见范围小于回复频道。")
+    media_state = context.get("_media")
+    delivery_map = media.delivery_lookup(media_state)
     clean_job["event"] = _fields(event, ("id", "seat", "name", "identity", "portrayal"))
+    trigger_atts = media.sanitize_event_attachments(
+        event, delivery_by_key=delivery_map, include_paths=False
+    )
+    if trigger_atts:
+        clean_job["event"]["attachments"] = trigger_atts
+    raw_trigger_event = event
     game = snapshot.get("game", {})
     if channel == "ic" and job.get("decision") == "combat":
         clean_job["decision"] = "combat"
@@ -900,6 +925,23 @@ def _prompt(turn, *, omit_trigger=False, public_only=False, detail=False):
         if safe and size <= remaining:
             container[key] = safe
             remaining -= size
+
+    media_summary = media.public_delivery_summary(media_state, include_paths=False)
+    if media_summary is not None:
+        omitted = media_summary["omitted"]
+        # The pixel-to-slot map stays present even in a room with a long image archive.
+        media_summary["omitted"] = []
+        include(prompt["context"], "media", media_summary)
+        if projected_media := prompt["context"].get("media"):
+            recent_omitted = sorted(
+                omitted,
+                key=lambda item: (
+                    item.get("eventId") if type(item.get("eventId")) is int else 0,
+                    -item.get("ord", 0),
+                ),
+                reverse=True,
+            )[:32]
+            include(projected_media, "omitted", recent_omitted)
 
     try:
         background = turn_context.background(
@@ -940,12 +982,21 @@ def _prompt(turn, *, omit_trigger=False, public_only=False, detail=False):
             ):
                 continue
             if omit_trigger and _is_trigger_copy(
-                item, channel, trigger_id, trigger_text
+                item,
+                channel,
+                trigger_id,
+                trigger_text,
+                trigger_event=raw_trigger_event,
             ):
                 continue
             event = _fields(
                 item, ("id", "channel", "text", "name", "seat", "identity", "portrayal")
             )
+            item_atts = media.sanitize_event_attachments(
+                item, delivery_by_key=delivery_map, include_paths=False
+            )
+            if item_atts:
+                event["attachments"] = item_atts
             size = len(_encode(event))
             if recent_bytes + size <= max_event_bytes:
                 recent.append(event)
@@ -971,7 +1022,13 @@ def _prompt(turn, *, omit_trigger=False, public_only=False, detail=False):
             )
             and not (
                 omit_trigger
-                and _is_trigger_copy(known, channel, trigger_id, trigger_text)
+                and _is_trigger_copy(
+                    known,
+                    channel,
+                    trigger_id,
+                    trigger_text,
+                    trigger_event=raw_trigger_event,
+                )
             )
         ):
             known_public.append(_fields(known, ("id", "channel", "text")))
@@ -1463,6 +1520,7 @@ def _supports_codex(path, workdir, cancel):
             b"--output-schema",
             b"--output-last-message",
             b"--sandbox",
+            b"--image",
         )
     )
 
@@ -1675,14 +1733,82 @@ def _scope_reply(response, prompt):
     return response
 
 
+def _is_codex_vision_error(stdout, stderr):
+    diagnostic = (stdout + b"\n" + stderr).lower()
+    return any(
+        term in diagnostic
+        for term in (
+            b"does not support image",
+            b"images are not supported",
+            b"unsupported image",
+            b"vision is not supported",
+            b"does not support vision",
+            b"multimodal",
+            b"invalid image",
+        )
+    )
+
+
 def _codex(config, turn, cancel):
-    from . import client, persona
+    from . import client, media, persona
 
     attempt = config.get("_attempt", 1)
     if isinstance(attempt, int) and attempt > 1 and config.get("_exchange"):
         turn = persona.refresh_turn(config["_exchange"], turn)
+    media_state = turn.get("context", {}).get("_media")
+    read_image_cb = config.get("_read_image")
+    if (
+        isinstance(attempt, int)
+        and attempt > 1
+        and isinstance(media_state, dict)
+        and media_state.get("hasTriggerFailure")
+        and media_state.get("triggerFailureRetryable")
+        and callable(read_image_cb)
+    ):
+        updated_media = media.retry_trigger_failures(
+            media_state,
+            lambda ev_id, att_id: read_image_cb(turn, ev_id, att_id),
+        )
+        if updated_media is not media_state:
+            media_state = updated_media
+            turn = dict(
+                turn,
+                context=dict(turn.get("context", {}), _media=media_state),
+            )
+    media.require_trigger_media_delivered(media_state, turn["job"].get("event"))
+    inline_slots = []
+    if isinstance(media_state, dict):
+        for slot in media_state.get("slots", []):
+            if isinstance(slot, dict):
+                # Re-verify every local image file before passing via --image.
+                media.load_slot_bytes(slot)
+                path_str = slot.get("localPath")
+                if not isinstance(path_str, str) or not path_str:
+                    raise media.MediaError(
+                        f"图片本地路径缺失（event {slot.get('eventId')} / {slot.get('id')}），请重试。",
+                        code="download_failed",
+                        retryable=True,
+                    )
+                inline_slots.append(slot)
+    failed_warning = None
+    if isinstance(media_state, dict) and media_state.get("failed"):
+        failed_warning = media.format_failure_message(
+            media_state["failed"],
+            prefix="以下历史图片未能送达，切勿猜测其内容",
+            retry_hint="如玩家询问这些图片，请明确告知哪张图未送达并建议重试或重发。",
+        )
     prompt = _prompt(turn, omit_trigger=True)
     projected = json.loads(prompt)
+    image_fetcher = None
+    if callable(read_image_cb) and media.has_recallable_images(
+        media_state, turn["job"], turn.get("context", {}).get("snapshot")
+    ):
+        def image_fetcher(event_id, att_id):
+            recalled = read_image_cb(turn, event_id, att_id)
+            if not isinstance(recalled, dict) or not recalled.get("localPath"):
+                raise media.MediaError("历史图片本地路径不可用", code="download_failed", retryable=True)
+            media.load_slot_bytes(recalled)
+            return recalled
     with tempfile.TemporaryDirectory(prefix="byoh-codex-") as folder:
         root = Path(folder)
         workspace = root / "workspace"
@@ -1699,7 +1825,11 @@ def _codex(config, turn, cancel):
             )
         )
         instructions = root / "instructions.md"
-        base = _codex_instructions(projected)
+        base = _codex_instructions(
+            projected,
+            has_images=bool(inline_slots) or image_fetcher is not None,
+            media_failure_warning=failed_warning,
+        )
         if retry_hint := config.get("_retry_hint"):
             base += f"{retry_hint}\n"
         result = root / "response.json"
@@ -1757,21 +1887,55 @@ def _codex(config, turn, cancel):
         if model is not None:
             command.extend(("--model", model))
 
-        def infer(instruction, documents):
+        def infer(instruction, documents, recalled_images=()):
             _check_cancel(cancel)
             instructions.write_text(base + instruction, encoding="utf-8")
             result.unlink(missing_ok=True)
+            all_media = []
+            seen_media = set()
+            for item in inline_slots:
+                ident = (str(item.get("eventId")), item.get("id"))
+                if ident in seen_media:
+                    continue
+                seen_media.add(ident)
+                all_media.append(item)
+            inline_count = len(all_media)
+            for item in recalled_images:
+                ident = (str(item.get("eventId")), item.get("id"))
+                if ident in seen_media:
+                    continue
+                seen_media.add(ident)
+                all_media.append(item)
+            recalled_only = all_media[inline_count:]
             request = prompt
-            if documents:
+            if documents or recalled_only:
                 followup = json.loads(prompt)
-                capped_docs = [dict(doc) for doc in documents]
-                followup["local_documents"] = capped_docs
+                if recalled_only:
+                    start_slot = inline_count + 1
+                    followup["recalled_media"] = [
+                        {
+                            "slot": start_slot + idx,
+                            "eventId": img.get("eventId"),
+                            "id": img.get("id"),
+                            "ord": img.get("ord", 0),
+                            "channel": img.get("channel"),
+                            "sender": img.get("sender"),
+                            "text": img.get("text"),
+                            "anchor": media.format_image_anchor(
+                                img, slot_num=start_slot + idx
+                            ),
+                        }
+                        for idx, img in enumerate(recalled_only)
+                    ]
+                capped_docs = [dict(doc) for doc in documents] if documents else []
+                if capped_docs:
+                    followup["local_documents"] = capped_docs
                 request = _encode(followup)
                 events = followup["context"]["snapshot"].get("events", [])
                 while len(request) > PROMPT_BUDGET and len(events) > MIN_FOLLOWUP_EVENTS:
                     events.pop(0)
                     request = _encode(followup)
-                if len(request) > PROMPT_BUDGET:
+                if len(request) > PROMPT_BUDGET and capped_docs:
                     # Trim oversized document payloads cleanly instead of dropping all chat events.
                     for doc in capped_docs:
                         text = doc.get("text")
@@ -1789,18 +1953,49 @@ def _codex(config, turn, cancel):
             options = {"extra_env": extra_env} if extra_env else {}
             if config.get("home"):
                 options["codex_home"] = config["home"]
+            image_paths = [item["localPath"] for item in all_media]
+            if image_paths:
+                # Pass --image=<path> and "-- -" so variadic --image never swallows stdin "-".
+                invoke_cmd = [*command, *(f"--image={p}" for p in image_paths), "--", "-"]
+            else:
+                invoke_cmd = command + ["-"]
             status, stdout, stderr = _run_process(
-                command + ["-"], workspace, cancel, prompt=request, timeout=CODEX_TIMEOUT, **options
+                invoke_cmd, workspace, cancel, prompt=request, timeout=CODEX_TIMEOUT, **options
             )
             if status:
+                if image_paths and _is_codex_vision_error(stdout, stderr):
+                    raise media.MediaError(
+                        media.format_failure_message(
+                            all_media,
+                            prefix="当前 Codex 模型不支持看图，未送达图片",
+                            retry_hint="请切换支持多模态视觉的 Codex 模型后重试。",
+                        ),
+                        code="model_no_vision",
+                        retryable=False,
+                        failed=all_media,
+                    )
                 raise WakeTransportError(_codex_error(status, stdout, stderr))
             _check_cancel(cancel)
             return _read_reply(stdout, result)
 
         try:
-            answer = persona.local_rounds(
-                turn, config.get("_exchange"), infer, attempt=attempt
-            )
+            if image_fetcher is not None:
+                answer = persona.local_rounds(
+                    turn,
+                    config.get("_exchange"),
+                    infer,
+                    attempt=attempt,
+                    image_fetcher=image_fetcher,
+                    initial_images=[
+                        (s.get("eventId"), s.get("id")) for s in inline_slots
+                    ],
+                )
+            else:
+                answer = persona.local_rounds(
+                    turn, config.get("_exchange"), infer, attempt=attempt
+                )
+        except media.MediaError:
+            raise
         except (client.BridgeError, persona.CardError) as exc:
             raise WakeTransportError(str(exc)) from exc
         return _scope_reply(answer, projected)

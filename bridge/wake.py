@@ -12,7 +12,7 @@ from pathlib import Path
 
 from integrations import mcp_stdio
 
-from . import client, device, portable, wake_transports
+from . import client, device, media, portable, wake_transports
 
 POLL_INTERVAL = 1
 IDLE_WAIT_MAX = 5.0
@@ -139,6 +139,14 @@ def legacy_trigger(turn):
     # current recipient list of a private reply.
     if job["channel"].startswith("dm/"):
         return None
+    ev_fields = {
+        key: event[key]
+        for key in ("id", "seat", "name", "channel", "hidden", "knowers")
+        if key in event
+    }
+    atts = media.sanitize_event_attachments(event)
+    if atts:
+        ev_fields["attachments"] = atts
     return dict(
         turn,
         job={
@@ -147,11 +155,7 @@ def legacy_trigger(turn):
                 for key in ("id", "step", "seat", "channel", "text")
                 if key in job
             },
-            "event": {
-                key: event[key]
-                for key in ("id", "seat", "name", "channel", "hidden", "knowers")
-                if key in event
-            },
+            "event": ev_fields,
         },
         context={
             "snapshot": {
@@ -326,6 +330,26 @@ class Exchange:
         except portable.ExchangeDeadline:
             raise BridgeUnverified("Waiting for authority.") from None
 
+    def read_image(self, turn, event_id, att_id, *, include_data=False):
+        if not self.portable:
+            raise client.BridgeError("当前旧版桥接不支持按需回查历史图片。")
+        try:
+            return portable.ipc_connection(
+                self.directory,
+                "read_image",
+                {
+                    "key": turn["key"],
+                    "eventId": event_id,
+                    "attachmentId": att_id,
+                    "includeData": bool(include_data),
+                },
+                reply_timeout=30,
+            )
+        except (portable.ExchangeOffline, FileNotFoundError) as exc:
+            raise BridgeStopped("The paired bridge has stopped.") from exc
+        except portable.ExchangeDeadline as exc:
+            raise BridgeUnverified(str(exc)) from None
+
     def fail(self, turn, reason, *, stage="generate"):
         if not self.native_wake:
             return None
@@ -427,8 +451,15 @@ class Dispatch:
             self.result.put(
                 (wake_transports.dispatch(config, self.turn, self.cancel), None)
             )
+        except media.MediaError as exc:
+            self.result.put((None, (str(exc), "media", exc.retryable)))
         except wake_transports.WakeTransportError as exc:
-            self.result.put((None, str(exc)))
+            stage = getattr(exc, "stage", None)
+            retryable = getattr(exc, "retryable", True)
+            if stage is not None or retryable is False:
+                self.result.put((None, (str(exc), stage, bool(retryable))))
+            else:
+                self.result.put((None, str(exc)))
         except (OSError, RuntimeError, ValueError, KeyError, TypeError):
             self.result.put((None, "The local wake transport failed."))
         finally:
@@ -666,6 +697,8 @@ class Listener:
 
     def _infer_stage(self, reason):
         text = str(reason or "")
+        if any(tok in text for tok in ("图片", "看图", "附件", "未送达", "多模态")):
+            return "media"
         if any(tok in text for tok in ("本机资料", "主人设", "主卡", "工具", "绝对路径")):
             return "policy"
         if any(tok in text for tok in ("JSON", "结构化", "空白", "无效的游戏回复", "超长")):
@@ -698,8 +731,8 @@ class Listener:
         except Exception:
             pass
 
-    def fail(self, turn, attempts, reason, *, stage=None):
-        if attempts <= len(RETRY_DELAYS):
+    def fail(self, turn, attempts, reason, *, stage=None, retryable=True):
+        if retryable and attempts <= len(RETRY_DELAYS):
             self.mark(
                 turn,
                 "retrying",
@@ -838,6 +871,9 @@ class Listener:
                 extra["_exchange"] = self.directory.with_name(
                     self.directory.name.removesuffix(".wake")
                 )
+            read_image = getattr(self.exchange, "read_image", None)
+            if callable(read_image):
+                extra["_read_image"] = read_image
             config = dict(config, **extra)
         self.inflight = Dispatch(config, turn, on_done=self._on_dispatch_done)
 
@@ -887,7 +923,17 @@ class Listener:
                 return
             if error is not None:
                 self.inflight = None
-                self.fail(turn, attempts, error)
+                if isinstance(error, tuple) and len(error) == 3:
+                    reason, err_stage, err_retryable = error
+                    self.fail(
+                        turn,
+                        attempts,
+                        reason,
+                        stage=err_stage,
+                        retryable=err_retryable,
+                    )
+                else:
+                    self.fail(turn, attempts, error)
                 return
             started.answer = result
         if started.cancel.is_set() or self.stopped():

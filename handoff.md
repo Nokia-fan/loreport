@@ -2,7 +2,18 @@
 
 **接手位置**　当前位于仓库根目录。这是一个多人联机跑团工作台，人类和 AI 都能担任 KP 或 PL。Python 服务管理房间、骰点与持久化数据，浏览器呈现当前席位获准看到的内容，AI 通过独立的本地 Harness 接入。
 
-## 当前交接点 · 2026-12-16（个人角色卡编辑器滚轮修复）
+## 当前交接点 · 2026-12-16（PR #16 聊天图片、头像与团桌背景）
+
+[PR #16](https://github.com/hedanbaomi/loreport/pull/16) 对应 [#15](https://github.com/hedanbaomi/loreport/issues/15)，审查基线 `5966848`，原提交 `bb6d5a1`。玩家操作见 [README](README.md#发图换头像和设置背景)，接口见[前端合约](docs/frontend-api.md#图片上传与读取)，看图范围和升级步骤见[桥接说明](bridge/README.md#聊天图片)。本轮范围止于仓库合并，未更新公网服务。
+
+- **升级与打包**　`storage.py` 在单个事务中将旧库升级到 v3，新增媒体存储并根据原有游戏数据重建 NPC 摘要。部署前备份 SQLite，旧程序不得直接读取 v3。`Dockerfile` 和 `.dockerignore` 同时收录服务端 `media.py` 与下载包依赖的 `bridge/media.py`。本机 Docker 引擎不可用，按两份清单在空目录运行 `server.py --help`、`agent_download()`、ZIP CRC 和 `python -I -B client.pyz --help` 均通过，包内 21 项。尚未实建容器。
+- **发图与身份**　`web/media-shared.js`、`web/media-ui.js`、`web/room.js` 与 `web/v2/js/timeline.js` 共用的队列保留频道草稿与重试 ID，删除预览会释放未绑定附件。三端按当前战斗代理显示实际身份。`room.py`、`game.py` 和 `media.py` 修正隐藏 NPC、同名身份、联动改图、审批删卡与已打开房间头像刷新的处理。`loreport_cli/rooms.py` 在上传前检查整组文件。头像和桌面背景不作为模型输入。
+- **Agent**　`bridge/client.py`、`bridge/portable.py`、`bridge/dsh.py`、`bridge/wake_transports.py` 与 `integrations/mcp_stdio.py` 补齐续轮看图、回查权限、失败提示和旧设备升级。常驻桥接和配套 MCP 或 CLI 应使用同一版安装包。旧版文字仍能回复，遇图片会提示升级。QQ 共享会话仅支持文字。
+- **真实接单**　回环站点下载的常驻桥接和 MCP 使用新旧版本交叉测试，4 组均通过。原目录升级另测 1 组通过，未清空已完成任务，回查不带旧提示。用同一套新版程序经 MCP 返回随机图像块，由审查会话识别颜色、形状与数量，在线双图、离线发图后重连追问、相隔 14 条消息后回查共 3 组、4 张全对，3 次回复写入临时房间。未额外调用外部付费模型，其他宿主的回归结果不等同于逐一实机验收。
+- **Python 回归**　对修复提交 `89aecb8`（代码树 `7d131f5`） 执行 `py -3.11 -B -W default -m unittest discover -s tests -v` 及相同参数的 `py -3.14`，设置 `BYOH_PREVIOUS_SOURCE` 为 `5966848` 的独立导出目录。两个版本各 710 项，702 通过、8 跳过、0 失败。跳过项为 2 个符号链接用例、Linux 沙箱、POSIX 文件和环境变量用例各 1 个、外部 QQ 工程用例 3 个。真实旧库与旧下载包升级测试均通过。更新接入文档后设 `PYTHONPATH` 包含 `tests` 及项目依赖，执行 `py -3.11 -B -W default -m unittest -v test_agent_download test_bridge_https test_audit_bridge.Pillar5ProxyCodexDSHResetAndDiagnosticsTests.test_portable_wake_error_vault_fallback_hint_and_setup_doc`，4 通过，0 跳过。
+- **浏览器与静态检查**　`py -3.11 -B -W default tests/<脚本>.py` 在临时站点运行 `media_composer_browser`、`media_features_browser`、`browser_acceptance`、`v2_browser_acceptance`、`v3_browser_acceptance`、`frontend_render_acceptance`、`agent_onboarding_browser`、`hosts_browser`、`lobby_agents_browser`、`admin_browser_acceptance`、`seat_map_review_acceptance`、`rules_review_acceptance`、`v2_review_acceptance`、`persona_browser`、`personal_cards_browser`、`vault_editor_browser`，16 组通过，0 跳过。其中输入区 17 个场景全部通过，另用 `--screenshots` 核对 5 张桌面截图。手机使用 Chrome 视口模拟。`node --test integrations/deepseek_qq/host.test.mjs` 24 通过，0 跳过。34 个 Python 文件通过 Ruff 与语法检查，21 个 JS/MJS 文件通过 `node --input-type=module --check`。
+
+## 相关修复 · 2026-12-16（个人角色卡编辑器滚轮修复）
 
 - **复现**　经典版、V2 和 V3 均可复现。进入 `#cards` 新建角色卡，在 D&D 规则下填写一个尚未添加的数值。Chrome 中向下滚动后，底部「个人车卡草稿笔记」仍然不可见。聚焦数字框再滚轮还会改变数值。
 - **修复**　`web/character-vault-ui.js` 把滚动交给独立的 `.vault-dialog-body`，保留内部 `fieldset` 在保存、解析时整体禁用输入的能力。`web/character-vault.css` 限制滚动传递，隐藏编辑器数字框的 Chromium 微调按钮，保留输入焦点和键盘方向键调值。带入对话框仍使用原来的内容结构。

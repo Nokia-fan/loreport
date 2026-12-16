@@ -1475,6 +1475,133 @@ class TestCLIAuditFixes(CLITestCase):
         self.assertIn("超时", run.error["error"])
         self.assertLessEqual(calls, 8)
 
+    def test_chat_images_send_dm_history_and_attachment_download(self):
+        import struct
+        import zlib
+
+        def make_png(rgb):
+            def chunk(tag, data):
+                return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+            ihdr = struct.pack(">IIBBBBB", 4, 4, 8, 2, 0, 0, 0)
+            raw = (b"\x00" + bytes(rgb) * 4) * 4
+            return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+        png1 = make_png((200, 20, 20))
+        png2 = make_png((20, 40, 220))
+        p1 = self.root / "clue_one.png"
+        p2 = self.root / "clue_two.png"
+        bad = self.root / "fake.png"
+        p1.write_bytes(png1)
+        p2.write_bytes(png2)
+        bad.write_bytes(b"<svg xmlns='http://www.w3.org/2000/svg'></svg>")
+
+        self.register_via_cli("发图主机")
+        room = self.new_room("看图团")
+        # Reject invalid magic bytes and >6 images before hitting server.
+        self.fails(EXIT_USAGE, "say", "坏图", "--image", str(bad), "--json")
+        self.fails(EXIT_USAGE, "say", "--image", str(p1), "--image", str(bad), "--json")
+        with self.server.app.db.transaction() as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM room_attachments").fetchone()[0], 0)
+        self.fails(
+            EXIT_USAGE, "say", "太多",
+            "--image", str(p1), "--image", str(p1), "--image", str(p1),
+            "--image", str(p1), "--image", str(p1), "--image", str(p1), "--image", str(p1),
+            "--json",
+        )
+
+        # Multi-image IC message preserves exact order.
+        sent = self.ok("say", "看这两张图", "--image", str(p1), "--image", str(p2), "--json").json
+        # Pure-image OOC message (no text argument).
+        pure = self.ok("ooc", "--image", str(p1), "--json").json
+        hist = self.ok("chat", "history", "--json").json
+        ev_sent = next(e for e in hist if e["id"] == sent["id"])
+        ev_pure = next(e for e in hist if e["id"] == pure["id"])
+        self.assertEqual(len(ev_sent["attachments"]), 2)
+        self.assertEqual([a["ord"] for a in ev_sent["attachments"]], [0, 1])
+        self.assertEqual([a["name"] for a in ev_sent["attachments"]], ["clue_one.png", "clue_two.png"])
+        self.assertEqual(ev_pure["text"], "")
+        self.assertEqual(len(ev_pure["attachments"]), 1)
+
+        # Plain terminal view displays attachment summary for both text+image and pure-image events.
+        plain = self.ok("chat", "history").out
+        self.assertIn("图片×2", plain)
+        self.assertIn("clue_one.png", plain)
+
+        # Authorized attachment download retrieves verified PNG bytes matching server sha256.
+        import hashlib
+
+        att_meta = ev_sent["attachments"][0]
+        att_id = att_meta["id"]
+        out_path = self.root / "downloaded.png"
+        dl = self.ok("attachment", "download", att_id, "--out", str(out_path), "--json").json
+        self.assertEqual(dl["attachmentId"], att_id)
+        downloaded = out_path.read_bytes()
+        self.assertTrue(downloaded.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(hashlib.sha256(downloaded).hexdigest(), att_meta["sha256"])
+
+        # DM image respects thread visibility: outsider cannot download DM attachment.
+        peer = Player(self.base)
+        peer.api("/api/register", {"name": "私聊同伴", "password": PASSWORD})
+        outsider = Player(self.base)
+        outsider.api("/api/register", {"name": "旁观者", "password": PASSWORD})
+        invite = self.ok("room", "show", "--json").json["invite"]
+        peer.api("/api/join", {"invite": invite})
+        outsider.api("/api/join", {"invite": invite})
+        self.fails(EXIT_USAGE, "dm", "私聊同伴", "--image", str(bad), "--json")
+        self.assertEqual(self.view()["threads"], [])
+        dm_sent = self.ok("dm", "私聊同伴", "--image", str(p2), "--json").json
+        dm_hist = self.ok("chat", "history", "--json").json
+        dm_ev = next(e for e in dm_hist if e["id"] == dm_sent["id"])
+        self.assertEqual(len(dm_ev["attachments"]), 1)
+        dm_att_id = dm_ev["attachments"][0]["id"]
+
+        # Switch to outsider CLI profile and verify download fails (403/404).
+        self.register_via_cli("局外人CLI", profile="outsider")
+        self.ok("room", "join", invite, "--profile", "outsider", "--json")
+        self.fails(
+            EXIT_FAIL,
+            "attachment", "download", dm_att_id,
+            "--out", str(self.root / "stolen.png"),
+            "--room", room, "--profile", "outsider", "--json",
+        )
+        self.assertFalse((self.root / "stolen.png").exists())
+
+    def test_multi_image_upload_retryable_failure_prints_action_id_hint(self):
+        import struct
+        import zlib
+        from loreport_cli.errors import CLIError
+        from loreport_cli.transport import Client
+
+        def make_png(rgb):
+            def chunk(tag, data):
+                return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+            ihdr = struct.pack(">IIBBBBB", 4, 4, 8, 2, 0, 0, 0)
+            raw = (b"\x00" + bytes(rgb) * 4) * 4
+            return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+        p1 = self.root / "img_retry_1.png"
+        p2 = self.root / "img_retry_2.png"
+        p1.write_bytes(make_png((10, 20, 30)))
+        p2.write_bytes(make_png((40, 50, 60)))
+
+        self.register_via_cli("多图重试")
+        self.new_room("重试房")
+        orig_post_bytes = Client.post_bytes
+        calls = 0
+
+        def flaky_post_bytes(client_self, path, body, **kw):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise CLIError("连接超时", 1, retryable=True)
+            return orig_post_bytes(client_self, path, body, **kw)
+
+        with mock.patch.object(Client, "post_bytes", flaky_post_bytes):
+            res = self.fails(EXIT_FAIL, "say", "双图", "--image", str(p1), "--image", str(p2), "--json")
+        self.assertIn("--action-id", res.error["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

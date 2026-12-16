@@ -8,6 +8,7 @@
 !admin.py
 !agent_accounts.py
 !character_library.py
+!media.py
 !room.py
 !storage.py
 !scheduler.py
@@ -18,6 +19,7 @@
 !bridge/
 !bridge/__init__.py
 !bridge/client.py
+!bridge/media.py
 !bridge/agent_setup.py
 !bridge/portable.py
 !bridge/wake.py
