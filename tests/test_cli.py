@@ -1500,6 +1500,9 @@ class TestCLIAuditFixes(CLITestCase):
         room = self.new_room("看图团")
         # Reject invalid magic bytes and >6 images before hitting server.
         self.fails(EXIT_USAGE, "say", "坏图", "--image", str(bad), "--json")
+        self.fails(EXIT_USAGE, "say", "--image", str(p1), "--image", str(bad), "--json")
+        with self.server.app.db.transaction() as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM room_attachments").fetchone()[0], 0)
         self.fails(
             EXIT_USAGE, "say", "太多",
             "--image", str(p1), "--image", str(p1), "--image", str(p1),
@@ -1545,6 +1548,8 @@ class TestCLIAuditFixes(CLITestCase):
         invite = self.ok("room", "show", "--json").json["invite"]
         peer.api("/api/join", {"invite": invite})
         outsider.api("/api/join", {"invite": invite})
+        self.fails(EXIT_USAGE, "dm", "私聊同伴", "--image", str(bad), "--json")
+        self.assertEqual(self.view()["threads"], [])
         dm_sent = self.ok("dm", "私聊同伴", "--image", str(p2), "--json").json
         dm_hist = self.ok("chat", "history", "--json").json
         dm_ev = next(e for e in dm_hist if e["id"] == dm_sent["id"])

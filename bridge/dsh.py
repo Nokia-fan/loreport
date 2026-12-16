@@ -1418,6 +1418,17 @@ def _validate_mcp_server(server):
         raise Error("无法安全启用主人设文档或图片读取。")
 
 
+def _step_images(media_state, job):
+    media.require_trigger_media_delivered(media_state, job.get("event"))
+    if not isinstance(media_state, dict):
+        return []
+    return [
+        dict(slot, bytes=media.load_slot_bytes(slot))
+        for slot in media_state.get("slots", [])
+        if isinstance(slot, dict)
+    ]
+
+
 def play(listener, turn, *, attempts=1, state=None, retry_hint=None):
     from . import persona, portable, wake
 
@@ -1467,13 +1478,7 @@ def play(listener, turn, *, attempts=1, state=None, retry_hint=None):
                     turn,
                     context=dict(turn.get("context", {}), _media=media_state),
                 )
-    media.require_trigger_media_delivered(media_state)
-    step_images = []
-    if isinstance(media_state, dict):
-        for slot in media_state.get("slots", []):
-            if isinstance(slot, dict):
-                raw = media.load_slot_bytes(slot)
-                step_images.append(dict(slot, bytes=raw))
+    step_images = _step_images(media_state, turn["job"])
     material = transport._prompt(turn, omit_trigger=True)
     projected = json.loads(material)
     card = projected["context"].get("master_card")
@@ -1481,7 +1486,9 @@ def play(listener, turn, *, attempts=1, state=None, retry_hint=None):
     has_docs = isinstance(card, dict) and card.get("documents") is True and bool(card.get("text"))
     has_image_tool = bool(
         (directory / portable.ROUTE).is_file()
-        and media.has_recallable_images(media_state, turn.get("context", {}).get("snapshot"))
+        and media.has_recallable_images(
+            media_state, turn["job"], turn.get("context", {}).get("snapshot")
+        )
     )
     doc_server = None
     if has_docs:
@@ -1768,7 +1775,6 @@ def play(listener, turn, *, attempts=1, state=None, retry_hint=None):
                     peer.document_material if card else None,
                     **answer_kwargs,
                 )
-                step_images = []
                 current_hint = None
                 check(True)
                 # A lost transport response can take more than one HTTP timeout.
@@ -1845,6 +1851,9 @@ def play(listener, turn, *, attempts=1, state=None, retry_hint=None):
                             state["committed"] = False
                             state["attempts"] = step_attempts
                         listener.mark(turn, "dispatching", step_attempts)
+                        step_images = _step_images(
+                            turn.get("context", {}).get("_media"), turn["job"]
+                        )
                         material = transport._prompt(turn, omit_trigger=True)
                         if (json.loads(material)["context"].get("master_card") != card
                             or turn["context"].get("_card_revision") != card_revision):

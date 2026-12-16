@@ -141,11 +141,8 @@ def _encode_static(image, fmt, max_bytes):
             data = _save(work, "WEBP", quality=80)
         return data, "image/webp"
     if fmt == "GIF":
-        work = (
-            image.convert("P", palette=Image.Palette.ADAPTIVE)
-            if image.mode != "P"
-            else image.copy()
-        )
+        # Pillow selects the transparent palette entry when encoding RGBA.
+        work = image.copy()
         work.info.clear()
         data = _save(work, "GIF", comment=b"")
         return data, "image/gif"
@@ -184,6 +181,7 @@ def _make_thumbnail(frame):
     thumb = frame.copy()
     has_alpha = "A" in thumb.getbands() or "transparency" in thumb.info
     thumb = thumb.convert("RGBA" if has_alpha else "RGB")
+    thumb.info.clear()
     thumb.thumbnail((MAX_THUMB_DIM, MAX_THUMB_DIM), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
     if has_alpha:
@@ -276,6 +274,10 @@ def validate_image(raw, *, max_bytes, max_dim=None, make_thumb=False):
                     img.load()
                     transposed = ImageOps.exif_transpose(img)
                     _check_dimensions(transposed.width, transposed.height)
+                    # Resolve format-specific transparency keys before resizing
+                    # and removing metadata, including GIF palette index zero.
+                    if "transparency" in transposed.info:
+                        transposed = transposed.convert("RGBA")
                     if max_dim is not None and (
                         transposed.width > max_dim or transposed.height > max_dim
                     ):
@@ -404,6 +406,17 @@ def upload_attachment(con, state, seat, raw, *, filename="", request_id=None):
     return {"attachment": _attachment_public(rid, record)}
 
 
+def discard_attachment(con, state, seat, attachment_id):
+    """Never discard an attachment once it belongs to a committed event."""
+    rooms.allow(rooms.human(seat))
+    cur = con.execute(
+        """DELETE FROM room_attachments
+           WHERE id=? AND room=? AND uploader_seat=? AND uploader_user=? AND event_id IS NULL""",
+        (attachment_id, state["id"], seat["id"], seat["owner"]),
+    )
+    return {"discarded": cur.rowcount == 1}
+
+
 def validate_and_describe_attachments(con, rid, seat_id, attachment_ids):
     if attachment_ids is None:
         return [], []
@@ -434,7 +447,7 @@ def validate_and_describe_attachments(con, rid, seat_id, attachment_ids):
             or row["uploader_seat"] != seat_id
             or row["event_id"] is not None
         ):
-            raise ValueError("图片附件无效、不属于当前席位或已发送")
+            raise ValueError("图片附件无效、不属于当前席位或已发送，请核对消息记录后移除并重新添加图片")
         described.append(_attachment_public(rid, row, ord_value=idx))
     return described, list(attachment_ids)
 
@@ -509,35 +522,14 @@ def _insert_avatar(con, owner_user, scope, scope_room, raw):
     return aid
 
 
-def record_room_avatar_ref(con, rid, avatar_id, *, exposed=True):
+def record_room_avatar_ref(con, rid, avatar_id):
+    """Only seat portraits are room-wide. NPCs require a current visibility check."""
     if not avatar_id or not rid:
         return
-    exp = 1 if exposed else 0
     con.execute(
-        """INSERT INTO room_avatar_refs(room,avatar_id,exposed) VALUES(?,?,?)
-           ON CONFLICT(room,avatar_id) DO UPDATE
-           SET exposed=MAX(room_avatar_refs.exposed,excluded.exposed)""",
-        (rid, avatar_id, exp),
+        """INSERT OR IGNORE INTO room_avatar_refs(room,avatar_id,exposed) VALUES(?,?,1)""",
+        (rid, avatar_id),
     )
-
-
-def expose_card_avatar(con, state, card_id):
-    if not card_id or "game" not in state:
-        return
-    g = state["game"]
-    card = g.get("cards", {}).get(str(card_id))
-    if card and card.get("npc") and card.get("avatarId") and not game._hidden_card(g, card):
-        record_room_avatar_ref(con, state["id"], card["avatarId"], exposed=True)
-
-
-def sync_exposed_card_avatars(con, state):
-    if "game" not in state:
-        return
-    g = state["game"]
-    for card in g.get("cards", {}).values():
-        aid = card.get("avatarId")
-        if card.get("npc") and aid and not game._hidden_card(g, card):
-            record_room_avatar_ref(con, state["id"], aid, exposed=True)
 
 
 def _event_uses_avatar(con, avatar_id, *, room_id=None):
@@ -657,6 +649,7 @@ def set_user_avatar(con, user_id, raw):
     old_id = (prev["avatar_id"] or None) if prev else None
     aid = _insert_avatar(con, user_id, "user", None, raw)
     con.execute("UPDATE users SET avatar_id=? WHERE id=?", (aid, user_id))
+    con.refresh_avatar_rooms(user_id)
     prune_orphan_avatar(con, old_id)
     row = con.execute(
         "SELECT id,name,site_role,avatar_id FROM users WHERE id=?", (user_id,)
@@ -674,6 +667,8 @@ def reset_user_avatar(con, user_id):
     ).fetchone()
     old_id = (prev["avatar_id"] or None) if prev else None
     con.execute("UPDATE users SET avatar_id=NULL WHERE id=?", (user_id,))
+    if old_id:
+        con.refresh_avatar_rooms(user_id)
     prune_orphan_avatar(con, old_id)
     row = con.execute(
         "SELECT id,name,site_role,avatar_id FROM users WHERE id=?", (user_id,)
@@ -693,6 +688,7 @@ def set_agent_avatar(con, account, raw):
     con.execute(
         "UPDATE agent_accounts SET avatar_id=? WHERE id=?", (aid, account["id"])
     )
+    con.refresh_avatar_rooms(account["id"], agent=True)
     prune_orphan_avatar(con, old_id)
     updated = agent_accounts.owned(con, account["id"], account["owner"])
     return {
@@ -709,6 +705,8 @@ def reset_agent_avatar(con, account):
     con.execute(
         "UPDATE agent_accounts SET avatar_id=NULL WHERE id=?", (account["id"],)
     )
+    if old_id:
+        con.refresh_avatar_rooms(account["id"], agent=True)
     prune_orphan_avatar(con, old_id)
     updated = agent_accounts.owned(con, account["id"], account["owner"])
     return {
@@ -725,7 +723,7 @@ def set_seat_avatar(con, state, actor_seat, target_sid, raw):
     old_id = subject.get("avatarId") or None
     aid = _insert_avatar(con, subject["owner"], "agent", None, raw)
     subject["avatarId"] = aid
-    record_room_avatar_ref(con, state["id"], aid, exposed=True)
+    record_room_avatar_ref(con, state["id"], aid)
     prune_orphan_avatar(con, old_id, current_room=state)
     return {
         "seat": subject["id"],
@@ -749,7 +747,7 @@ def reset_seat_avatar(con, state, actor_seat, target_sid):
 
 def public_npc(entry, *, card_info=None):
     name = (card_info or {}).get("name") or entry["name"]
-    aid = entry.get("avatarId") or (card_info or {}).get("avatarId") or None
+    aid = (card_info if card_info is not None else entry).get("avatarId") or None
     item = {
         "id": entry["id"],
         "name": name,
@@ -759,6 +757,8 @@ def public_npc(entry, *, card_info=None):
     }
     if entry.get("cardId"):
         item["cardId"] = entry["cardId"]
+    if entry.get("requiresCards"):
+        item["requiresCards"] = True
     if entry.get("moduleId"):
         item["moduleId"] = entry["moduleId"]
     if card_info is not None:
@@ -766,22 +766,27 @@ def public_npc(entry, *, card_info=None):
     return item
 
 
-def build_npc_identities(state):
-    """Build all speakable NPC identities strictly from hot room data."""
+def build_npc_identities(state, seat):
+    """Use the same card visibility as the game panel without loading cold sections."""
     npc_cards = combat_state(state).get("npcCards") or {}
+    can_read_hidden = game.can_manage_cards(seat)
     items = []
     linked_cards = set()
     covered_names = set()
     for entry in (state.get("npcs") or {}).values():
+        if entry.get("requiresCards") and not can_read_hidden:
+            continue
         cid = entry.get("cardId")
         card_info = npc_cards.get(cid) if cid else None
+        if cid and not can_read_hidden and (not card_info or card_info.get("hidden", True)):
+            continue
         item = public_npc(entry, card_info=card_info)
         items.append(item)
         if cid and cid in npc_cards:
             linked_cards.add(cid)
         covered_names.add(item["name"])
     for cid, info in npc_cards.items():
-        if cid in linked_cards:
+        if cid in linked_cards or (not can_read_hidden and info.get("hidden", True)):
             continue
         aid = info.get("avatarId") or None
         items.append(
@@ -812,7 +817,40 @@ def build_npc_identities(state):
     return items
 
 
-def set_npc_avatar(con, state, actor_seat, npc_id, raw):
+def proxy_portrait(state, seat, game_state, requested=None):
+    """Resolve a controlled unit by its card, or a standalone identity for an unlinked unit."""
+    proxy = game_state["proxySpeaker"]
+    cid = proxy.get("card")
+    if cid:
+        info = game_state.get("npcCards", {}).get(cid)
+        if not info or (info.get("hidden", True) and not game.can_manage_cards(seat)):
+            rooms.allow(not requested, "无权以该单位发言")
+            return None, None
+        if requested and requested not in (cid, f"card:{cid}"):
+            entry = (state.get("npcs") or {}).get(requested)
+            rooms.allow(entry and entry.get("cardId") == cid, "无权以该单位发言")
+        return info.get("avatarId"), requested or f"card:{cid}"
+    if not (rooms.can(seat, "npc") or rooms.can(seat, "combat")):
+        rooms.allow(not requested, "无权以该单位发言")
+        return None, None
+    for entry in (state.get("npcs") or {}).values():
+        if (
+            not entry.get("cardId")
+            and not entry.get("requiresCards")
+            and entry["name"] == proxy["name"]
+            and (not requested or requested == entry["id"])
+        ):
+            return entry.get("avatarId"), entry["id"]
+    rooms.allow(not requested, "无权以该单位发言")
+    return None, None
+
+
+def require_card_management(seat, entry, card_id=None):
+    if card_id or entry.get("cardId") or entry.get("requiresCards"):
+        rooms.allow(game.can_manage_cards(seat), "修改关联角色卡的 NPC 需要角色卡管理权限")
+
+
+def _editable_npc(state, actor_seat, npc_id):
     rooms.allow(
         not state.get("archived") and state.get("kind") != "lounge",
         "当前只开放场外交流和档案查阅",
@@ -824,58 +862,42 @@ def set_npc_avatar(con, state, actor_seat, npc_id, raw):
     entry = (state.get("npcs") or {}).get(npc_id)
     if entry is None:
         raise LookupError("NPC 身份不存在")
-    old_id = entry.get("avatarId") or None
-    exposed = False
+    require_card_management(actor_seat, entry)
+    return entry
+
+
+def set_npc_avatar(con, state, actor_seat, npc_id, raw):
+    entry = _editable_npc(state, actor_seat, npc_id)
     cid = entry.get("cardId")
     if cid:
-        if "game" in state:
-            g = state["game"]
-            linked_card = g.get("cards", {}).get(cid)
-            if linked_card and linked_card.get("npc") and not game._hidden_card(g, linked_card):
-                exposed = True
-        else:
-            card_info = (combat_state(state).get("npcCards") or {}).get(cid)
-            if card_info and card_info.get("public"):
-                exposed = True
-    aid = _insert_avatar(con, actor_seat["owner"], "npc", state["id"], raw)
-    entry["avatarId"] = aid
-    record_room_avatar_ref(con, state["id"], aid, exposed=exposed)
-    if cid and "game" in state:
-        card = state["game"].get("cards", {}).get(cid)
-        if card and card.get("npc"):
-            card["avatarId"] = aid
-    prune_orphan_avatar(con, old_id, current_room=state)
-    card_info = (combat_state(state).get("npcCards") or {}).get(cid) if cid else None
+        result = set_card_avatar(con, state, actor_seat, cid, raw)
+        aid = result["avatarId"]
+        info = state["game"]["cards"][cid]
+    else:
+        old_id = entry.get("avatarId")
+        aid = _insert_avatar(con, actor_seat["owner"], "npc", state["id"], raw)
+        entry["avatarId"] = aid
+        prune_orphan_avatar(con, old_id, current_room=state)
+        info = None
     return {
-        "npc": public_npc(entry, card_info=card_info),
+        "npc": public_npc(entry, card_info=info),
         "avatar": avatar_url(aid),
         "avatarId": aid,
     }
 
 
 def reset_npc_avatar(con, state, actor_seat, npc_id):
-    rooms.allow(
-        not state.get("archived") and state.get("kind") != "lounge",
-        "当前只开放场外交流和档案查阅",
-    )
-    rooms.allow(
-        rooms.can(actor_seat, "npc") or rooms.can(actor_seat, "combat"),
-        "需要主持或 NPC 权限才能修改 NPC 头像",
-    )
-    entry = (state.get("npcs") or {}).get(npc_id)
-    if entry is None:
-        raise LookupError("NPC 身份不存在")
-    old_id = entry.get("avatarId") or None
-    entry["avatarId"] = None
+    entry = _editable_npc(state, actor_seat, npc_id)
     cid = entry.get("cardId")
-    if cid and "game" in state:
-        card = state["game"].get("cards", {}).get(cid)
-        if card and card.get("npc"):
-            card.pop("avatarId", None)
-    prune_orphan_avatar(con, old_id, current_room=state)
-    card_info = (combat_state(state).get("npcCards") or {}).get(cid) if cid else None
+    if cid:
+        reset_card_avatar(con, state, actor_seat, cid)
+        info = state["game"]["cards"][cid]
+    else:
+        old_id = entry.pop("avatarId", None)
+        prune_orphan_avatar(con, old_id, current_room=state)
+        info = None
     return {
-        "npc": public_npc(entry, card_info=card_info),
+        "npc": public_npc(entry, card_info=info),
         "avatar": None,
         "avatarId": None,
     }
@@ -886,7 +908,7 @@ def set_card_avatar(con, state, actor_seat, card_id, raw):
         not state.get("archived") and state.get("kind") != "lounge",
         "当前只开放场外交流和档案查阅",
     )
-    rooms.allow(rooms.can(actor_seat, "cards"), "需要角色卡管理权限才能修改 NPC 头像")
+    rooms.allow(game.can_manage_cards(actor_seat), "需要角色卡管理权限才能修改 NPC 头像")
     cards = state.get("game", {}).get("cards", {}) if "game" in state else {}
     card = cards.get(str(card_id))
     if card is None:
@@ -896,12 +918,6 @@ def set_card_avatar(con, state, actor_seat, card_id, raw):
     old_id = card.get("avatarId") or None
     aid = _insert_avatar(con, actor_seat["owner"], "npc", state["id"], raw)
     card["avatarId"] = aid
-    exposed = not game._hidden_card(state["game"], card)
-    record_room_avatar_ref(con, state["id"], aid, exposed=exposed)
-    for entry in (state.get("npcs") or {}).values():
-        if entry.get("cardId") == card["id"]:
-            entry["avatarId"] = aid
-            entry["name"] = card["name"]
     prune_orphan_avatar(con, old_id, current_room=state)
     return {
         "card": card["id"],
@@ -915,7 +931,7 @@ def reset_card_avatar(con, state, actor_seat, card_id):
         not state.get("archived") and state.get("kind") != "lounge",
         "当前只开放场外交流和档案查阅",
     )
-    rooms.allow(rooms.can(actor_seat, "cards"), "需要角色卡管理权限才能修改 NPC 头像")
+    rooms.allow(game.can_manage_cards(actor_seat), "需要角色卡管理权限才能修改 NPC 头像")
     cards = state.get("game", {}).get("cards", {}) if "game" in state else {}
     card = cards.get(str(card_id))
     if card is None:
@@ -923,9 +939,6 @@ def reset_card_avatar(con, state, actor_seat, card_id):
     if not card.get("npc"):
         raise ValueError("玩家角色卡使用对应席位头像，仅 NPC 角色卡可单独设置头像")
     old_id = card.pop("avatarId", None) or None
-    for entry in (state.get("npcs") or {}).values():
-        if entry.get("cardId") == card["id"]:
-            entry["avatarId"] = None
     prune_orphan_avatar(con, old_id, current_room=state)
     return {
         "card": card["id"],
@@ -1006,18 +1019,17 @@ def _seat_saw_avatar_in_events(con, state, seat, avatar_id):
     return False
 
 
-def _avatar_visible_via_npc_card(state, avatar_id):
-    if "game" not in state:
-        return False
-    g = state["game"]
-    for card in g.get("cards", {}).values():
-        if (
-            card.get("npc")
-            and card.get("avatarId") == avatar_id
-            and not game._hidden_card(g, card)
-        ):
-            return True
-    return False
+def _visible_npc_avatar(state, seat, avatar_id):
+    cards = combat_state(state).get("npcCards") or {}
+    if any(
+        info.get("avatarId") == avatar_id
+        and (game.can_manage_cards(seat) or not info.get("hidden", True))
+        for info in cards.values()
+    ):
+        return True
+    return (rooms.can(seat, "npc") or rooms.can(seat, "combat")) and any(
+        item.get("avatarId") == avatar_id for item in build_npc_identities(state, seat)
+    )
 
 
 def read_avatar(con, user_id, avatar_id):
@@ -1039,24 +1051,12 @@ def read_avatar(con, user_id, avatar_id):
                 "SELECT seat FROM members WHERE room=? AND user=?", (rid, user_id)
             ).fetchone()
             if member is not None:
-                ref = con.execute(
-                    "SELECT exposed FROM room_avatar_refs WHERE room=? AND avatar_id=?",
-                    (rid, avatar_id),
-                ).fetchone()
-                if ref is not None and ref["exposed"] == 1:
-                    authorized = True
-                else:
-                    state = load_room(con, rid)
-                    seat = state["seats"].get(member["seat"])
-                    if seat and (
-                        rooms.can(seat, "npc")
-                        or rooms.can(seat, "combat")
-                        or rooms.can(seat, "cards")
-                        or rooms.can(seat, "modules")
-                        or _seat_saw_avatar_in_events(con, state, seat, avatar_id)
-                        or _avatar_visible_via_npc_card(state, avatar_id)
-                    ):
-                        authorized = True
+                state = load_room(con, rid)
+                seat = state["seats"].get(member["seat"])
+                authorized = seat and (
+                    _visible_npc_avatar(state, seat, avatar_id)
+                    or _seat_saw_avatar_in_events(con, state, seat, avatar_id)
+                )
     else:
         if row["owner_user"] and row["owner_user"] == user_id:
             authorized = True

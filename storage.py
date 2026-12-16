@@ -53,6 +53,8 @@ class RoomTransaction(Protocol):
 
     def save_room(self, room: MutableMapping, *, notify: bool = True) -> None: ...
 
+    def refresh_avatar_rooms(self, subject: str, *, agent: bool = False) -> None: ...
+
     def event_rows(
         self,
         rid: str,
@@ -266,6 +268,17 @@ class _Transaction:
         self._mutated_rooms.add(rid)
         if notify:
             self._notifications[rid] = max(revision, self._notifications.get(rid, 0))
+
+    def refresh_avatar_rooms(self, subject, *, agent=False):
+        """Wake open room views without changing activity order or campaign data."""
+        lookup = "SELECT room FROM agent_seats WHERE agent=?" if agent else (
+            "SELECT room FROM members WHERE user=?"
+        )
+        for row in self.execute(
+            f"UPDATE rooms SET revision=revision+1 WHERE id IN ({lookup}) RETURNING id,revision",
+            (subject,),
+        ):
+            self._room_changed(row["id"], row["revision"])
 
 
 class Database:
@@ -767,6 +780,11 @@ def _migrate_v2(con):
 
 def _migrate_v3(con):
     """Add chat image attachments, avatars, and per-campaign desktop backgrounds."""
+    # Older hot summaries do not include NPCs or the proxy card. Refresh
+    # derived data only, without touching events, revisions or cold sections.
+    for row in con.execute("SELECT room,body FROM room_sections WHERE section='game'"):
+        summary = _game_summary(json.loads(row["body"]))
+        con.execute("UPDATE rooms SET combat=? WHERE id=?", (encode(summary), row["room"]))
     for table in ("users", "agent_accounts"):
         columns = {c["name"] for c in con.execute(f"PRAGMA table_info({table})")}
         if "avatar_id" not in columns:

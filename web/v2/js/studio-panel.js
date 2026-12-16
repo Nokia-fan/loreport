@@ -9,6 +9,7 @@ import { agentAddress, legacyAiSeatNote } from "/agents.js";
 import {
   createMediaClient,
   isPersistedNpcId,
+  moduleNpc,
   normalizeDesktopBackground,
   normalizeNpcIdentities,
 } from "/media-shared.js";
@@ -874,6 +875,7 @@ export function createStudioPanel({
         roomId: roomId || view.id || "",
         npcs: normalizeNpcIdentities(currentView || view),
         canManage: canNpc,
+        canManageCards: canCards,
         client: media,
         variant,
         triggerEl,
@@ -917,28 +919,15 @@ export function createStudioPanel({
     } else {
       for (const m of modules) {
         const isNpcModule = m.kind === "npc" || m.kind === "monster";
-        const persistedNpc = isNpcModule
-          ? npcIdentities.find(
-              (n) =>
-                n.source === "npc" &&
-                isPersistedNpcId(n.id) &&
-                (n.moduleId === m.id || n.name === m.name)
-            ) || null
-          : null;
-        const matchedNpc =
-          persistedNpc ||
-          (isNpcModule
-            ? npcIdentities.find((n) => n.moduleId === m.id || n.name === m.name) || null
-            : null);
-
-        const npcAvatarBtn = (canNpc && isNpcModule)
+        const matchedNpc = isNpcModule ? moduleNpc(npcIdentities, m) : null;
+        const npcAvatarBtn = (canNpc && isNpcModule && (!matchedNpc?.cardId || canCards))
           ? el("button", {
               type: "button",
               class: "btn-xs btn-soft",
               "data-testid": "studio-module-npc-avatar-btn",
               onClick: (event) => {
                 const rid = roomId || currentView?.id || "";
-                let resolvedNpcId = persistedNpc?.id || "";
+                let resolvedNpcId = matchedNpc?.id || "";
                 const ensureNpcId = async () => {
                   if (isPersistedNpcId(resolvedNpcId)) return resolvedNpcId;
                   const saved = await act("npc.save", { name: m.name, moduleId: m.id });

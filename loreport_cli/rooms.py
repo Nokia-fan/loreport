@@ -32,8 +32,9 @@ def _upload_images(ctx, rid, paths):
         return []
     if len(paths) > MAX_IMAGES_PER_MESSAGE:
         raise CLIError(f"单条消息最多附加 {MAX_IMAGES_PER_MESSAGE} 张图片", 2)
-    uploaded = []
-    for idx, raw_path in enumerate(paths):
+    # Validate the bounded batch before reserving any of the seat's upload quota.
+    prepared = []
+    for raw_path in paths:
         file_path = Path(raw_path)
         try:
             with file_path.open("rb") as fh:
@@ -47,8 +48,11 @@ def _upload_images(ctx, rid, paths):
         mime = _sniff_image_mime(body)
         if mime is None:
             raise CLIError(f"不支持的图片格式（仅支持 PNG/JPEG/WebP/GIF）：{raw_path}", 2)
+        prepared.append((file_path.name, body, mime))
+    uploaded = []
+    for idx, (filename, body, mime) in enumerate(prepared):
         headers = {
-            "X-Filename": quote(file_path.name, safe=""),
+            "X-Filename": quote(filename, safe=""),
             "X-Request-Id": ctx.request_id(f"att:{idx}"),
         }
         try:
@@ -174,12 +178,12 @@ def send(ctx, a):
     images = getattr(a, "image", None) or []
     text = _message_text(a.text, a.stdin, bool(images))
     data = {"channel": a.channel, "text": text}
-    if images:
-        data["attachments"] = _upload_images(ctx, view["id"], images)
     if a.mention:
         data["mentions"] = list(dict.fromkeys(ctx.seat(view, name) for name in a.mention))
     if a.alias:
         data["as"] = a.alias
+    if images:
+        data["attachments"] = _upload_images(ctx, view["id"], images)
     return ctx.action(view["id"], "chat.send", data)
 
 
@@ -190,6 +194,7 @@ def dm(ctx, a):
     rid = view["id"]
     target = a.target
     threads = view["threads"]
+    new_peer = None
     if target.startswith("dm/"):
         channel = "dm/" + select(threads, target[3:], "私聊")["id"]
     else:
@@ -208,13 +213,16 @@ def dm(ctx, a):
             if found:
                 channel = "dm/" + found[0]["id"]
             else:
-                result = ctx.action(rid, "thread.create", {"members": [peer]}, step="open-dm:" + peer)
-                channel = result.get("channel")
-                if not channel:
-                    raise CLIError("当前席位无法读取私聊")
-    data = {"channel": channel, "text": text}
+                new_peer = peer
+    data = {"text": text}
     if images:
         data["attachments"] = _upload_images(ctx, rid, images)
+    if new_peer is not None:
+        result = ctx.action(rid, "thread.create", {"members": [new_peer]}, step="open-dm:" + new_peer)
+        channel = result.get("channel")
+        if not channel:
+            raise CLIError("当前席位无法读取私聊")
+    data["channel"] = channel
     return ctx.action(rid, "chat.send", data)
 
 

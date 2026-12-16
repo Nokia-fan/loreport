@@ -8,6 +8,7 @@ import {
   createMediaClient,
   encodePortrayalValue,
   isPersistedNpcId,
+  moduleNpc,
   normalizeAttachments,
   normalizeDesktopBackground,
   normalizeNpcIdentities,
@@ -1541,6 +1542,7 @@ export function mountRoom(root, ctx) {
       roomId: ctx.roomId || view.id || "",
       npcs: normalizeNpcIdentities(view),
       canManage: canManageNpcs(),
+      canManageCards: can("cards") || can("*"),
       onSaveNpc: (npcData) => runRaw("npc.save", npcData),
       onDeleteNpc: (npc) => runRaw("npc.delete", { id: npc.id }),
       onSelectPortrayal: (npc) => {
@@ -1610,11 +1612,12 @@ export function mountRoom(root, ctx) {
       imagesAllowed ? attachmentQueue.getItems(channel) : [],
       { disabled: sending || !imagesAllowed },
     );
-    sendBtn.disabled = sending;
+    sendBtn.disabled = sending || (imagesAllowed && attachmentQueue.hasUploading(channel));
   };
   const attachmentQueue = createAttachmentQueue({
     roomId: ctx.roomId || "",
     client: mediaApi,
+    canDiscard: (id, ch) => !pendingChatIds.get(ch)?.attachmentIds.includes(id),
     onChange: (_items, ch) => {
       if (ch === channel) syncComposerMediaState();
     },
@@ -1711,7 +1714,8 @@ export function mountRoom(root, ctx) {
           (u) => u.id === proxy.unit && !u.hidden,
         );
         if (unit) {
-          combatProxy = { name: unit.name, cardId: unit.card || null };
+          const card = unit.card && g.cards?.find((c) => c.id === unit.card);
+          combatProxy = { name: unit.name, cardId: unit.card || null, avatar: card?.avatar || null };
         }
       }
     }
@@ -1748,6 +1752,13 @@ export function mountRoom(root, ctx) {
     composerBox.dataset.signature = signature;
     attachmentQueue.setChannel(channel);
 
+    if (!sameChannel) {
+      composerTextarea.value = readDraft(channel);
+      portrayalCtrl.resetToSelf();
+      mention = "";
+      mentionSelect.value = "";
+    }
+
     let noteText = "";
     if (view.siteArchived) {
       noteText = "站点管理员已将房间设为只读。你可以查阅记录或导出战报。";
@@ -1774,12 +1785,6 @@ export function mountRoom(root, ctx) {
     if (composerBox.firstChild !== composerForm || composerBox.childNodes.length !== 1) {
       composerBox.replaceChildren(composerForm);
     }
-    if (!sameChannel) {
-      composerTextarea.value = readDraft(channel);
-      portrayalCtrl.resetToSelf();
-      mention = "";
-      mentionSelect.value = "";
-    }
     const canPortrayChannel =
       channel === "ic" || (channel.startsWith("dm/") && canWriteThread());
     const showPortrayal =
@@ -1797,7 +1802,7 @@ export function mountRoom(root, ctx) {
       canManageNpcs: manageNpcs,
       visible: showPortrayal,
     });
-    if (showPortrayal) {
+    if (showPortrayal && !combatProxy) {
       const nameCounts = new Map();
       for (const n of npcList) {
         nameCounts.set(n.name, (nameCounts.get(n.name) || 0) + 1);
@@ -1895,22 +1900,7 @@ export function mountRoom(root, ctx) {
     } else {
       for (const m of modules) {
         const template = isTemplate(m.kind);
-        const linkedNpc = template
-          ? npcList.find(
-              (n) =>
-                n.source === "npc" &&
-                isPersistedNpcId(n.id) &&
-                n.moduleId === m.id,
-            ) ||
-            npcList.find(
-              (n) =>
-                n.source === "npc" &&
-                isPersistedNpcId(n.id) &&
-                n.name === m.name,
-            ) ||
-            npcList.find((n) => n.moduleId === m.id) ||
-            npcList.find((n) => n.name === m.name)
-          : null;
+        const linkedNpc = template ? moduleNpc(npcList, m) : null;
         const fields = [
           m.appearance,
           ...Object.entries(m.core || {}).map(([key, value]) => `${key} ${value}`),
@@ -1953,7 +1943,7 @@ export function mountRoom(root, ctx) {
           info.append(details);
         }
         const actionsWrap = dom("div");
-        if (template && manageNpcs) {
+        if (template && manageNpcs && (!linkedNpc?.cardId || canCards)) {
           const avBtn = dom(
             "button",
             "",
@@ -2815,26 +2805,8 @@ export function mountRoom(root, ctx) {
         );
         if (!m || !canManageNpcs()) return;
         const npcList = normalizeNpcIdentities(view);
-        const persistedNpc =
-          npcList.find(
-            (n) =>
-              n.source === "npc" &&
-              isPersistedNpcId(n.id) &&
-              n.moduleId === m.id,
-          ) ||
-          npcList.find(
-            (n) =>
-              n.source === "npc" &&
-              isPersistedNpcId(n.id) &&
-              n.name === m.name,
-          ) ||
-          null;
-        const linkedNpc =
-          persistedNpc ||
-          npcList.find((n) => n.moduleId === m.id) ||
-          npcList.find((n) => n.name === m.name) ||
-          null;
-        let resolvedNpcId = persistedNpc ? persistedNpc.id : "";
+        const linkedNpc = moduleNpc(npcList, m);
+        let resolvedNpcId = linkedNpc?.id || "";
         const ensureModuleNpcId = async () => {
           if (isPersistedNpcId(resolvedNpcId)) return resolvedNpcId;
           const saved = await runRaw("npc.save", {
@@ -3107,7 +3079,7 @@ export function mountRoom(root, ctx) {
       });
       let pendingSend = pendingChatIds.get(sentChannel);
       if (!pendingSend || pendingSend.key !== idemKey) {
-        pendingSend = { key: idemKey, id: ctx.actionId() };
+        pendingSend = { key: idemKey, id: ctx.actionId(), attachmentIds };
         pendingChatIds.set(sentChannel, pendingSend);
       }
 
@@ -3115,9 +3087,10 @@ export function mountRoom(root, ctx) {
       syncComposerMediaState();
       try {
         const response = await run("chat.send", payload, pendingSend.id);
+        if (destroyed) return;
         pendingChatIds.delete(sentChannel);
         const delivery = mentionNotice(response, seats());
-        if (delivery && !destroyed && channel === sentChannel) notify(delivery, "info");
+        if (delivery && channel === sentChannel) notify(delivery, "info");
         const draftChanged =
           (channelDraftSeq.get(sentChannel) || 0) !== sentDraftSeq;
         const savedDraft = readDraft(sentChannel);
@@ -3140,10 +3113,13 @@ export function mountRoom(root, ctx) {
           mentionSelect.value = "";
           scrollMessagesToBottom(false);
         }
-      } catch (_) {
+      } catch (err) {
+        if (err.status >= 400 && err.status < 500 && err.status !== 408) {
+          pendingChatIds.delete(sentChannel);
+        }
       } finally {
         sending = false;
-        syncComposerMediaState();
+        if (!destroyed) syncComposerMediaState();
       }
       return;
     }

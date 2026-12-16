@@ -215,6 +215,33 @@ class MediaCoreTests(unittest.TestCase):
         omitted_ids = [(x["eventId"], x["id"], x["reason"]) for x in plan["omitted"]]
         self.assertEqual(omitted_ids, [(1, "1" * 24, "outside_inline_window")])
 
+    def test_private_image_recall_is_limited_to_the_current_thread(self):
+        png = make_png()
+        att_id = "a" * 24
+        image = {"id": 1, "attachments": [att_meta(att_id, png)]}
+        trigger = {"id": 2, "channel": "dm/thread", "knowers": ["s1", "p1"]}
+        job = {"event": trigger, "channel": trigger["channel"], "seat": "s1"}
+        snapshot = {
+            "id": "r1",
+            "threads": [{"id": "thread", "members": ["s1", "p1"]}],
+            "events": [dict(image, channel="ic"), trigger],
+        }
+        server = FakeMediaServer({att_id: (png, "image/png")})
+
+        self.assertFalse(media.has_recallable_images(None, job, snapshot))
+        with self.assertRaisesRegex(media.MediaError, "无权"):
+            media.recall_turn_image(server, None, job, snapshot, 1, att_id)
+        self.assertEqual(server.calls, [])
+
+        snapshot["events"][0] = dict(
+            image, channel=trigger["channel"], knowers=trigger["knowers"]
+        )
+        self.assertTrue(media.has_recallable_images(None, job, snapshot))
+        recalled = media.recall_turn_image(
+            server, None, job, snapshot, 1, att_id, include_bytes=True,
+        )
+        self.assertEqual(recalled["bytes"], png)
+
     def test_avatars_and_desktop_backgrounds_never_enter_bridge_projections(self):
         png = make_png()
         aid = "a" * 24
@@ -428,6 +455,23 @@ class CodexAndWakeMultimodalTests(unittest.TestCase):
             self.assertFalse(wake_transports._supports_codex("/bin/codex", Path.cwd(), None))
         with patch.object(wake_transports, "_run_process", return_value=(0, base_help + b" --image", b"")):
             self.assertTrue(wake_transports._supports_codex("/bin/codex", Path.cwd(), None))
+
+    def test_codex_unattested_file_turn_rejects_trigger_image_without_pixels(self):
+        image = {"id": 5, "channel": "ic", "attachments": [
+            att_meta("a" * 24, make_png(), name="clue.png")
+        ]}
+        turn = wake.legacy_trigger({
+            "job": {"channel": "ic", "text": "", "event": image},
+            "context": {
+                "snapshot": {},
+                "_media": {"slots": [{"id": "unattested"}]},
+            },
+        })
+        with patch.object(wake_transports, "_find_codex") as spawn:
+            with self.assertRaisesRegex(media.MediaError, "clue.png") as err:
+                wake_transports._codex({}, turn, threading.Event())
+        spawn.assert_not_called()
+        self.assertFalse(err.exception.retryable)
 
     def test_codex_passes_ordered_images_and_supports_read_images_followup(self):
         png1 = make_png(rgb=(255, 0, 0))
@@ -648,14 +692,19 @@ class McpFileHttpAndWorkerTests(unittest.TestCase):
             self.assertEqual([b["type"] for b in content], ["text", "text", "image_url"])
             self.assertTrue(content[2]["image_url"]["url"].startswith("data:image/png;base64,"))
 
-            # Non-vision endpoint (HTTP 400) immediately reports stage="media" without 3 retries!
-            job2 = dict(job, id="job-41")
-            state2 = dict(state, jobs=[job2])
-            with patch.object(client, "request_json", side_effect=client.HTTPFailure(400)):
-                client.process_once(srv, mem, adapter, "u1", client.HostPolicy({}), state=state2)
-            self.assertEqual(len(srv.failed_jobs), 1)
-            self.assertEqual(srv.failed_jobs[0][0], "job-41")
-            self.assertEqual(srv.failed_jobs[0][2], "media")
+            # A rejected multimodal request reports the actual status and image.
+            for status in (400, 413):
+                with self.subTest(status=status):
+                    job2 = dict(job, id=f"job-{status}")
+                    state2 = dict(state, jobs=[job2])
+                    with patch.object(client, "request_json", side_effect=client.HTTPFailure(status)):
+                        client.process_once(srv, mem, adapter, "u1", client.HostPolicy({}), state=state2)
+                    failed_job, reason, stage = srv.failed_jobs[-1]
+                    self.assertEqual(failed_job, job2["id"])
+                    self.assertEqual(stage, "media")
+                    self.assertIn(f"HTTP {status}", reason)
+                    self.assertIn("pic.png", reason)
+            self.assertEqual(len(srv.failed_jobs), 2)
 
     def test_portable_worker_read_image_enforces_acl_and_server_fail_job_media_fallback(self):
         png = make_png(rgb=(90, 90, 10))
@@ -878,6 +927,76 @@ class McpFileHttpAndWorkerTests(unittest.TestCase):
             self.assertEqual(ex.fail.call_args.kwargs["stage"], "media")
             self.assertIn("nv.png", ex.fail.call_args.args[1])
 
+    def test_dsh_continuation_delivers_pixels_or_fails_before_prompt(self):
+        trigger = {"id": 8, "channel": "ic", "text": "check"}
+        png = make_png()
+        aid = "6" * 24
+        image_event = {
+            "id": 9,
+            "channel": "ic",
+            "text": "",
+            "attachments": [att_meta(aid, png, name="followup.png")],
+        }
+        for image_missing in (False, True):
+            with self.subTest(image_missing=image_missing), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                target = {"room": "r1", "seat": "s1"}
+                job = {
+                    "id": "continue-vision",
+                    "step": 0,
+                    "seat": "s1",
+                    "channel": "ic",
+                    "text": trigger["text"],
+                    "event": trigger,
+                    "expires": time.time() + 60,
+                }
+                snapshot = {"id": "r1", "accessRevision": 1, "events": [trigger]}
+                initial = {
+                    "key": "a" * 64, "target": target, "job": job,
+                    "context": {"snapshot": snapshot},
+                }
+                following_job = dict(job, step=1)
+                if image_missing:
+                    following_job.update(event=image_event, text="")
+                following_snapshot = dict(snapshot, events=[trigger, image_event])
+                blobs = {} if image_missing else {aid: (png, "image/png")}
+                delivery = media.prepare_turn_media(
+                    FakeMediaServer(blobs), None, following_job, following_snapshot,
+                    exchange_dir=root, turn_key="b" * 64,
+                )
+                following = {
+                    "key": "b" * 64, "target": target, "job": following_job,
+                    "context": {"snapshot": following_snapshot, "_media": delivery},
+                }
+
+                listener = Mock()
+                listener.config = {"workspace": tmp, "session": None}
+                listener.directory = root
+                listener.stopped.return_value = False
+                listener.exchange.poll.side_effect = (
+                    lambda *, key=None, **kw: initial if key == initial["key"] else following
+                )
+                listener.exchange.receipt.side_effect = [
+                    {"result": "continued"},
+                    {"result": "published", "eventId": 10},
+                ]
+                with patch.object(dsh, "ACP") as acp:
+                    peer = acp.return_value.__enter__.return_value
+                    peer.sid = "same-session"
+                    peer.supports_images = True
+                    peer.prompt.side_effect = ['{"text":"first"}', '{"text":"second"}']
+                    if image_missing:
+                        with self.assertRaisesRegex(media.MediaError, "followup.png"):
+                            dsh.play(listener, initial)
+                        self.assertEqual(peer.prompt.call_count, 1)
+                        self.assertEqual(listener.exchange.reply.call_count, 1)
+                    else:
+                        self.assertEqual(dsh.play(listener, initial), "published")
+                        self.assertEqual(peer.prompt.call_count, 2)
+                        self.assertEqual(peer.prompt.call_args.kwargs["images"][0]["bytes"], png)
+                        self.assertEqual(listener.exchange.reply.call_count, 2)
+                    peer.open.assert_called_once()
+
     def test_worker_step_prefetches_media_and_prunes_cache_on_reset(self):
         png = make_png(rgb=(42, 42, 42))
         aid = "7" * 24
@@ -912,6 +1031,10 @@ class McpFileHttpAndWorkerTests(unittest.TestCase):
             # Prefetched once during Phase 2 and reused by FileAdapter without re-downloading!
             self.assertEqual(srv.calls, [("r1", aid)])
             self.assertTrue(any((mem.root / "media-cache").iterdir()))
+            # A published turn needs no prefetch on unrelated state updates.
+            with patch.object(media, "prefetch_state_media", wraps=media.prefetch_state_media) as fetch:
+                worker.step(allow_wait=False)
+            fetch.assert_not_called()
             # reset_exchange purges both adapter media and memory media-cache.
             worker.reset_exchange()
             self.assertEqual(list((mem.root / "media-cache").iterdir()), [])
@@ -1640,11 +1763,18 @@ class LiveServerBridgeMediaIntegrationTests(unittest.TestCase):
             Path(p1).write_bytes(png2)
             blocks = mcp_stdio._mcp_content(
                 "next_turn",
-                {"key": key, "_mediaDelivery": summary},
+                {
+                    "key": key, "_mediaDelivery": summary,
+                    "job": {"event": {"id": 1, "attachments": [att_meta(aid, png1)]}},
+                },
                 lambda _n, _a: (_ for _ in ()).throw(ValueError("offline")),
             )
             self.assertFalse(any(b.get("type") == "image" for b in blocks))
             self.assertTrue(any("ok.png" in b.get("text", "") for b in blocks if b.get("type") == "text"))
+            delivered = json.loads(blocks[0]["text"])
+            self.assertEqual(delivered["_mediaDelivery"]["delivered"], 0)
+            self.assertEqual(delivered["job"]["event"]["attachments"][0]["status"], "failed")
+            self.assertNotIn("localPath", delivered["job"]["event"]["attachments"][0])
 
             # Tight PROMPT_BUDGET keeps context.media even when game/modules/seats are huge!
             huge_modules = [
@@ -1676,6 +1806,19 @@ class LiveServerBridgeMediaIntegrationTests(unittest.TestCase):
             projected = json.loads(wake_transports._prompt(huge_turn, omit_trigger=True).decode("utf-8"))
             self.assertIn("media", projected["context"])
             self.assertEqual(projected["context"]["media"]["delivered"], 1)
+            huge_turn["context"]["_media"]["omitted"] = [
+                {
+                    "eventId": evt,
+                    "id": f"{evt:024x}",
+                    "ord": 0,
+                    "name": "大" * 90 + ".png",
+                    "reason": "outside_inline_window",
+                }
+                for evt in range(1, 1001)
+            ]
+            projected = json.loads(wake_transports._prompt(huge_turn, omit_trigger=True))
+            self.assertEqual(projected["context"]["media"]["slots"][0]["id"], aid)
+            self.assertEqual(projected["context"]["media"]["omitted"][0]["eventId"], 1000)
 
             # prune_cache tolerates an individual remove_file error and still cleans other stale files.
             cache = root / "mem_prune" / "media-cache"

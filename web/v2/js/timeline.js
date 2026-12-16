@@ -11,7 +11,6 @@ import {
   createAttachmentQueue,
   createMediaClient,
   encodePortrayalValue,
-  isPersistedNpcId,
   normalizeNpcIdentities,
 } from "/media-shared.js";
 import {
@@ -53,11 +52,13 @@ export function createStageTimeline({
   let searchFilter = "";
   let searchOpen = false;
   let sending = false;
+  let destroyed = false;
   let composerWritable = false;
   let activeNpcDialog = null;
   const pendingByChannel = new Map();
   let selectedMentions = []; // seatIds
   const draftByChannel = new Map(); // channel -> unsent textarea text
+  const draftRevisionByChannel = new Map();
   let isNearBottom = true;
   let scrollingToBottom = false;
   let scrollSettleTimer = null;
@@ -309,10 +310,12 @@ export function createStageTimeline({
   const channelSeg = el("div", { class: "segmented" }, modeIcBtn, modeOocBtn);
 
   const attachQueue = createAttachmentQueue({
+    roomId,
+    client: media,
     uploadFn: (file, { requestId, signal }) =>
       media.uploadRoomAttachment(resolveRoomId(), file, { requestId, signal }),
-    onChange: (items, ch) => {
-      pendingByChannel.delete(ch);
+    canDiscard: (id, channel) => !pendingByChannel.get(channel)?.attachmentIds.includes(id),
+    onChange: (_items, ch) => {
       if (ch === activeChannel) syncAttachmentUi();
     },
     onError: (msg) => {
@@ -344,6 +347,7 @@ export function createStageTimeline({
       roomId: resolveRoomId(),
       npcs: normalizeNpcIdentities(currentView),
       canManage,
+      canManageCards: hasPerm(currentView, "cards"),
       client: media,
       variant,
       triggerEl,
@@ -362,9 +366,6 @@ export function createStageTimeline({
 
   const portrayalCtrl = createPortrayalControl({
     testIdPrefix: "composer",
-    onChange: () => {
-      pendingByChannel.delete(activeChannel);
-    },
     onManageNpcs: (btn) => openNpcManager(btn),
   });
 
@@ -423,8 +424,7 @@ export function createStageTimeline({
 
   const imeGuard = createImeGuard(composerTextarea);
   composerTextarea.addEventListener("input", () => {
-    // New text invalidates any prior failed action retry id
-    pendingByChannel.delete(activeChannel);
+    draftRevisionByChannel.set(activeChannel, (draftRevisionByChannel.get(activeChannel) || 0) + 1);
     saveStoredDraft(activeChannel, composerTextarea.value);
     updateCharCounter();
     autoResizeTextarea();
@@ -976,16 +976,6 @@ export function createStageTimeline({
       const proxyCard = proxiedUnit?.card
         ? (view.game?.cards || []).find((c) => c.id === proxiedUnit.card)
         : null;
-      const proxyNpc = proxiedUnit
-        ? allNpcIdentities.find(
-            (n) =>
-              n.source !== "module" &&
-              ((n.source === "npc" &&
-                isPersistedNpcId(n.id) &&
-                ((proxiedUnit.card && n.cardId === proxiedUnit.card) || n.name === proxiedUnit.name)) ||
-                (proxiedUnit.card && n.cardId === proxiedUnit.card))
-          )
-        : null;
       portrayalCtrl.sync({
         view,
         me: view.me,
@@ -994,11 +984,11 @@ export function createStageTimeline({
           ? {
               name: proxiedUnit.name,
               cardId: proxiedUnit.card || null,
-              avatar: proxyNpc?.avatar || proxyCard?.avatar || null,
+              avatar: proxyCard?.avatar || null,
             }
           : null,
         canManageNpcs: canNpcPerm,
-        visible: writable && (Boolean(proxiedUnit) || canNpcPerm),
+        visible: writable && Boolean(proxiedUnit),
       });
     } else {
       portrayalCtrl.sync({
@@ -1146,6 +1136,7 @@ export function createStageTimeline({
     const attachmentIds = canAttach ? attachQueue.getReadyAttachmentIds(channel) : [];
     if (!text && attachmentIds.length === 0) return;
 
+    const draftRevision = draftRevisionByChannel.get(channel) || 0;
     sending = true;
     syncAttachmentUi();
     const data = { channel, text };
@@ -1169,21 +1160,25 @@ export function createStageTimeline({
     });
     let attempt = pendingByChannel.get(channel);
     if (attempt?.signature !== signature) {
-      attempt = { signature, id: uid("chat") };
+      attempt = { signature, id: uid("chat"), attachmentIds };
       pendingByChannel.set(channel, attempt);
     }
     try {
       const response = await act("chat.send", data, attempt.id);
+      if (destroyed) return;
       const delivery = mentionNotice(response, currentView?.seats);
       if (delivery && activeChannel === channel && composerTextarea.isConnected) toast(delivery, "info", 6000);
       if (pendingByChannel.get(channel) === attempt) {
         pendingByChannel.delete(channel);
-        saveStoredDraft(channel, "");
-        attachQueue.clearChannel(channel);
+        const draftChanged = (draftRevisionByChannel.get(channel) || 0) !== draftRevision;
+        if (!draftChanged) saveStoredDraft(channel, "");
+        if (attachmentIds.length) attachQueue.clearChannel(channel);
         if (activeChannel === channel) {
-          composerTextarea.value = "";
-          updateCharCounter();
-          autoResizeTextarea();
+          if (!draftChanged) {
+            composerTextarea.value = "";
+            updateCharCounter();
+            autoResizeTextarea();
+          }
           selectedMentions = [];
           mentionSelect.value = "";
           renderMentionChips();
@@ -1191,15 +1186,18 @@ export function createStageTimeline({
         }
       }
     } catch (err) {
-      if (err.status >= 400 && err.status < 500 && pendingByChannel.get(channel) === attempt) {
+      if (destroyed) return;
+      if (err.status >= 400 && err.status < 500 && err.status !== 408 && pendingByChannel.get(channel) === attempt) {
         pendingByChannel.delete(channel);
       }
       // Keep textarea text and uploaded attachments intact on send failure for safe retry
       toast(err.message || "发送失败，已保留当前输入内容，可直接重试", "error");
     } finally {
       sending = false;
-      updateComposerChrome(currentView);
-      if (activeChannel === channel && document.activeElement === sendBtn) composerTextarea.focus();
+      if (!destroyed) {
+        updateComposerChrome(currentView);
+        if (activeChannel === channel && document.activeElement === sendBtn) composerTextarea.focus();
+      }
     }
   }
 
@@ -1207,6 +1205,7 @@ export function createStageTimeline({
     if (activeChannel === nextChannel) return;
     saveStoredDraft(activeChannel, composerTextarea.value);
     activeChannel = nextChannel;
+    portrayalCtrl.resetToSelf();
     attachQueue.setChannel(activeChannel);
     searchFilter = "";
     searchInput.value = "";
@@ -1245,6 +1244,7 @@ export function createStageTimeline({
       else updateJumpButtonVisibility();
     },
     destroy() {
+      destroyed = true;
       resizeObserver?.disconnect();
       if (scrollSettleTimer) {
         clearTimeout(scrollSettleTimer);
@@ -1285,6 +1285,7 @@ export function createStageTimeline({
       for (const channel of new Set([...draftByChannel.keys(), ...pendingByChannel.keys()])) {
         if (allowed.has(channel)) continue;
         saveStoredDraft(channel, "");
+        draftRevisionByChannel.delete(channel);
         pendingByChannel.delete(channel);
         attachQueue.clearChannel(channel);
       }

@@ -288,8 +288,6 @@ def next_wake(directory, *, key=None, skip=()):
 
 
 def _read_local_image(directory, args, *, require_live=False):
-    from bridge import wake_transports
-
     allowed_keys = {"key", "event", "eventId", "id", "attachmentId", "mediaId", "includeData"}
     if set(args) - allowed_keys:
         raise ValueError("invalid read_image arguments")
@@ -327,7 +325,7 @@ def _read_local_image(directory, args, *, require_live=False):
             break
     if matched is None or matched.get("hidden"):
         raise ValueError("event not found or hidden")
-    if not wake_transports._safe_event(matched, channel, audience):
+    if not media.can_recall_event(matched, channel, audience):
         raise ValueError("image is not visible to this turn")
     media_state = source.get("context", {}).get("_media")
     slot = None
@@ -486,13 +484,12 @@ def _mcp_content(tool_name, answer, invoke):
             {"type": "text", "text": media.format_image_anchor(meta, slot_num=1)},
             {"type": "image", "data": b64, "mimeType": mime},
         ]
-    content = [{"type": "text", "text": json.dumps(answer, ensure_ascii=False)}]
-    if tool_name != "next_turn" or not isinstance(answer, dict):
-        return content
-    delivery = answer.get("_mediaDelivery")
-    if not isinstance(delivery, dict):
-        return content
+    delivery = answer.get("_mediaDelivery") if isinstance(answer, dict) else None
+    if tool_name != "next_turn" or not isinstance(delivery, dict):
+        return [{"type": "text", "text": json.dumps(answer, ensure_ascii=False)}]
     turn_key = answer.get("key")
+    content = []
+    delivered = []
     failed = list(delivery.get("failed") or [])
     for slot in delivery.get("slots", []):
         if not isinstance(slot, dict):
@@ -521,6 +518,7 @@ def _mcp_content(tool_name, answer, invoke):
                 except (OSError, ValueError, TypeError, KeyError, client.BridgeError):
                     b64 = None
         if b64 and mime:
+            delivered.append(slot)
             content.append({"type": "text", "text": media.format_image_anchor(slot)})
             content.append({"type": "image", "data": b64, "mimeType": mime})
         else:
@@ -530,7 +528,9 @@ def _mcp_content(tool_name, answer, invoke):
                     "id": slot.get("id"),
                     "ord": slot.get("ord", 0),
                     **({"name": slot["name"]} if slot.get("name") else {}),
+                    "tier": slot.get("tier"),
                     "code": "download_failed",
+                    "retryable": True,
                     "error": "本地图片读取失败，可重试 next_turn 或调用 read_image",
                 }
             )
@@ -545,7 +545,27 @@ def _mcp_content(tool_name, answer, invoke):
                 ),
             }
         )
-    return content
+    if len(delivered) != len(delivery.get("slots", [])):
+        actual = dict(delivery, slots=delivered, failed=failed, delivered=len(delivered))
+        lookup = media.delivery_lookup(actual)
+
+        def update_event(event):
+            attachments = media.sanitize_event_attachments(
+                event, delivery_by_key=lookup, include_paths=True
+            )
+            return dict(event, attachments=attachments) if attachments else event
+
+        answer = dict(answer, _mediaDelivery=actual)
+        job = answer.get("job")
+        if isinstance(job, dict) and isinstance(job.get("event"), dict):
+            answer["job"] = dict(job, event=update_event(job["event"]))
+        context = answer.get("context", {})
+        snapshot = context.get("snapshot", {})
+        if "events" in snapshot:
+            answer["context"] = dict(
+                context, snapshot=dict(snapshot, events=[update_event(ev) for ev in snapshot["events"]])
+            )
+    return [{"type": "text", "text": json.dumps(answer, ensure_ascii=False)}, *content]
 
 
 def serve(directory, source, sink, *, require_live=False, dispatch=None):

@@ -332,6 +332,7 @@ export function normalizeNpcIdentity(raw) {
     avatarId: typeof raw.avatarId === "string" && raw.avatarId.trim() ? raw.avatarId.trim() : null,
     source: typeof raw.source === "string" ? raw.source : "npc",
     cardId: typeof raw.cardId === "string" && raw.cardId.trim() ? raw.cardId.trim() : null,
+    requiresCards: raw.requiresCards === true,
     moduleId: typeof raw.moduleId === "string" && raw.moduleId.trim() ? raw.moduleId.trim() : null,
     public: raw.public !== false,
   };
@@ -377,6 +378,14 @@ export function normalizeNpcIdentities(view) {
   }
 
   return result;
+}
+
+// A same-named character card or a different module must never become the edit target.
+export function moduleNpc(npcs, module) {
+  const candidates = npcs.filter((n) => n.source === "npc" && isPersistedNpcId(n.id));
+  return candidates.find((n) => n.moduleId === module.id)
+    || candidates.find((n) => !n.moduleId && !n.cardId && !n.requiresCards && n.name === module.name)
+    || null;
 }
 
 export function isPersistedNpcId(id) {
@@ -710,6 +719,10 @@ export function createMediaClient({ fetchImpl = null, onAuthInvalid = null } = {
       return attachment;
     },
 
+    discardRoomAttachment(roomId, attachmentId) {
+      return postJson(`/api/rooms/${enc(roomId)}/attachments/${enc(attachmentId)}/discard`);
+    },
+
     uploadMyAvatar(file, { requestId = createMediaRequestId("avt"), signal } = {}) {
       return uploadBinary("/api/me/avatar", file, { kind: "avatar", requestId, signal });
     },
@@ -812,8 +825,10 @@ export function createAttachmentQueue({
   revokePreviewUrl = null,
   onChange = null,
   onError = null,
+  canDiscard = null,
 } = {}) {
   const byChannel = new Map();
+  const validations = new WeakMap();
   let activeChannel = "ic";
   let destroyed = false;
 
@@ -919,48 +934,54 @@ export function createAttachmentQueue({
     const accepted = [];
     const rejected = [];
 
-    for (const file of incoming) {
-      const validation = await validateImageFile(file, { kind: "chat", maxBytes });
-      if (destroyed) break;
-      if (!validation.ok) {
-        rejected.push({
-          name: sanitizeFilename(file?.name, "未命名文件"),
-          code: validation.code,
-          error: validation.error,
-        });
-        continue;
-      }
-      if (items.length >= maxCount) {
-        rejected.push({
+    if (!incoming.length) return { accepted, rejected };
+    validations.set(items, (validations.get(items) || 0) + 1);
+    emit(ch);
+
+    try {
+      for (const file of incoming) {
+        const validation = await validateImageFile(file, { kind: "chat", maxBytes });
+        if (destroyed || byChannel.get(ch) !== items) return { accepted: [], rejected: [] };
+        if (!validation.ok) {
+          rejected.push({
+            name: sanitizeFilename(file?.name, "未命名文件"),
+            code: validation.code,
+            error: validation.error,
+          });
+          continue;
+        }
+        if (items.length >= maxCount) {
+          rejected.push({
+            name: validation.name,
+            code: "too_many_files",
+            error: `单条消息最多发送 ${maxCount} 张图片，已跳过「${validation.name}」。`,
+          });
+          continue;
+        }
+        const item = {
+          localId: createMediaRequestId("img"),
+          requestId: createMediaRequestId("att"),
+          file,
           name: validation.name,
-          code: "too_many_files",
-          error: `单条消息最多发送 ${maxCount} 张图片，已跳过「${validation.name}」。`,
-        });
-        continue;
+          size: validation.size,
+          mime: validation.mime,
+          previewUrl: makeUrl(file),
+          status: "uploading",
+          error: "",
+          attachment: null,
+          abort: null,
+          removed: false,
+        };
+        items.push(item);
+        accepted.push(item);
       }
-      const item = {
-        localId: createMediaRequestId("img"),
-        requestId: createMediaRequestId("att"),
-        file,
-        name: validation.name,
-        size: validation.size,
-        mime: validation.mime,
-        previewUrl: makeUrl(file),
-        status: "uploading",
-        error: "",
-        attachment: null,
-        abort: null,
-        removed: false,
-      };
-      items.push(item);
-      accepted.push(item);
+    } finally {
+      validations.set(items, validations.get(items) - 1);
+      if (!destroyed && byChannel.get(ch) === items) emit(ch);
     }
 
-    if (accepted.length) {
-      emit(ch);
-      for (const item of accepted) {
-        void runUpload(item, ch);
-      }
+    for (const item of accepted) {
+      if (!item.removed) void runUpload(item, ch);
     }
 
     if (rejected.length && typeof onError === "function") {
@@ -1006,6 +1027,10 @@ export function createAttachmentQueue({
     removed.abort?.abort();
     dropUrl(removed.previewUrl);
     emit(ch);
+    const attachmentId = removed.attachment?.id;
+    if (attachmentId && canDiscard?.(attachmentId, ch)) {
+      void client.discardRoomAttachment(roomId, attachmentId).catch(() => {});
+    }
     return true;
   }
 
@@ -1017,7 +1042,7 @@ export function createAttachmentQueue({
       item.abort?.abort();
       dropUrl(item.previewUrl);
     }
-    items.length = 0;
+    byChannel.delete(key);
     emit(key);
   }
 
@@ -1042,7 +1067,10 @@ export function createAttachmentQueue({
 
   const getItems = (ch = activeChannel) => listFor(ch).map(snapshotItem);
   const hasItems = (ch = activeChannel) => listFor(ch).length > 0;
-  const hasUploading = (ch = activeChannel) => listFor(ch).some((x) => x.status === "uploading");
+  const hasUploading = (ch = activeChannel) => {
+    const items = listFor(ch);
+    return validations.get(items) > 0 || items.some((x) => x.status === "uploading");
+  };
   const hasErrors = (ch = activeChannel) => listFor(ch).some((x) => x.status === "error");
   const getReadyAttachments = (ch = activeChannel) =>
     listFor(ch)

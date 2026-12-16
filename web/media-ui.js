@@ -1083,6 +1083,7 @@ export function createPortrayalControl({
   let currentValue = "";
   let currentNpcs = [];
   let currentMe = null;
+  let actingForUnit = false;
   let lastOptionsSig = "";
 
   const avatarEl = createAvatarNode({
@@ -1146,7 +1147,7 @@ export function createPortrayalControl({
   function refreshVisuals() {
     const resolved = resolvePortrayalSelection(currentValue, currentNpcs);
     root.classList.toggle("is-npc-active", resolved.active);
-    resetSelfBtn.hidden = !resolved.active;
+    resetSelfBtn.hidden = actingForUnit || !resolved.active;
 
     if (resolved.active && resolved.npc) {
       updateAvatarNode(avatarEl, {
@@ -1155,7 +1156,9 @@ export function createPortrayalControl({
         fallbackText: resolved.npc.name,
         kind: "npc",
       });
-      bannerEl.textContent = `正在以 NPC「${resolved.npc.name}」身份发言（仍使用你的席位与权限，不影响本人头像和历史消息）`;
+      bannerEl.textContent = actingForUnit
+        ? `正在代理「${resolved.npc.name}」。结束战斗代理后可切回本人。`
+        : `正在以 NPC「${resolved.npc.name}」身份发言（仍使用你的席位与权限，不影响本人头像和历史消息）`;
       bannerEl.hidden = false;
     } else {
       const selfName = currentMe?.name || "主持人本人";
@@ -1171,6 +1174,7 @@ export function createPortrayalControl({
   }
 
   function setValue(nextVal) {
+    if (actingForUnit) return;
     currentValue = typeof nextVal === "string" ? nextVal : "";
     if ([...selectEl.options].some((opt) => opt.value === currentValue)) {
       selectEl.value = currentValue;
@@ -1193,22 +1197,18 @@ export function createPortrayalControl({
     const baseList = Array.isArray(npcIdentities) ? npcIdentities : normalizeNpcIdentities(view);
 
     let effectiveList = baseList;
+    if (actingForUnit) currentValue = "";
+    actingForUnit = Boolean(combatProxy?.name);
+    selectEl.disabled = actingForUnit;
     if (combatProxy?.name) {
       const match = baseList.find((n) => {
         if (n.source === "module") return false;
-        if (n.source === "npc" && isPersistedNpcId(n.id)) {
-          return Boolean(
-            (combatProxy.cardId && n.cardId === combatProxy.cardId) ||
-            n.name === combatProxy.name
-          );
-        }
-        if (combatProxy.cardId && n.cardId === combatProxy.cardId) {
-          return true;
-        }
-        return false;
+        if (combatProxy.cardId) return n.cardId === combatProxy.cardId;
+        return n.source === "npc" && isPersistedNpcId(n.id) &&
+          !n.cardId && !n.requiresCards && n.name === combatProxy.name;
       });
       effectiveList = match
-        ? [match]
+        ? [{ ...match, name: combatProxy.name }]
         : [
             {
               id: "",
@@ -1221,12 +1221,13 @@ export function createPortrayalControl({
               public: true,
             },
           ];
+      currentValue = encodePortrayalValue(effectiveList[0]);
     }
     currentNpcs = effectiveList;
 
     const showBar = Boolean(visible && (effectiveList.length > 0 || canManageNpcs));
     root.hidden = !showBar;
-    manageBtn.hidden = !canManageNpcs || typeof onManageNpcs !== "function";
+    manageBtn.hidden = actingForUnit || !canManageNpcs || typeof onManageNpcs !== "function";
 
     if (!showBar) {
       currentValue = "";
@@ -1234,7 +1235,7 @@ export function createPortrayalControl({
     }
 
     const selfLabel = currentMe?.name ? `本人（${currentMe.name}）` : "主持人本人";
-    const options = [["", selfLabel]];
+    const options = actingForUnit ? [] : [["", selfLabel]];
     for (const npc of effectiveList) {
       const val = encodePortrayalValue(npc);
       const suffix = npc.source === "card" ? " · 角色卡" : npc.source === "module" ? " · 模组" : "";
@@ -1265,7 +1266,8 @@ export function createPortrayalControl({
     sync,
     getValue: () => currentValue,
     setValue,
-    getPayload: () => resolvePortrayalSelection(currentValue, currentNpcs).payload,
+    // The server resolves the current proxy even when the player cannot manage NPCs.
+    getPayload: () => actingForUnit ? {} : resolvePortrayalSelection(currentValue, currentNpcs).payload,
     getSelection: () => resolvePortrayalSelection(currentValue, currentNpcs),
     resetToSelf: () => setValue(""),
   };
@@ -1275,6 +1277,7 @@ export function openNpcManagerDialog({
   roomId,
   npcs = [],
   canManage = false,
+  canManageCards = false,
   onSaveNpc = null,
   onDeleteNpc = null,
   onUploadAvatar = null,
@@ -1460,8 +1463,12 @@ export function openNpcManagerDialog({
           npc.id = nextId;
           npc.source = "npc";
         }
-        target.avatar = nextAvatar;
-        target.avatarId = nextAvatarId;
+        for (const item of list) {
+          if (item === target || (target.cardId && item.cardId === target.cardId)) {
+            item.avatar = nextAvatar;
+            item.avatarId = nextAvatarId;
+          }
+        }
         npc.avatar = nextAvatar;
         npc.avatarId = nextAvatarId;
         renderList();
@@ -1510,7 +1517,7 @@ export function openNpcManagerDialog({
         );
       }
 
-      if (canManage) {
+      if (canManage && (!npc.cardId || canManageCards)) {
         const editAvBtn = dom("button", {
           type: "button",
           class: "lp-btn lp-btn-xs lp-btn-soft",

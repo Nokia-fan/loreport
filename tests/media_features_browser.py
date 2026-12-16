@@ -23,8 +23,8 @@ TESTS_DIR = Path(__file__).resolve().parent
 if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
 
-from browser_acceptance import local_server
-from v2_browser_acceptance import launch_browser
+from browser_acceptance import local_server  # noqa: E402
+from v2_browser_acceptance import launch_browser  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -408,6 +408,7 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             rid_a = api_post(alice, f"{base}api/rooms", {"name": "雾港档案·A团", "ruleset": "coc"}).json()["id"]
             rid_b = api_post(alice, f"{base}api/rooms", {"name": "深渊灯塔·B团", "ruleset": "coc"}).json()["id"]
             rid_c = api_post(outsider, f"{base}api/rooms", {"name": "局外战役·C团", "ruleset": "coc"}).json()["id"]
+            assert rid_c not in (rid_a, rid_b)
             invite_a = alice.request.get(f"{base}api/rooms/{rid_a}").json()["invite"]
             invite_b = alice.request.get(f"{base}api/rooms/{rid_b}").json()["invite"]
             assert api_post(bob, f"{base}api/join", {"invite": invite_a}).ok
@@ -886,7 +887,8 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             assert api_post(alice, f"{base}api/rooms/{rid_a}/action", {"id": f"cm-prx-rev-{uuid4().hex}", "op": "game.proxy", "data": {"id": "unit_rev"}}).ok
             expect(alice.get_by_test_id("composer-portrayal")).to_be_visible(timeout=10000)
             combat_opts = alice.get_by_test_id("composer-portrayal-select").locator("option")
-            expect(combat_opts).to_have_count(2)
+            expect(combat_opts).to_have_count(1)
+            expect(alice.get_by_test_id("composer-portrayal-select")).to_be_disabled()
             assert any("现身打手" in t for t in combat_opts.all_text_contents())
 
             # PL Bob: non-public combat-revealed NPC card avatar is 200; truly hidden NPC card avatar is 404!

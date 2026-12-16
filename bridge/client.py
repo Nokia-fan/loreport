@@ -445,6 +445,13 @@ class Memory:
     def manifest(self):
         return load_json(self.root / "manifest.json")
 
+    def sync_cursor(self):
+        # Replace legacy text notices with the original events once on upgrade.
+        # Keep the completion ledger intact so acknowledged turns never replay.
+        if self._load_snapshot().get("mediaUpgradeRequired") is True:
+            return None
+        return load_json(self.root / "sync.json", {}).get("cursor")
+
     def matches(self, identity):
         m = self.manifest()
         return (
@@ -2091,6 +2098,8 @@ def request_data(
         parts = urllib.parse.urlsplit(url)
         scheme = parts.scheme
         host = parts.hostname
+        if token and parts.path.endswith(("/api/bridge/state", "/api/bridge/events")):
+            headers["X-BYOH-Media"] = "1"
         if scheme not in ("http", "https") or not host:
             raise ValueError("invalid URL")
         port = parts.port or (443 if scheme == "https" else 80)
@@ -3073,7 +3082,7 @@ class HTTPAdapter:
                 except ValueError as exc:
                     raise BridgeError(str(exc)) from exc
                 context = dict(context, _media=media_state)
-        media.require_trigger_media_delivered(media_state)
+        media.require_trigger_media_delivered(media_state, job.get("event"))
         inline_images = []
         if isinstance(media_state, dict):
             for slot in media_state.get("slots", []):
@@ -3093,7 +3102,7 @@ class HTTPAdapter:
             raise BridgeError(str(exc)) from exc
 
         image_fetcher = None
-        if server is not None and media.has_recallable_images(media_state, snapshot):
+        if server is not None and media.has_recallable_images(media_state, job, snapshot):
             def image_fetcher(event_id, att_id):
                 return media.recall_turn_image(
                     server,
@@ -3118,6 +3127,7 @@ class HTTPAdapter:
                     recalled_images=recalled_images,
                 ),
                 image_fetcher=image_fetcher,
+                initial_images=[(slot["eventId"], slot["id"]) for slot in inline_images],
             )
         return persona.local_rounds(
             turn,
@@ -3204,18 +3214,23 @@ class HTTPAdapter:
                 limit=MAX_FILE,
             )
         except HTTPFailure as exc:
-            if all_images and exc.status in (400, 415, 422):
-                raise media.MediaError(
-                    media.format_failure_message(
-                        all_images,
-                        prefix=f"当前 HTTP 模型或端点不支持多模态看图（HTTP {exc.status}）",
-                        retry_hint="请更换支持多模态视觉的模型后重试。",
-                    ),
-                    code="model_no_vision",
-                    retryable=False,
-                    failed=all_images,
-                ) from None
-            raise
+            if not all_images or exc.status not in (400, 413, 415, 422):
+                raise
+            too_large = exc.status == 413
+            hint = (
+                "请减少图片大小或数量后重试。"
+                if too_large else "请检查端点的多模态模型和图片格式设置后重试。"
+            )
+            raise media.MediaError(
+                media.format_failure_message(
+                    all_images,
+                    prefix=f"HTTP 端点拒绝了本回合带图请求（HTTP {exc.status}）",
+                    retry_hint=hint,
+                ),
+                code="too_large" if too_large else "image_request_rejected",
+                retryable=False,
+                failed=all_images,
+            ) from None
         try:
             text = result["choices"][0]["message"]["content"]
             if not isinstance(text, str):
@@ -3755,7 +3770,7 @@ def process_once(
     prefetched_media=None,
 ):
     if state is None:
-        state = server.state(load_json(memory.root / "sync.json", {}).get("cursor"))
+        state = server.state(memory.sync_cursor())
     cursor = state.get("cursor")
     view = state.get("view", {})
     synced_access = view.get("accessRevision")

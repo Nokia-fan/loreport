@@ -88,7 +88,7 @@ UI_MIME_TYPES = {
 ROOM_ROUTE = re.compile(
     r"/api/rooms/([0-9a-f]+)(?:/("
     r"action|export|card-import/preview|maps/[^/]+|audio/[0-9a-f]{64}|"
-    r"attachments(?:/[0-9a-f]{24})?|"
+    r"attachments(?:/[0-9a-f]{24}(?:/discard)?)?|"
     r"seats/[0-9a-f]{24}/avatar(?:/delete)?|"
     r"npcs/[0-9a-f]{24}/avatar(?:/delete)?|"
     r"cards/[^/]+/avatar(?:/delete)?|"
@@ -243,6 +243,15 @@ def agent_download():
     }
 
 
+def _bridge_event(event, media_capable):
+    """Adapt a detached public event, never the stored message or receipt."""
+    event.pop("avatar", None)
+    attachments = event.get("attachments")
+    if attachments and not media_capable:
+        notice = f"【含 {len(attachments)} 张图片，旧版未接收图像。请升级桥接及配套客户端后重试，勿猜测图中内容。】"
+        event["text"] = notice + event.get("text", "")
+
+
 class LoginNeeded(Exception):
     pass
 
@@ -381,7 +390,7 @@ class App:
         admin.require_room_open(con, room["id"])
         return room, seat
 
-    def jobs(self, con, state, seat):
+    def jobs(self, con, state, seat, *, media_capable=True):
         result = []
         for job in scheduler.jobs(state, seat["id"]):
             original = job.get("event", {})
@@ -399,7 +408,9 @@ class App:
                     or event["version"] != original.get("version", 1)
                 ):
                     continue
-                job = dict(job, event=rooms.public_event(event), text=event["text"])
+                projected = rooms.public_event(event)
+                _bridge_event(projected, media_capable)
+                job = dict(job, event=projected, text=projected["text"])
             result.append(job)
         return result
 
@@ -1312,6 +1323,7 @@ class Handler:
             return self.send(200, result)
         if path.startswith("/api/bridge/"):
             command = path.removeprefix("/api/bridge/")
+            media_capable = self.headers.get("X-BYOH-Media") == "1"
             if not post and command == "state":
                 need_maintain = False
                 with app.db.transaction(False) as con:
@@ -1345,6 +1357,8 @@ class Handler:
                                 through,
                                 start,
                             )
+                            for event in page:
+                                _bridge_event(event, media_capable)
                             result = {"events": page, "next": more}
                     elif not post and command == "state":
                         since = int(params.get("since", ["-1"])[0])
@@ -1352,6 +1366,9 @@ class Handler:
                             state.get("accessRevision", 0) <= since <= state["revision"]
                         )
                         view = rooms.project(con, state, seat, with_events=False)
+                        if not media_capable:
+                            # Legacy workers persist adapted messages in their snapshots.
+                            view["mediaUpgradeRequired"] = True
                         view["eventsComplete"] = not delta
                         view["events"], more = rooms.event_page(
                             con,
@@ -1361,6 +1378,8 @@ class Handler:
                             state["revision"],
                             0,
                         )
+                        for event in view["events"]:
+                            _bridge_event(event, media_capable)
                         controls = view.pop("controls")
                         pending = [
                             dict(
@@ -1376,7 +1395,7 @@ class Handler:
                             for r in controls
                             if r["status"] == "pending"
                         ]
-                        jobs = app.jobs(con, state, seat)
+                        jobs = app.jobs(con, state, seat, media_capable=media_capable)
                         if (
                             not jobs
                             and not scheduler.busy(state, seat["id"])
@@ -1609,6 +1628,8 @@ class Handler:
                             filename=data.get("filename", ""),
                             request_id=data.get("requestId"),
                         )
+                    elif post and (match[2] or "").endswith("/discard") and match[2].startswith("attachments/"):
+                        result = media.discard_attachment(con, state, seat, match[2].split("/")[1])
                     elif not post and (match[2] or "").startswith("attachments/"):
                         att_id = match[2][12:]
                         variant = params.get("variant", ["original"])[0]

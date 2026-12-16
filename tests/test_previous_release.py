@@ -108,6 +108,19 @@ class PreviousReleaseTests(unittest.TestCase):
                 loop.start()
                 try:
                     keeper.base = player.base = f"http://127.0.0.1:{site.server_port}"
+                    # The v3 media projection is additive. Check the exact defaults
+                    # as well as every field returned by the previous release.
+                    for view in old_view:
+                        for member in [view["me"], *view["seats"]]:
+                            member.setdefault("avatar", None)
+                            member.setdefault("avatarId", None)
+                        view.setdefault("npcIdentities", [])
+                        view.setdefault("desktopBackground", {
+                            "effective": {"url": None, "source": "default", "assetId": None},
+                            "personal": {"mode": "inherit", "url": None, "assetId": None},
+                            "shared": {"url": None, "assetId": None},
+                            "canManageShared": view["me"]["role"] == "kp",
+                        })
                     self.assertEqual(
                         [client.api(path) for client in (keeper, player)], old_view
                     )

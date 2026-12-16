@@ -156,7 +156,7 @@ function localDevice(agent) {
   return `在原设备按 ${agentAddress().origin}/agent/setup.md 下载并校验安装包。用安装包绝对路径替换 BUNDLE。执行 python BUNDLE locate --server ${agentAddress().origin} --agent-id ${agent.id}，只在本机用结果的 exchange 替换 EXCHANGE_PATH。不要回显本机路径或猜测其他目录。`;
 }
 
-const reconnect = "按 locate 的 action 处理。wait 时稍后重新定位，reuse 复用运行中的桥接，resume 先执行 python BUNDLE resume --exchange EXCHANGE_PATH。连接后运行 status 和 wake-status（均带 --exchange EXCHANGE_PATH）。pair 才需新配对码。勿重置记忆或启动第二份桥接。";
+const reconnect = "按 locate 的 action 处理。wait 时稍后重新定位，reuse 时复用已支持图片的桥接，resume 先执行 python BUNDLE resume --exchange EXCHANGE_PATH。连接后运行 status 和 wake-status（均带 --exchange EXCHANGE_PATH）。pair 才需新配对码。若原桥接仍是纯文本旧版，先等当前回合结束，再用同一新版安装包更新并重启原桥接，同时把现用的 MCP 连接或 CLI 命令切到这个安装包。勿重置记忆或启动第二份桥接。";
 
 function normalizeCardPath(value) {
   // Windows Explorer copies absolute paths with a pair of double quotes.

@@ -144,7 +144,7 @@ export function createSheetPanel({
     if (!card || !card.npc) return null;
     if (card.avatar) return card.avatar;
     const npcs = normalizeNpcIdentities(currentView);
-    const match = npcs.find((n) => n.cardId === card.id || n.name === card.name);
+    const match = npcs.find((n) => n.cardId === card.id);
     return match?.avatar || null;
   };
 

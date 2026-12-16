@@ -9,14 +9,13 @@ import unittest
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import quote
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
 from PIL import Image
 
 import media
-import room as rooms
 from server import PUBLIC_FILES, make_server
-from storage import Database, load_room, uid
+from storage import load_room, save, uid
 from tests.test_room import Player
 
 
@@ -143,6 +142,27 @@ class MediaHTTPClient(Player):
 
 
 class MediaUnitValidationTests(unittest.TestCase):
+    def test_static_transparency_survives_reencoding_and_resize(self):
+        for fmt, mode, key in (("PNG", "RGB", (0, 0, 0)), ("PNG", "L", 0), ("GIF", "P", 0)):
+            with self.subTest(fmt=fmt, mode=mode):
+                img = Image.new(mode, (32, 16), 0)
+                if mode == "P":
+                    img.putpalette([0, 0, 0, 255, 255, 255])
+                img.paste((255, 255, 255) if mode == "RGB" else 1, (16, 0, 32, 16))
+                raw = io.BytesIO()
+                img.save(raw, fmt, transparency=key, comment=b"private-comment")
+                for limit in (None, 16):
+                    out = media.validate_image(
+                        raw.getvalue(), max_bytes=media.MAX_CHAT_IMAGE_BYTES,
+                        make_thumb=True, max_dim=limit,
+                    )
+                    for part in ("body", "thumb_body"):
+                        self.assertNotIn(b"private-comment", out[part])
+                        with Image.open(io.BytesIO(out[part])) as decoded:
+                            rgba = decoded.convert("RGBA")
+                            self.assertEqual(rgba.getpixel((0, 0))[3], 0)
+                            self.assertEqual(rgba.getpixel((rgba.width - 1, 0))[3], 255)
+
     def test_validate_image_rejects_unsafe_corrupt_oversize_and_bombs(self):
         svg = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
         html_payload = b"<!doctype html><html><body><script>alert(1)</script></body></html>"
@@ -361,6 +381,178 @@ class MediaHTTPIntegrationTests(unittest.TestCase):
             token=token,
         )
         return agent["id"], entered["seat"], entered["lease"]
+
+    def test_only_uploader_can_discard_unbound_images(self):
+        path = f"/api/rooms/{self.room_a}/attachments"
+        first, second = [self.pl1.upload(path, make_png())[2]["attachment"] for _ in range(2)]
+        url = first["url"] + "/discard"
+        self.assertFalse(self.pl2.api(url, {})["discarded"])
+        self.assertFalse(self.pl1.api(url.replace(self.room_a, self.room_b), {})["discarded"])
+        self.assertTrue(self.pl1.api(url, {})["discarded"])
+        self.assertFalse(self.pl1.api(url, {})["discarded"])
+        self.expect_http(404, self.pl1.get_bytes, first["url"])
+        self.pl1.action(self.room_a, "chat.send", {"attachments": [second["id"]]})
+        self.assertFalse(self.pl1.api(second["url"] + "/discard", {})["discarded"])
+        self.assertEqual(self.pl2.get_bytes(second["url"])[0], 200)
+
+    def test_delegated_portrayal_respects_hidden_card_visibility(self):
+        rid = self.room_a
+        path = f"/api/rooms/{rid}"
+        self.kp.action(rid, "game.card_create", {"id": "hidden", "npc": True, "name": "未揭晓"})
+        avatar = self.kp.upload(path + "/cards/hidden/avatar", make_png())[2]["avatar"]
+        linked = self.kp.action(rid, "npc.save", {"name": "别名", "cardId": "hidden"})["id"]
+        self.kp.action(rid, "game.card_create", {"id": "other", "npc": True, "name": "另一个"})
+        self.kp.action(rid, "npc.save", {"name": "普通身份"})
+        for permission in ("combat", "npc", "modules"):
+            with self.subTest(permission=permission):
+                self.kp.action(rid, "seat.update", {
+                    "seat": self.pl1_seat, "role": "assistant", "permissions": [permission],
+                })
+                identities = self.pl1.api(path)["npcIdentities"]
+                self.assertNotIn("未揭晓", str(identities))
+                self.assertNotIn("另一个", str(identities))
+                self.expect_http(404, self.pl1.get_bytes, avatar)
+                if permission == "modules":
+                    continue
+                self.assertEqual([i["name"] for i in identities], ["普通身份"])
+                self.expect_http(403, self.pl1.action, rid, "chat.send", {"asNpc": linked, "text": "hello"})
+                self.expect_http(403, self.pl1.action, rid, "npc.save", {"cardId": "hidden", "name": "链接"})
+                self.expect_http(403, self.pl1.action, rid, "npc.save", {"id": linked, "cardId": None})
+                self.expect_http(403, self.pl1.action, rid, "npc.delete", {"id": linked})
+                self.expect_http(403, self.pl1.upload, path + f"/npcs/{linked}/avatar", make_png())
+                self.expect_http(403, self.pl1.api, path + f"/npcs/{linked}/avatar/delete", {})
+        self.kp.action(rid, "seat.update", {
+            "seat": self.pl1_seat, "role": "assistant", "permissions": ["npc", "cards"],
+        })
+        self.assertEqual(self.pl1.get_bytes(avatar)[0], 200)
+        self.assertIn("未揭晓", str(self.pl1.api(path)["npcIdentities"]))
+        self.kp.action(rid, "game.card_visibility", {"card": "hidden", "public": True})
+        self.kp.action(rid, "seat.update", {
+            "seat": self.pl1_seat, "role": "assistant", "permissions": ["npc"],
+        })
+        self.assertIn("未揭晓", str(self.pl1.api(path)["npcIdentities"]))
+        self.pl1.action(rid, "chat.send", {"asNpc": linked, "text": "hello"})
+        self.expect_http(403, self.pl1.upload, path + f"/npcs/{linked}/avatar", make_png())
+
+    def test_legacy_card_viewer_can_fetch_only_their_projected_portrait(self):
+        rid = self.room_a
+        path = f"/api/rooms/{rid}"
+        self.kp.action(rid, "game.card_create", {"id": "hidden", "name": "狐", "npc": True})
+        url = self.kp.upload(path + "/cards/hidden/avatar", make_png())[2]["avatar"]
+        with self.server.app.db.transaction(True) as con:
+            state = load_room(con, rid)
+            state["seats"][self.pl1_seat].update(role="assistant", permissions=["*"])
+            save(con, state)
+        card = next(c for c in self.pl1.api(path)["game"]["cards"] if c["id"] == "hidden")
+        self.assertEqual(card["avatar"], url)
+        self.assertEqual(self.pl1.get_bytes(url)[0], 200)
+        self.expect_http(404, self.pl2.get_bytes, url)
+
+    def test_removing_unused_npc_and_legacy_seat_releases_avatar(self):
+        rid = self.room_a
+        path = f"/api/rooms/{rid}"
+        sid = self.pl1.action(rid, "seat.add", {"name": "未使用的旧席"})["seat"]
+        legacy = self.pl1.upload(path + f"/seats/{sid}/avatar", make_png())[2]["avatar"]
+        self.kp.action(rid, "seat.remove", {"seat": sid})
+        self.kp.action(rid, "game.card_create", {"id": "unused", "npc": True, "name": "未使用"})
+        card = self.kp.upload(path + "/cards/unused/avatar", make_png())[2]["avatar"]
+        self.kp.action(rid, "game.card_delete", {"card": "unused"})
+        with self.server.app.db.transaction() as con:
+            for url in (legacy, card):
+                aid = url.rsplit("/", 1)[-1]
+                self.assertIsNone(con.execute("SELECT id FROM avatar_assets WHERE id=?", (aid,)).fetchone())
+                self.assertIsNone(con.execute("SELECT 1 FROM room_avatar_refs WHERE avatar_id=?", (aid,)).fetchone())
+
+    def test_profile_changes_reach_existing_room_pollers(self):
+        paths = [f"/api/rooms/{rid}" for rid in (self.room_a, self.room_b)]
+        old = [self.kp.api(path)["revision"] for path in paths]
+        user_url = self.pl1.upload("/api/me/avatar", make_png())[2]["avatar"]
+        for path, revision in zip(paths, old):
+            view = self.kp.api(f"{path}?after={revision}&wait=0")
+            self.assertFalse(view.get("unchanged"))
+            self.assertIn(user_url, [s["avatar"] for s in view["seats"]])
+            self.assertEqual(view["events"], [])
+        agent, sid, _ = self.make_lobby_ai(self.pl1, "新头像", self.room_a)
+        path = paths[0]
+        revision = self.kp.api(path)["revision"]
+        url = self.pl1.upload(f"/api/agents/{agent}/avatar", make_png())[2]["avatar"]
+        view = self.kp.api(f"{path}?after={revision}&wait=0")
+        self.assertEqual(next(s for s in view["seats"] if s["id"] == sid)["avatar"], url)
+        self.pl1.api(f"/api/agents/{agent}/avatar/delete", {})
+        updated = self.kp.api(f"{path}?after={view['revision']}&wait=0")
+        self.assertIsNone(next(s for s in updated["seats"] if s["id"] == sid)["avatar"])
+
+    def test_npc_portrait_tracks_visible_sources_and_linked_aliases(self):
+        rid = self.room_a
+        path = f"/api/rooms/{rid}"
+        self.kp.action(rid, "game.card_create", {"id": "fox", "npc": True, "name": "狐"})
+        old = self.kp.upload(path + "/cards/fox/avatar", make_png())[2]["avatar"]
+        for public in (True, False):
+            self.kp.action(rid, "game.card_visibility", {"card": "fox", "public": public})
+            if public:
+                self.assertEqual(self.pl1.get_bytes(old)[0], 200)
+            else:
+                self.expect_http(404, self.pl1.get_bytes, old)
+        ids = [self.kp.action(rid, "npc.save", {"name": alias, "cardId": "fox"})["id"]
+               for alias in ("甲", "乙")]
+        avatar_path = f"{path}/npcs/{ids[0]}/avatar"
+        new = self.kp.upload(avatar_path, make_png(40, 40))[2]["avatar"]
+        self.assertEqual([i["avatar"] for i in self.kp.api(path)["npcIdentities"]], [new, new])
+        self.kp.api(avatar_path + "/delete", {})
+        self.assertEqual([i["avatar"] for i in self.kp.api(path)["npcIdentities"]], [None, None])
+        self.kp.upload(avatar_path, make_png())
+        self.kp.action(rid, "npc.save", {"id": ids[0], "cardId": None})
+        first = next(i for i in self.kp.api(path)["npcIdentities"] if i["id"] == ids[0])
+        self.assertIsNone(first["avatar"])
+
+    def test_reviewed_card_removal_unlinks_npc_and_preserves_only_real_snapshots(self):
+        rid = self.room_a
+        path = f"/api/rooms/{rid}"
+        self.kp.action(rid, "room.settings", {"cardApproval": True})
+        for index, spoken in enumerate((True, False)):
+            cid = f"review{index}"
+            self.kp.action(rid, "game.card_create", {
+                "id": cid, "npc": True, "seat": self.pl1_seat, "name": cid,
+            })
+            url = self.kp.upload(path + f"/cards/{cid}/avatar", make_png())[2]["avatar"]
+            nid = self.kp.action(rid, "npc.save", {
+                "name": "化名" + cid, "cardId": cid, "moduleId": "archive",
+            })["id"]
+            if spoken:
+                self.kp.action(rid, "chat.send", {"asNpc": nid, "text": "旧消息"})
+            pending = self.pl1.action(rid, "game.card_delete", {"card": cid})
+            self.kp.action(rid, "game.review", {"id": pending["requestId"], "approve": True})
+            items = self.kp.api(path)["npcIdentities"]
+            self.assertFalse(any(i.get("cardId") == cid or i["avatar"] == url for i in items))
+            alias = next(i for i in items if i["id"] == nid)
+            self.assertEqual((alias["name"], alias["moduleId"]), ("化名" + cid, "archive"))
+            self.assertIsNone(alias["avatar"])
+            self.assertNotIn("cardId", alias)
+            if spoken:
+                self.assertEqual(self.pl2.get_bytes(url)[0], 200)
+            else:
+                self.expect_http(404, self.kp.get_bytes, url)
+        self.kp.action(rid, "seat.update", {
+            "seat": self.pl2_seat, "role": "assistant", "permissions": ["npc"],
+        })
+        self.assertEqual(self.pl2.api(path)["npcIdentities"], [])
+        self.expect_http(403, self.pl2.action, rid, "npc.delete", {"id": nid})
+        self.expect_http(403, self.pl2.upload, path + f"/npcs/{nid}/avatar", make_png())
+
+    def test_combat_proxy_does_not_borrow_a_hidden_same_name_portrait(self):
+        rid = self.room_a
+        path = f"/api/rooms/{rid}"
+        self.kp.action(rid, "game.card_create", {"id": "masked", "npc": True, "name": "守卫"})
+        img = self.kp.upload(path + "/cards/masked/avatar", make_png())[2]["avatar"]
+        self.kp.action(rid, "npc.save", {"name": "守卫", "cardId": "masked"})
+        self.kp.action(rid, "game.unit", {"id": "plain", "name": "守卫", "score": 12})
+        self.kp.action(rid, "game.mode", {"mode": "combat"})
+        self.kp.action(rid, "game.focus", {"id": "plain"})
+        self.kp.action(rid, "game.proxy", {"id": "plain"})
+        for args in ({}, {"as": "守卫"}):
+            self.kp.action(rid, "chat.send", {"channel": "ic", "text": "巡逻", **args})
+            self.assertIsNone(self.pl2.api(path)["events"][-1]["avatar"])
+            self.expect_http(404, self.pl2.get_bytes, img)
 
     def test_public_files_register_media_shared_assets(self):
         self.assertTrue(
@@ -586,6 +778,43 @@ class MediaHTTPIntegrationTests(unittest.TestCase):
             finally:
                 reopened.shutdown()
                 t.join(5)
+
+    def test_legacy_bridge_gets_image_notice_without_mutating_modern_turn(self):
+        from bridge.client import Memory, Server
+
+        _, sid, lease = self.make_lobby_ai(self.pl1, "回顾", self.room_a)
+        path = f"/api/rooms/{self.room_a}"
+        avatar = self.pl1.upload("/api/me/avatar", make_png())[2]["avatar"]
+        att = self.pl1.upload(path + "/attachments", make_png())[2]["attachment"]
+        event_id = self.pl1.action(self.room_a, "chat.send", {
+            "attachments": [att["id"]], "mentions": [sid],
+        })["id"]
+        legacy = self.bridge.api("/api/bridge/state", token=lease)
+        self.assertIn("升级桥接", legacy["jobs"][0]["text"])
+        self.assertNotIn(avatar, json.dumps(legacy))
+        old_page = self.bridge.api(
+            f"/api/bridge/events?through={legacy['cursor']}&after=0", token=lease
+        )
+        self.assertIn("升级桥接", old_page["events"][-1]["text"])
+        modern = Server(self.base)
+        self.addCleanup(modern.close)
+        profile = Memory(Path(self.temp.name) / "upgraded")
+        profile.root.mkdir()
+        profile.sync(legacy["view"], legacy["cursor"])
+        profile.mark_completed("already-replied")
+        self.assertIsNone(profile.sync_cursor())
+        current = modern.state(profile.sync_cursor(), lease=lease)
+        profile.sync(current["view"], current["cursor"])
+        self.assertTrue(profile.completed("already-replied"))
+        self.assertNotIn("升级桥接", json.dumps(profile._load_snapshot(), ensure_ascii=False))
+        self.assertEqual(profile.sync_cursor(), current["cursor"])
+        self.assertNotIn(avatar, json.dumps(current))
+        self.assertEqual(current["jobs"][0]["text"], "")
+        self.assertEqual(current["jobs"][0]["event"]["attachments"][0]["id"], att["id"])
+        self.assertEqual(current["view"]["events"][-1]["id"], event_id)
+        self.assertEqual(current["view"]["events"][-1]["text"], "")
+        self.assertEqual(self.pl1.api(path)["events"][-1]["avatar"], avatar)
+        self.assertEqual(self.pl1.api(path)["events"][-1]["text"], "")
 
     def test_bridge_multimodal_attachment_auth_dm_isolation_and_fail_stage_media(self):
         _, ai_a_seat, ai_a_lease = self.make_lobby_ai(self.pl1, "助手甲", self.room_a)
@@ -840,11 +1069,11 @@ class MediaHTTPIntegrationTests(unittest.TestCase):
         dm_ch = self.kp.action(
             self.room_a, "thread.create", {"name": "密会", "members": [self.pl1_seat]}
         )["channel"]
-        dm_ev_id = self.kp.action(
+        self.kp.action(
             self.room_a,
             "chat.send",
             {"channel": dm_ch, "text": "嘘，别告诉别人。", "asNpc": "card:npc-boss"},
-        )["id"]
+        )
         self.assertEqual(self.pl1.get_bytes(npc_b_av["avatar"])[0], 200)
         self.expect_http(404, self.pl2.get_bytes, npc_b_av["avatar"])
 

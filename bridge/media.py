@@ -610,6 +610,14 @@ def _scope_for_turn(job: dict, snapshot: dict):
     return channel, audience, wake_transports._safe_event
 
 
+def can_recall_event(event: dict, channel: str, audience: set | None) -> bool:
+    from . import wake_transports
+
+    return wake_transports._safe_event(event, channel, audience) and (
+        audience is None or event.get("channel") == channel
+    )
+
+
 def _visible_events_for_turn(
     job: dict,
     snapshot: dict,
@@ -1125,10 +1133,7 @@ def recall_turn_image(
         raise MediaError("无效的图片 ID", code="invalid_id", retryable=False)
     if type(event_id) not in (int, str) or not str(event_id).strip():
         raise MediaError("无效的事件 ID", code="invalid_id", retryable=False)
-    from . import turn_context, wake_transports
-
-    channel, audience = turn_context._scope(job, snapshot)
-    safe_event = wake_transports._safe_event
+    channel, audience, _ = _scope_for_turn(job, snapshot)
     target_id = str(event_id)
     room_id = snapshot.get("id")
     if not isinstance(room_id, str) or not room_id:
@@ -1155,7 +1160,7 @@ def recall_turn_image(
             code="not_found",
             retryable=False,
         )
-    if not safe_event(matched_event, channel, audience):
+    if not can_recall_event(matched_event, channel, audience):
         raise MediaError(
             f"当前回合无权查看事件 {target_id} 的图片",
             code="forbidden",
@@ -1457,9 +1462,25 @@ def retry_trigger_failures(media_state: dict | None, fetcher) -> dict | None:
     }
 
 
-def require_trigger_media_delivered(media_state: dict | None) -> None:
-    """Raise MediaError if any Tier 1 (current trigger message) image failed to deliver."""
-    if not isinstance(media_state, dict) or not media_state.get("hasTriggerFailure"):
+def require_trigger_media_delivered(media_state: dict | None, event=None) -> None:
+    """Raise MediaError if the current trigger's images could not reach the model."""
+    if not isinstance(media_state, dict):
+        unavailable = [
+            dict(att, eventId=event.get("id")) for att in sanitize_event_attachments(event)
+        ]
+        if unavailable:
+            raise MediaError(
+                format_failure_message(
+                    unavailable,
+                    prefix="当前桥接未提供本回合图片",
+                    retry_hint="请更新桥接并重新领取回合。",
+                ),
+                code="path_no_vision",
+                retryable=False,
+                failed=unavailable,
+            )
+        return
+    if not media_state.get("hasTriggerFailure"):
         return
     tier1 = [f for f in media_state.get("failed", []) if f.get("tier") == 1]
     retryable = bool(media_state.get("triggerFailureRetryable"))
@@ -1492,22 +1513,21 @@ def has_unseen_images(media_state: dict | None) -> list[dict]:
     return found
 
 
-def has_recallable_images(media_state: dict | None, snapshot: dict | None = None) -> bool:
-    """Return True if the room/thread has visible images not currently inlined."""
+def has_recallable_images(media_state: dict | None, job: dict, snapshot: dict) -> bool:
+    """Return True if the turn can recall a visible image that is not inlined."""
     if isinstance(media_state, dict) and media_state.get("omitted"):
         return True
     if not isinstance(snapshot, dict):
         return False
+    channel, audience, _ = _scope_for_turn(job, snapshot)
     inlined_ids = {
         (str(s.get("eventId")), s.get("id"))
         for s in (media_state.get("slots", []) if isinstance(media_state, dict) else [])
         if isinstance(s, dict)
     }
-    for ev in snapshot.get("events", []):
-        if not isinstance(ev, dict) or ev.get("hidden"):
-            continue
-        ev_id = str(ev.get("id"))
-        for att_id in event_attachment_ids(ev):
-            if (ev_id, att_id) not in inlined_ids:
-                return True
-    return False
+    return any(
+        (str(ev.get("id")), att_id) not in inlined_ids
+        for ev in snapshot.get("events", [])
+        if can_recall_event(ev, channel, audience)
+        for att_id in event_attachment_ids(ev)
+    )

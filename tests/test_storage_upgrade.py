@@ -557,8 +557,11 @@ class SQLiteUpgradeTests(unittest.TestCase):
         # Construct a genuine v2 database: no avatar_id on users/agent_accounts, no v3 media tables.
         initial = self.connect()
         room = fixture()
+        room["game"]["cards"] = {"guide": {"id": "guide", "name": "旧向导", "npc": True}}
         with initial.transaction(True) as con:
             insert_room(con, room, room["invite"])
+            # The previous release cached no NPC identities in its hot summary.
+            con.execute("UPDATE rooms SET combat=json_remove(combat, '$.npcCards')")
             for table in (
                 "room_attachments",
                 "avatar_assets",
@@ -600,6 +603,9 @@ class SQLiteUpgradeTests(unittest.TestCase):
         # Normal open upgrades v2 -> v3 cleanly without bumping room revision.
         upgraded = self.connect()
         with upgraded.transaction() as con:
+            state = load_room(con, "room")
+            self.assertEqual(combat_state(state)["npcCards"]["guide"]["name"], "旧向导")
+            self.assertEqual(state["revision"], room["revision"])
             self.assertEqual(
                 con.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION
             )

@@ -578,7 +578,7 @@ def project(con, room, seat, since=None, with_events=True):
 
     runtime = getattr(con, "runtime", None)
     wake_health = agent_accounts.room_wake_health(con, room)
-    avatars = media.seat_avatars(con, room)
+    avatars = media.seat_avatars(con, room) if human(seat) else {}
     seatlist = []
     activities = None
     for member in room["seats"].values():
@@ -663,7 +663,7 @@ def project(con, room, seat, since=None, with_events=True):
         "controls": private_view(con, room, seat),
         "modules": list(room["modules"].values()) if can(seat, "modules") else [],
         "npcAliases": npc_aliases(room) if can_npc else [],
-        "npcIdentities": media.build_npc_identities(room) if can_npc else [],
+        "npcIdentities": media.build_npc_identities(room, seat) if can_npc else [],
         "audio": room["audio"],
         **cached_campaign_projection(
             con, room, seat,
@@ -672,6 +672,12 @@ def project(con, room, seat, since=None, with_events=True):
     }
     if human(seat):
         projected["desktopBackground"] = media.project_background(con, room, seat)
+    else:
+        # Portraits are UI assets, not conversational media. Only remove
+        # presentation fields, never similarly named player-authored data.
+        for item in (me_item, *seatlist, *projected["npcIdentities"], *projected["game"]["cards"]):
+            item.pop("avatar", None)
+            item.pop("avatarId", None)
     return projected
 
 
@@ -823,11 +829,8 @@ class Commands:
             (self.room["id"], event["revision"], encode(event)),
         ).fetchone()
         event["id"] = row["id"]
-        if resolved_avatar:
-            is_exposed = not (eff_portrayal == "npc" and audience is not None)
-            media.record_room_avatar_ref(
-                self.con, self.room["id"], resolved_avatar, exposed=is_exposed
-            )
+        if resolved_avatar and eff_portrayal != "npc":
+            media.record_room_avatar_ref(self.con, self.room["id"], resolved_avatar)
         return event
 
     def emit(self, text, audience=None):
@@ -906,25 +909,9 @@ class Commands:
             )
             portrayal = "npc" if proxy else "host" if host else "character"
             if proxy and avatar_id is _UNSET:
-                avatar_id = proxy.get("avatarId")
-                if not avatar_id and room.get("npcs"):
-                    matched = next(
-                        (
-                            entry
-                            for entry in room["npcs"].values()
-                            if (
-                                proxy.get("card")
-                                and entry.get("cardId") == proxy["card"]
-                            )
-                            or entry.get("name") == proxy["name"]
-                        ),
-                        None,
-                    )
-                    if matched:
-                        avatar_id = matched.get("avatarId")
-                        as_npc = as_npc or matched["id"]
-                if not as_npc and proxy.get("card"):
-                    as_npc = f"card:{proxy['card']}"
+                import media
+
+                avatar_id, as_npc = media.proxy_portrait(room, seat, game_state, as_npc)
         event = self.record(
             seat,
             channel,
@@ -1046,30 +1033,32 @@ class Commands:
                 import character_library
 
                 payload = character_library.prepare_import(con, room, s, d)
-            res = game.apply(room, s, op, payload, self.emit)
-            if op in (
-                "game.card_visibility",
-                "game.unit",
-                "game.unit_batch",
-                "game.spawn_template",
+            prior_npcs = {}
+            if op in ("game.card_delete", "game.review") or (
+                op == "game.change" and isinstance(d.get("change"), dict)
+                and d["change"].get("kind") == "card_delete"
             ):
+                prior_npcs = {
+                    cid: (card.get("avatarId"), game._hidden_card(old, card))
+                    for cid, card in old.get("cards", {}).items()
+                    if card.get("npc")
+                }
+            res = game.apply(room, s, op, payload, self.emit)
+            g = room.get("game", {})
+            removed = prior_npcs.keys() - g.get("cards", {}).keys() if prior_npcs else set()
+            if removed:
                 import media
 
-                media.sync_exposed_card_avatars(con, room)
-            elif op == "game.card_delete" and isinstance(res, dict) and res.get("deleted"):
+                # Direct, requested and bulk-approved deletion must have identical effects.
                 for entry in (room.get("npcs") or {}).values():
-                    if entry.get("cardId") == res["deleted"]:
-                        entry.pop("cardId", None)
-            elif (
-                op == "game.card_rename"
-                and isinstance(res, dict)
-                and res.get("card")
-                and res.get("name")
-            ):
-                for entry in (room.get("npcs") or {}).values():
-                    if entry.get("cardId") == res["card"]:
-                        entry["name"] = res["name"]
-            g = room.get("game", {})
+                    cid = entry.get("cardId")
+                    if cid in removed:
+                        entry.pop("cardId")
+                        entry["avatarId"] = None
+                        if prior_npcs[cid][1]:
+                            entry["requiresCards"] = True
+                for cid in removed:
+                    media.prune_orphan_avatar(con, prior_npcs[cid][0], current_room=room)
             after = (
                 g.get("mode"),
                 g.get("round"),
@@ -1197,48 +1186,13 @@ class Commands:
                 if ch == "ic" and game_state.get("mode") == "combat":
                     proxy = game_state.get("proxySpeaker")
                     allow(proxy and proxy["seat"] == s["id"], "无权以该单位发言")
-                    matched_proxy = False
-                    if raw_as_npc:
-                        proxy_card = proxy.get("card")
-                        if proxy_card and raw_as_npc in (
-                            f"card:{proxy_card}",
-                            proxy_card,
-                        ):
-                            matched_proxy = True
-                        else:
-                            entry = (room.get("npcs") or {}).get(raw_as_npc)
-                            if entry and (
-                                (proxy_card and entry.get("cardId") == proxy_card)
-                                or entry.get("name") == proxy["name"]
-                            ):
-                                matched_proxy = True
-                    elif raw_as == proxy["name"]:
-                        matched_proxy = True
-                    allow(matched_proxy, "无权以该单位发言")
+                    allow(raw_as_npc or raw_as == proxy["name"], "无权以该单位发言")
                     identity = proxy["name"]
                     portrayal = "npc"
-                    avatar_id = proxy.get("avatarId")
-                    if not avatar_id and room.get("npcs"):
-                        npc_entry = next(
-                            (
-                                entry
-                                for entry in room["npcs"].values()
-                                if (
-                                    proxy.get("card")
-                                    and entry.get("cardId") == proxy["card"]
-                                )
-                                or entry.get("name") == proxy["name"]
-                            ),
-                            None,
-                        )
-                        if npc_entry:
-                            avatar_id = npc_entry.get("avatarId")
-                            as_npc = npc_entry["id"]
-                    if not as_npc and proxy.get("card"):
-                        as_npc = f"card:{proxy['card']}"
+                    avatar_id, as_npc = media.proxy_portrait(room, s, game_state, raw_as_npc)
                 else:
                     allow(can(s, "npc") or can(s, "combat"), "无权以该单位发言")
-                    identities = media.build_npc_identities(room)
+                    identities = media.build_npc_identities(room, s)
                     matched = None
                     if raw_as_npc:
                         matched = next(
@@ -1529,6 +1483,7 @@ class Commands:
                     existing = {"id": nid, "avatarId": None}
                 name = string(d.get("name", existing.get("name")), "NPC 名称", 80)
                 card_id = d.get("cardId", existing.get("cardId"))
+                media.require_card_management(s, existing, card_id)
                 npc_cards = combat_state(room).get("npcCards") or {}
                 if card_id is not None and card_id != "":
                     if not isinstance(card_id, str) or card_id not in npc_cards:
@@ -1543,21 +1498,24 @@ class Commands:
                 entry = {
                     "id": nid,
                     "name": name,
-                    "avatarId": existing.get("avatarId"),
+                    "avatarId": None if card_id or existing.get("cardId") else existing.get("avatarId"),
                 }
                 if card_id:
                     entry["cardId"] = card_id
-                    if not entry["avatarId"] and npc_cards[card_id].get("avatarId"):
-                        entry["avatarId"] = npc_cards[card_id]["avatarId"]
+                elif existing.get("requiresCards"):
+                    entry["requiresCards"] = True
                 if module_id:
                     entry["moduleId"] = module_id
                 npcs[nid] = entry
+                if existing.get("avatarId") and not entry["avatarId"]:
+                    media.prune_orphan_avatar(con, existing["avatarId"], current_room=room)
                 card_info = npc_cards.get(card_id) if card_id else None
                 return {"id": nid, "npc": media.public_npc(entry, card_info=card_info)}
             if op == "npc.delete":
                 nid = d.get("id")
                 if not isinstance(nid, str) or nid not in npcs:
                     raise LookupError("NPC 身份不存在")
+                media.require_card_management(s, npcs[nid])
                 removed = npcs.pop(nid)
                 media.prune_orphan_avatar(
                     con, removed.get("avatarId"), current_room=room
@@ -1704,6 +1662,10 @@ class Commands:
             if runtime := getattr(con, "runtime", None):
                 runtime.clear_seat(r["id"], sid)
         r["seats"].pop(sid, None)
+        if subject.get("avatarId"):
+            import media
+
+            media.prune_orphan_avatar(con, subject["avatarId"], current_room=r)
         last_event = None
         for thread in r.get("threads", {}).values():
             if sid in thread.get("members", []):

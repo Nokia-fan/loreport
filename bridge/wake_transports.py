@@ -926,6 +926,23 @@ def _prompt(turn, *, omit_trigger=False, public_only=False, detail=False):
             container[key] = safe
             remaining -= size
 
+    media_summary = media.public_delivery_summary(media_state, include_paths=False)
+    if media_summary is not None:
+        omitted = media_summary["omitted"]
+        # The pixel-to-slot map stays present even in a room with a long image archive.
+        media_summary["omitted"] = []
+        include(prompt["context"], "media", media_summary)
+        if projected_media := prompt["context"].get("media"):
+            recent_omitted = sorted(
+                omitted,
+                key=lambda item: (
+                    item.get("eventId") if type(item.get("eventId")) is int else 0,
+                    -item.get("ord", 0),
+                ),
+                reverse=True,
+            )[:32]
+            include(projected_media, "omitted", recent_omitted)
+
     try:
         background = turn_context.background(
             context,
@@ -987,9 +1004,6 @@ def _prompt(turn, *, omit_trigger=False, public_only=False, detail=False):
             if len(recent) == max_events:
                 break
     include(view, "events", list(reversed(recent)))
-    media_summary = media.public_delivery_summary(media_state, include_paths=False)
-    if media_summary is not None:
-        include(prompt["context"], "media", media_summary)
     shared = context.get("shared_persona", {})
     known_public = []
     for entry in shared.get("public_memories", [])[-20:]:
@@ -1761,7 +1775,7 @@ def _codex(config, turn, cancel):
                 turn,
                 context=dict(turn.get("context", {}), _media=media_state),
             )
-    media.require_trigger_media_delivered(media_state)
+    media.require_trigger_media_delivered(media_state, turn["job"].get("event"))
     inline_slots = []
     if isinstance(media_state, dict):
         for slot in media_state.get("slots", []):
@@ -1787,7 +1801,7 @@ def _codex(config, turn, cancel):
     projected = json.loads(prompt)
     image_fetcher = None
     if callable(read_image_cb) and media.has_recallable_images(
-        media_state, turn.get("context", {}).get("snapshot")
+        media_state, turn["job"], turn.get("context", {}).get("snapshot")
     ):
         def image_fetcher(event_id, att_id):
             recalled = read_image_cb(turn, event_id, att_id)

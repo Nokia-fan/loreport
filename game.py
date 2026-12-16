@@ -73,14 +73,10 @@ def hot_summary(state):
             }
         if proxy and unit["id"] == proxy.get("unit") and not unit.get("hidden"):
             card_id = unit.get("card")
-            npc_card = cards.get(card_id) if card_id else None
             proxy_speaker = {
                 "seat": proxy.get("seat"),
                 "name": unit["name"],
                 "card": card_id,
-                "avatarId": (npc_card.get("avatarId") or None)
-                if isinstance(npc_card, dict) and npc_card.get("npc")
-                else None,
             }
     character_names = {}
     npc_cards = {}
@@ -90,6 +86,7 @@ def hot_summary(state):
                 "name": card["name"],
                 "avatarId": card.get("avatarId") or None,
                 "public": bool(card.get("public", False)),
+                "hidden": _hidden_card(state, card),
             }
         elif card.get("seat") is not None:
             character_names.setdefault(card["seat"], card["name"])
@@ -116,6 +113,11 @@ def _gm(seat, permission=None):
             or "*" in seat.get("permissions", [])
         )
     )
+
+
+def can_manage_cards(seat):
+    """Use the same permission for hidden cards and their portraits, including legacy seats."""
+    return _gm(seat, "cards")
 
 
 def _require_gm(seat, permission):
@@ -814,7 +816,7 @@ def _unit(game, uid):
 def _linked_units(game, card):
     return [
         u
-        for u in game["initiative"]
+        for u in game.get("initiative", [])
         if u["id"] == card["id"] or u.get("card") == card["id"]
     ]
 
@@ -2356,7 +2358,7 @@ def project(room, seat):
     g = _state(room)
     sid = seat["id"]
     combat_gm = _gm(seat, "combat")
-    cards_gm = _gm(seat, "cards")
+    cards_gm = can_manage_cards(seat)
     units = [copy.deepcopy(u) for u in g["initiative"] if not u["hidden"] or combat_gm]
     visible_ids = {u["id"] for u in units}
     cards = []

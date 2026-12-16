@@ -575,11 +575,12 @@ class Worker:
                     and self.access_revision != revision
                 ):
                     self.reset_exchange()
-                cursor = client.load_json(memory.root / "sync.json", {}).get("cursor")
+                cursor = memory.sync_cursor()
                 memory_root = memory.root
                 prior_events = memory._load_snapshot().get("events", [])
                 lease = self.server.lease
                 epoch = self.poll_epoch
+                known_jobs = set(self._last_jobs or ())
                 has_local_work = _has_local_work(adapter)
                 wait = (
                     LONG_POLL_WAIT
@@ -671,7 +672,13 @@ class Worker:
                 return ("backoff", None)
         elapsed = time.monotonic() - started
         prefetched_media = None
-        if isinstance(state, dict) and state.get("jobs"):
+        cur_jobs = _jobs_signature(state.get("jobs")) if isinstance(state, dict) else ()
+        incoming_access = state.get("view", {}).get("accessRevision") if cur_jobs else None
+        if cur_jobs and (
+            has_local_work
+            or not known_jobs.issuperset(cur_jobs)
+            or (type(incoming_access) is int and incoming_access != revision)
+        ):
             with contextlib.suppress(client.BridgeError, OSError, ValueError):
                 prefetched_media = media.prefetch_state_media(
                     self.server,
@@ -693,7 +700,6 @@ class Worker:
             prev_receipts = dict(adapter.receipts)
             prev_pending = set(adapter.pending_replies)
             prev_jobs = self._last_jobs
-            cur_jobs = _jobs_signature(state.get("jobs"))
             try:
                 synced_access = state.get("view", {}).get("accessRevision")
                 if (
@@ -1634,9 +1640,10 @@ def ipc_connection(exchange, name, args, *, reply_timeout=90):
         with connection.Client(
             address, family=family, authkey=bytes.fromhex(secret)
         ) as endpoint:
-            endpoint.send_bytes(
-                json.dumps({"name": name, "args": args}).encode("utf-8")
-            )
+            request = {"name": name, "args": args}
+            if name == "next_turn" and descriptor.get("media") == 1:
+                request["media"] = 1
+            endpoint.send_bytes(json.dumps(request).encode("utf-8"))
             if not endpoint.poll(reply_timeout):
                 raise ExchangeDeadline(
                     "The local Agent bridge did not respond in time."
@@ -1675,15 +1682,46 @@ def exchange_tool(exchange, name, args):
     return turn_context.project(result, args)
 
 
+def _legacy_turn(answer):
+    """An older MCP process drops attachment metadata when projecting a new worker's turn."""
+    if not isinstance(answer, dict) or "job" not in answer:
+        return answer
+
+    def adapt(event):
+        if not media.event_has_attachments(event):
+            return event
+        notice = "【含图片，旧客户端未接收图像。请升级桥接及配套客户端后重试，勿猜测图中内容。】"
+        return dict(event, text=notice + event.get("text", ""))
+
+    job = answer["job"]
+    event = adapt(job.get("event"))
+    if event is not job.get("event"):
+        job = dict(job, event=event, text=event["text"])
+    context = answer.get("context", {})
+    snapshot = context.get("snapshot", {})
+    if snapshot.get("events"):
+        events = [adapt(item) for item in snapshot["events"]]
+        context = dict(context, snapshot=dict(snapshot, events=events))
+    return dict(answer, job=job, context=context)
+
+
 def handle_call(peer, tool, sent=None):
     with peer:
         try:
             if not peer.poll(5):
                 return
             payload = json.loads(peer.recv_bytes(client.MAX_FILE))
-            if not isinstance(payload, dict) or set(payload) != {"name", "args"}:
+            if not isinstance(payload, dict):
                 raise ValueError("invalid local exchange request")
-            result = {"answer": tool(payload["name"], payload["args"])}
+            capable = payload.get("name") == "next_turn" and payload.get("media") == 1
+            if capable:
+                del payload["media"]
+            if set(payload) != {"name", "args"}:
+                raise ValueError("invalid local exchange request")
+            answer = tool(payload["name"], payload["args"])
+            if payload["name"] == "next_turn" and not capable:
+                answer = _legacy_turn(answer)
+            result = {"answer": answer}
         except ExchangeDeadline as exc:
             result = {"error": str(exc), "retryable": True}
         except (
@@ -1763,7 +1801,7 @@ def listen(exchange, tool, stack, *, sent=None):
     closed = threading.Event()
     with listener:
         client.atomic_json(
-            exchange / ROUTE, {"version": 1, "address": address, "key": key.hex()}
+            exchange / ROUTE, {"version": 1, "address": address, "key": key.hex(), "media": 1}
         )
         threading.Thread(
             target=accept_calls, args=(listener, tool, closed, sent), daemon=True
