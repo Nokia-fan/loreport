@@ -102,6 +102,50 @@ def add_stat(editor, key, value):
     editor.get_by_test_id("vault-add-stat-btn").click()
 
 
+def check_editor_wheel(page):
+    editor = open_editor(page)
+    name = editor.get_by_test_id("vault-name-input")
+    notes = editor.locator("summary").last
+    value = editor.get_by_test_id("vault-add-stat-val")
+    name.fill("滚轮回归")
+    editor.get_by_test_id("vault-ruleset-select").select_option("dnd")
+    editor.get_by_test_id("vault-add-stat-key").fill("智力")
+    value.fill("20")
+
+    def wheel_over(target, delta):
+        # Playwright's hover() could scroll a target into view and mask a broken wheel.
+        expect(target).to_be_in_viewport(ratio=0.95)
+        box = target.bounding_box()
+        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        page.mouse.wheel(0, delta)
+
+    expect(notes).not_to_be_in_viewport()
+    wheel_over(editor.get_by_test_id("vault-template-btn"), 1500)
+    expect(notes).to_be_in_viewport(ratio=0.95)
+    expect(name).not_to_be_in_viewport()
+    expect(editor.get_by_role("button", name="关闭编辑器")).to_be_in_viewport()
+    expect(editor.get_by_test_id("vault-save-draft-btn")).to_be_in_viewport()
+    wheel_over(notes, -1500)
+    expect(name).to_be_in_viewport(ratio=0.95)
+
+    expect(value).to_be_focused()
+    wheel_over(value, 1500)
+    expect(notes).to_be_in_viewport(ratio=0.95)
+    expect(value).to_have_value("20")
+    expect(value).to_be_focused()
+    editor.get_by_test_id("vault-add-stat-btn").click()
+    stat = editor.get_by_role("spinbutton", name="智力 数值")
+    stat.focus()
+    wheel_over(stat, -1500)
+    expect(name).to_be_in_viewport(ratio=0.95)
+    expect(stat).to_have_value("20")
+    expect(stat).to_be_focused()
+    stat.press("ArrowDown")
+    expect(stat).to_have_value("19")
+    page.once("dialog", lambda dialog: dialog.accept())
+    editor.get_by_role("button", name="取消", exact=True).click()
+    expect(editor).to_be_hidden()
+
 
 def check_editor_operations(page, base):
     editor = open_editor(page)
@@ -285,6 +329,8 @@ def main():
                 page = context.new_page()
                 register_classic(page, base, "editor_" + (prefix.rstrip("/") or "classic"))
                 open_cards(page, base, prefix)
+                check_editor_wheel(page)
+                print(f"{prefix or 'Classic'}: editor wheel and focused numbers passed", flush=True)
                 check_history_and_account(page, base, prefix)
                 print(f"{prefix or 'Classic'}: history and account isolation passed", flush=True)
                 if not prefix:

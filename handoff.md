@@ -2,7 +2,13 @@
 
 **接手位置**　当前位于仓库根目录。这是一个多人联机跑团工作台，人类和 AI 都能担任 KP 或 PL。Python 服务管理房间、骰点与持久化数据，浏览器呈现当前席位获准看到的内容，AI 通过独立的本地 Harness 接入。
 
-## 当前交接点 · 2026-12-16（PR #14 提前车卡与个人角色卡库）
+## 当前交接点 · 2026-12-16（个人角色卡编辑器滚轮修复）
+
+- **复现**　经典版、V2 和 V3 均可复现。进入 `#cards` 新建角色卡，在 D&D 规则下填写一个尚未添加的数值。Chrome 中向下滚动后，底部「个人车卡草稿笔记」仍然不可见。聚焦数字框再滚轮还会改变数值。
+- **修复**　`web/character-vault-ui.js` 把滚动交给独立的 `.vault-dialog-body`，保留内部 `fieldset` 在保存、解析时整体禁用输入的能力。`web/character-vault.css` 限制滚动传递，隐藏编辑器数字框的 Chromium 微调按钮，保留输入焦点和键盘方向键调值。带入对话框仍使用原来的内容结构。
+- **验证**　`tests/vault_editor_browser.py` 用 `page.mouse.wheel` 先复现底部内容不可见，再验证滚轮上下移动、数字框焦点、属性值和方向键。用 `py -3.11 -B -W default tests/<脚本>.py` 逐一运行 `vault_editor_browser`、`personal_cards_browser`、`browser_acceptance`、`v2_browser_acceptance`、`v3_browser_acceptance`，5 组通过，0 跳过。临时站点的既有长卡另测 320×590、390×844、1366×768、1707×932 四档视口，三版共 12 组通过，0 跳过。V3 复现视口滚动位移从 0 变为 279 像素，输入的 20 保持不变。通过 `node --input-type=module --check < web/character-vault-ui.js`、`ruff check tests/vault_editor_browser.py`、`git diff --check`。
+
+## 上一交接点 · 2026-12-16（PR #14 提前车卡与个人角色卡库）
 
 [PR #14](https://github.com/hedanbaomi/loreport/pull/14) 对应 [#13](https://github.com/hedanbaomi/loreport/issues/13)。基于 `985c7a7`，审查起点为 `b9da793`。三版大厅的「我的角色卡」共用 `#cards` 入口，可以在加入战役前保存草稿。带入操作创建战役独立副本，详见 [使用说明](README.md) 和 [预检与确认](docs/frontend-api.md#从个人卡库带入)。
 

@@ -730,7 +730,7 @@ export function mountPersonalCards(
 
     function setOperation(next) {
       operation = next;
-      body.disabled = saveDraftBtn.disabled = saveReadyBtn.disabled = Boolean(next);
+      fields.disabled = saveDraftBtn.disabled = saveReadyBtn.disabled = Boolean(next);
       cancelBtn.disabled = closeBtn.disabled = next === "save";
       syncEditorStatus();
     }
@@ -745,7 +745,7 @@ export function mountPersonalCards(
       if (canLeave()) dialog.close();
     }
 
-    function validateEditorInputs(container = body, ignoredInput = null) {
+    function validateEditorInputs(container = fields, ignoredInput = null) {
       const invalid = [...container.querySelectorAll(".vault-core-num-input:invalid, .vault-archive-key-input:invalid")]
         .find((input) => input !== ignoredInput);
       if (!invalid) return true;
@@ -1657,9 +1657,9 @@ export function mountPersonalCards(
       }
     }
 
-    const body = dom(
+    const fields = dom(
       "fieldset",
-      { class: "vault-dialog-body vault-editor-fields", "aria-label": "角色卡编辑内容" },
+      { class: "vault-editor-fields", "aria-label": "角色卡编辑内容" },
       errorWrap,
       dom(
         "section",
@@ -1724,7 +1724,8 @@ export function mountPersonalCards(
         dom("div", { class: "vault-dialog-title-wrap" }, headingEl, dirtyTag),
         closeBtn,
       ),
-      body,
+      // A flex-sized fieldset can clip its contents without scrolling in Chromium.
+      dom("div", { class: "vault-dialog-body" }, fields),
       dom(
         "div",
         { class: "vault-dialog-footer" },
