@@ -239,7 +239,48 @@ def _source(directory, key):
     return source
 
 
-def pending_turns(directory, *, require_live=False, key=None, skip=()):
+def _library_current(directory, source):
+    """An active file can outlive its server-side job between heartbeats."""
+    snapshot = source.get("context", {}).get("snapshot") or {}
+    job = source["job"]
+    results = [
+        row["result"] for row in job.get("action_receipts", [])
+        if isinstance(row, dict) and row.get("op") == "library.query" and "result" in row
+    ]
+    if "library" not in snapshot:
+        return not results
+    try:
+        from bridge import wake_transports
+
+        library = wake_transports._library(snapshot, job["channel"])
+        if (
+            not library or job["seat"] != snapshot["me"]["id"]
+            or not all(wake_transports._library_result(r, snapshot, library) for r in results)
+        ):
+            return False
+        # Only the local bridge supplies the site and proof, never the tool caller.
+        manifest = client.load_json(directory / "active.json", {}, limit=65536)
+        validation = manifest["libraryValidation"]
+        fields = {
+            "room": snapshot["id"],
+            "seat": snapshot["me"]["id"],
+            "job": job["id"],
+            "version": snapshot["library"]["version"],
+            "accessRevision": snapshot["accessRevision"],
+            "proof": validation["proofs"][job["id"]],
+        }
+        site = validation["site"]
+        client.Server.validate_url(site)
+        reply = client.request_json(
+            site + "/api/bridge/library-current", fields, timeout=3, limit=1024
+        )
+        return reply.get("current") is True
+    except (client.BridgeError, KeyError, TypeError, ValueError, OSError):
+        return False
+
+
+def _local_pending(directory, *, require_live=False, key=None, skip=()):
+    """Local bookkeeping only. Use pending_turns before disclosing any content."""
     for pending in active(directory, require_live=require_live):
         if (key is not None and pending != key) or pending in skip:
             continue
@@ -261,6 +302,19 @@ def pending_turns(directory, *, require_live=False, key=None, skip=()):
             "job": value["job"],
             "context": value.get("context", {}),
         }
+
+
+def pending_turns(directory, *, require_live=False, key=None, skip=()):
+    for turn in _local_pending(directory, require_live=require_live, key=key, skip=skip):
+        if not _library_current(directory, turn):
+            continue
+        if "library" in (turn["context"].get("snapshot") or {}):
+            # The worker may have changed assignments during the round trip.
+            if turn["key"] not in active(directory, require_live=require_live):
+                continue
+            if (directory / (turn["key"] + ".response.json")).exists():
+                continue
+        yield turn
 
 
 def eligible_wake(turn):
@@ -447,6 +501,8 @@ def tool(directory, name, args, *, require_live=False):
             raise ValueError("continue must be a boolean")
         result["continue"] = args["continue"]
     source = _source(directory, key)
+    if not _library_current(directory, source):
+        raise ValueError("library turn no longer current")
     try:
         persona.check_reply(
             args, [source.get("context", {}).get("master_card", {}).get("text")]

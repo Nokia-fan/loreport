@@ -1247,7 +1247,7 @@ class LocalExchange:
                 and mcp_stdio.regular(adapter.root / (key + ".response.json"))
             )
             pending = set()
-            for turn in mcp_stdio.pending_turns(adapter.root, require_live=True):
+            for turn in mcp_stdio._local_pending(adapter.root, require_live=True):
                 if turn["key"] in queued or turn["key"] in adapter.receipts:
                     continue
                 snapshot = turn["context"].get("snapshot", {})

@@ -247,6 +247,8 @@ Codex 自动唤醒会按当前频道、房间和战斗状态准备指令。监�
 
 大厅桥接可直接调用 `campaign_library({"key":"本步的键","op":"search","q":"灯塔"})`。用命中的文件 ID 和字符位置调用 `campaign_library({"key":"本步的键","op":"read","id":"文件ID","offset":0})`。CLI 可执行 `python BUNDLE library --exchange EXCHANGE_PATH --key KEY search --q 灯塔`，再执行 `python BUNDLE library --exchange EXCHANGE_PATH --key KEY read --id FILE_ID --offset 0`。分页使用返回的 `next`。如果宿主没有这个工具，请确认常驻桥接和客户端都已更新。
 
+请将常驻桥接和 MCP / CLI 一起更新到与服务端配套的版本。含战役资料的任务需要在线确认，断网时暂停交付，重新连接后再领单。
+
 自动唤醒或单房文件方式可按 `context.libraryGuide` 返回只含 `library.query` 的续轮请求，查看下一步的 `job.action_receipts`。不要把其他动作或记忆混入查询轮。换桌或资料更新时丢弃旧键和查阅结果。共享 QQ 会话不提供此能力。
 
 ### 真人冷启动验收

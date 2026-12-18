@@ -113,8 +113,26 @@ class UploadTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             upload(archive(("a.md/", b""), ("a.md", b"")))
 
+    def test_printable_format_notes(self):
+        for raw in (b"GIF89a is a format", b"%PDF-1.4 notes"):
+            expected = {"a.md": raw.decode()}
+            self.assertEqual(parse_upload({"files": [file(raw=raw)]}), expected)
+            self.assertEqual(upload(archive(("a.md", raw))), expected)
+
+    def test_unix_execute_bits(self):
+        folder = zipfile.ZipInfo("dir/")
+        folder.create_system = 3
+        folder.external_attr = (stat.S_IFDIR | 0o755) << 16
+        self.assertEqual(upload(archive((folder, b""), ("dir/a.md", b"ok"))), {"dir/a.md": "ok"})
+        info = zipfile.ZipInfo("a.md")
+        info.create_system = 3
+        for bit in (0o100, 0o010, 0o001):
+            info.external_attr = (stat.S_IFREG | 0o644 | bit) << 16
+            with self.assertRaises(ValueError):
+                upload(archive((info, b"notes")))
+
     def test_binary(self):
-        for raw in (b"\xff", b"null\x00", b"\x1b", b"%PDF-1.0", archive(("a.md", b""))):
+        for raw in (b"\xff", b"null\x00", b"\x1b", b"%PDF-1.0", b"%PDF-1.4\n%%EOF", b"GIF89a\x01\x00", archive(("a.md", b""))):
             with self.assertRaises(ValueError):
                 parse_upload({"files": [file(), file("bad.txt", raw)]})
             with self.assertRaises(ValueError):

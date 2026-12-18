@@ -2,7 +2,13 @@
 
 **接手位置**　当前位于仓库根目录。这是一个多人联机跑团工作台，人类和 AI 都能担任 KP 或 PL。Python 服务管理房间、骰点与持久化数据，浏览器呈现当前席位获准看到的内容，AI 通过独立的本地 Harness 接入。
 
-## 当前交接点 · 2026-12-18（战役资料库）
+## 当前交接点 · 2026-12-18（战役资料库审查修复）
+
+- **上传**　`server.py`、`campaign_library.py` 在解析资料请求前核验会话和本团权限，提交时复核。`library_ingest.py` 拒收 Unix ZIP 中带执行位的文件，保留正常目录，修正 GIF、PDF 格式说明文字误判。文件夹接口只能校验浏览器提供的相对路径和字节。
+- **主持查阅**　`bridge/client.py`、`bridge/dsh.py` 和 `bridge/wake_transports.py` 在裁剪动作和回退为普通发言之前识别查询轮。`integrations/mcp_stdio.py` 交付含资料的缓存任务前向原站点核实租约、席位、权限版本、任务及资料版本。`bridge/portable.py` 的本地工作统计保持离线。独立复审发现单房间桥接在其他席位改权后仍复用旧快照，已复现并修正交换键。服务端、常驻桥接和 MCP / CLI 需配套升级，详见[桥接说明](bridge/README.md#战役资料库)。本次只合并仓库，未部署。
+- **回归**　`PYTHONUTF8=1 py -3.11 -B -W default -m unittest discover -s tests -k library_ -k test_campaign_library. -k test_helper -k test_bridge. -k test_bridge_live. -k test_agent_download. -k test_storage_upgrade. -k test_dsh. -k test_wake_transports. -k test_turn_context. -k test_mcp. -k test_portable_bridge. -k test_agent_accounts. -k test_p2_consolidation. -v` 通过 219 项，因 Windows 无符号链接权限跳过 1 项。补入改权场景后，用 `git archive` 导出暂存树，将 `BYOH_PREVIOUS_SOURCE` 指向 `4ae74a9` 的独立归档，运行 `py -3.11 -B -W default -m unittest discover -s tests -k library_ -k test_campaign_library. -k test_helper -k test_previous_release. -k test_agent_download. -k test_mcp. -v`，62 项全过。归档内运行 `py -3.11 -B tests/library_browser.py`，经典 1280、V2 390、V3 360 三种 Chrome 视口全过。Ruff、`git diff --check`、`codegraph sync` 通过。未使用外部模型或正式数据库。
+
+## 上一交接点 · 2026-12-18（战役资料库）
 
 - **工作区**　在 `codex/scoped-helper-agent` 的 `2e5686c` 基础上开发，本轮将资料库与辅助 Agent 的两处修复一并提交到功能分支供审查。原有部署记录和 HTTPS 测试改动另留本地，未部署或打开正式数据库。入口和容量见[使用说明](README.md#战役资料库)，管理接口见[前端合约](docs/frontend-api.md#library)，主持查阅见[桥接说明](bridge/README.md#战役资料库)。发布时先备份，SQLite v4 → v5 自动迁移后旧程序需恢复旧库。已有 AI 需更新常驻桥接及配套客户端。
 - **实现与复核**　`library_ingest.py` 校验文件和 ZIP，仅内存解码。`campaign_library.py`、`storage.py`、`server.py` 与 `room.py` 按房间、席位、文件、任务及版本授权，`web/library.js`、`web/library.css` 共用三版界面。独立审查覆盖上传、迁移和桥接。按复核修正中文跳读、空闲与冻结时的摘录、查询夹带动作及资料更新导致的任务失效。`scheduler.py` 为尚未执行操作的主持任务换发 ID，已有动作时拒绝本次修改以防重放。未改旧模组存储，不把新资料库权限附加给个人辅助凭证。

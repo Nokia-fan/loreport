@@ -151,6 +151,79 @@ class LiveBridgeTests(unittest.TestCase):
         with self.assertRaises(HTTPFailure):
             fetch(current["view"], job["id"])
 
+    def test_cached_library_turn_is_checked_before_the_next_sync(self):
+        route, version, fid = self.library_fixture()
+        self.browser.api(route + "/update", {
+            "id": fid, "version": version, "current": False, "pinned": True,
+            "kind": "chapter", "summary": "灯塔",
+        })
+        self.human("chat.send", {"channel": "ic", "text": "问路", "mentions": [self.seat]})
+        adapter = FileAdapter(self.root / "exchange")
+        process_once(self.server, self.memory, adapter, self.owner["id"], self.policy)
+        turn = mcp_stdio.tool(adapter.root, "next_turn", {})
+        key = turn["key"]
+        library = turn["context"]["snapshot"]["library"]
+        self.assertEqual(len(library["excerpts"][0]["text"]), 512)
+        self.assertTrue(mcp_stdio.next_wake(adapter.root, key=key))
+        manifest = client.load_json(adapter.root / "active.json")
+        job = turn["job"]["id"]
+        proof = manifest["libraryValidation"]["proofs"][job]
+        self.assertNotIn(proof, json.dumps(turn))
+        self.assertNotIn(self.server.lease, json.dumps(manifest))
+        with patch.object(client, "request_json", side_effect=client.TransportError("offline")):
+            self.assertIsNone(mcp_stdio.next_wake(adapter.root, key=key))
+        changed = dict(manifest, libraryValidation={"site": self.server.base, "proofs": {job: "0" * 64}})
+        atomic_json(adapter.root / "active.json", changed)
+        self.assertEqual(mcp_stdio.tool(adapter.root, "next_turn", {}), {"waiting": True})
+        atomic_json(adapter.root / "active.json", manifest)
+        self.assertTrue(mcp_stdio.next_wake(adapter.root, key=key))
+        self.browser.api(route + "/delete", {"id": fid, "version": library["version"]})
+        # No new process_once: even the still-live local exchange must not serve this.
+        self.assertEqual(mcp_stdio.tool(adapter.root, "next_turn", {"key": key}), {"waiting": True})
+        self.assertIsNone(mcp_stdio.next_wake(adapter.root, key=key))
+        with self.assertRaises(ValueError):
+            mcp_stdio.tool(adapter.root, "reply", {"key": key, "text": "旧版本"})
+        self.assertFalse((adapter.root / (key + ".response.json")).exists())
+
+    def test_library_turn_refreshes_after_another_seat_changes_access(self):
+        self.library_fixture()
+        other = self.human("seat.add", {"name": "同行", "persona": "导游"})["seat"]
+        self.wake()
+        adapter = FileAdapter(self.root / "exchange")
+
+        def sync():
+            process_once(self.server, self.memory, adapter, self.owner["id"], self.policy)
+            return mcp_stdio.tool(adapter.root, "next_turn", {})
+
+        initial = sync()
+        self.human("seat.update", {"seat": other, "role": "assistant", "permissions": ["modules"]})
+        self.assertEqual(mcp_stdio.tool(adapter.root, "next_turn", {}), {"waiting": True})
+        refreshed = sync()
+        self.assertEqual(refreshed["job"]["id"], initial["job"]["id"])
+        self.assertNotEqual(refreshed["key"], initial["key"])
+        self.assertEqual(mcp_stdio.tool(adapter.root, "next_turn", {"key": initial["key"]}), {"waiting": True})
+
+    def test_library_cached_query_rejects_revoked_lease(self):
+        self.library_fixture()
+        self.wake()
+        adapter = FileAdapter(self.root / "exchange")
+
+        def sync():
+            process_once(self.server, self.memory, adapter, self.owner["id"], self.policy)
+
+        sync()
+        initial = mcp_stdio.tool(adapter.root, "next_turn", {})
+        mcp_stdio.tool(adapter.root, "reply", {
+            "key": initial["key"], "text": "查阅", "continue": True,
+            "intents": [{"op": "library.query", "data": {"op": "search", "q": "约定灯号"}}],
+        })
+        sync()
+        sync()
+        turn = mcp_stdio.tool(adapter.root, "next_turn", {})
+        self.assertIn("蓝绿红", json.dumps(turn["job"]["action_receipts"], ensure_ascii=False))
+        self.server.connect(self.credential, self.memory.manifest())
+        self.assertEqual(mcp_stdio.tool(adapter.root, "next_turn", {}), {"waiting": True})
+
     def test_library_loopback_model_search_read_reply_is_private(self):
         _, _, fid = self.library_fixture()
         self.wake()

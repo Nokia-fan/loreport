@@ -1702,8 +1702,12 @@ def _read_reply(stdout, result_path):
     try:
         response = json.loads(candidate)
     except ValueError:
-        response = {"text": candidate}
+        response = None
     if not isinstance(response, dict):
+        try:
+            client._reject_unparsed_lookup(candidate)
+        except client.BridgeError as exc:
+            raise WakeTransportError(str(exc)) from exc
         response = {"text": candidate}
     if not isinstance(response.get("text"), str) or not response["text"].strip():
         raise WakeTransportError("Codex CLI 产生了空白或无效的游戏回复。")
@@ -1718,6 +1722,19 @@ def _read_reply(stdout, result_path):
 
 def _scope_reply(response, prompt):
     from . import client
+
+    try:
+        lookup = client._library_reply(response)
+    except client.BridgeError as exc:
+        raise WakeTransportError(str(exc)) from exc
+    if lookup:
+        if not prompt["context"]["snapshot"].get("library"):
+            raise WakeTransportError("本回合不可查阅战役资料库。")
+        lookup["intents"] = [
+            _fields(intent, ("op", "data"))
+            for intent in lookup["intents"] if intent["op"] == "library.query"
+        ]
+        return lookup
 
     response = {k: v for k, v in response.items() if v is not None}
     text = response.get("text", "")
@@ -1743,8 +1760,7 @@ def _scope_reply(response, prompt):
     if "continue" in response and type(response["continue"]) is not bool:
         response.pop("continue", None)
     private = prompt["job"]["channel"].startswith("dm/")
-    library = prompt["context"]["snapshot"].get("library")
-    if private and not library:
+    if private:
         response.pop("intents", None)
     else:
         intents = response.get("intents")
@@ -1753,10 +1769,7 @@ def _scope_reply(response, prompt):
                 _fields(intent, ("op", "data"))
                 for intent in intents
                 if isinstance(intent, dict)
-                and (
-                    (not private and _game_intent(intent.get("op")))
-                    or (library and intent.get("op") == "library.query")
-                )
+                and _game_intent(intent.get("op"))
                 and isinstance(intent.get("data"), dict)
             ][:20]
         elif "intents" in response:

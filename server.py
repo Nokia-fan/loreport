@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import base64
 import hashlib
+import hmac
 import html
 import io
 import ipaddress
@@ -398,6 +399,9 @@ class App:
         ).fetchone()
         if not row:
             raise LoginNeeded()
+        return self._key_target(con, row)
+
+    def _key_target(self, con, row):
         room = load_room(con, row["room"])
         seat = room["seats"][row["seat"]]
         if not active_user(con, seat["owner"]) or not active_user(con, seat["admin"]):
@@ -409,6 +413,32 @@ class App:
             raise LoginNeeded()
         admin.require_room_open(con, room["id"])
         return room, seat
+
+    @staticmethod
+    def library_proof(lease_hash, room, seat, job, version, access):
+        # A verifier can only ask whether this exact cached turn is still current.
+        scope = encode(["library-current-v1", room, seat, job, version, access])
+        return hmac.digest(lease_hash.encode(), scope.encode(), "sha256").hex()
+
+    def library_current(self, con, data):
+        if not all(isinstance(data.get(k), str) and 0 < len(data[k]) <= 100
+                   for k in ("room", "seat", "job", "version", "proof")):
+            return False
+        access = data.get("accessRevision")
+        if type(access) is not int or not re.fullmatch("[0-9a-f]{64}", data["proof"]):
+            return False
+        for row in con.execute(
+            """SELECT key,room,seat,type FROM keys WHERE room=? AND seat=?
+               AND type IN ('lease','agent_lease') AND expires>?""",
+            (data["room"], data["seat"], time.time()),
+        ):
+            proof = self.library_proof(row["key"], row["room"], row["seat"], data["job"],
+                                       data["version"], access)
+            if hmac.compare_digest(proof, data["proof"]):
+                state, seat = self._key_target(con, row)
+                campaign_library.check_turn(self, con, state, seat, data["job"], access, data["version"])
+                return True
+        return False
 
     def jobs(self, con, state, seat, *, media_capable=True):
         result = []
@@ -1138,18 +1168,20 @@ class Handler:
                 file.read_bytes(),
                 mimetypes.guess_type(rel)[0] or "application/octet-stream",
             )
+        library = LIBRARY_ROUTE.fullmatch(path)
+        if library:
+            if post != bool(library[2]):
+                raise LookupError()
+            result = campaign_library.human_request(app, session, library[1], library[2], self.body)
+            return self.send(200, result)
+        if post and path == "/api/bridge/library-current" and len(self.request.body) > 2048:
+            raise ValueError("资料校验请求过大")
         upload_post = post and bool(UPLOAD_POST_ROUTE.fullmatch(path))
         data = (
             self.upload_body(params)
             if upload_post
             else (self.body() if post else {})
         )
-        library = LIBRARY_ROUTE.fullmatch(path)
-        if library:
-            if post != bool(library[2]):
-                raise LookupError()
-            result = campaign_library.human_request(app, session, library[1], library[2], data)
-            return self.send(200, result)
         avatar_get = AVATAR_GET_ROUTE.fullmatch(path) if not post else None
         if avatar_get:
             with app.db.transaction(False) as con:
@@ -1380,6 +1412,13 @@ class Handler:
             return self.send(200, result)
         if path.startswith("/api/bridge/"):
             command = path.removeprefix("/api/bridge/")
+            if post and command == "library-current":
+                with app.db.transaction() as con:
+                    try:
+                        current = app.library_current(con, data)
+                    except (LoginNeeded, PermissionError, LookupError, campaign_library.Changed):
+                        current = False
+                return self.send(200, {"current": current})
             if post and command == "action" and data.get("op") == "library.query":
                 # Read-only lookups never generate room events, action receipts or drafts.
                 with app.db.transaction() as con:
@@ -1494,6 +1533,13 @@ class Handler:
                             "eventsNext": more,
                             "eventsSince": since if delta else -1,
                         }
+                        if "library" in view:
+                            result["libraryProofs"] = {
+                                job["id"]: app.library_proof(
+                                    digest(bearer), state["id"], seat["id"], job["id"],
+                                    view["library"]["version"], view["accessRevision"],
+                                ) for job in jobs
+                            }
                     else:
                         raise LookupError()
             return self.send(200, result)

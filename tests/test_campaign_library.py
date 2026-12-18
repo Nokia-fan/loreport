@@ -74,6 +74,12 @@ class CampaignLibraryTests(unittest.TestCase):
             )
         self.assertEqual(self.kp.api(self.route), inventory)
 
+    def test_denied_upload_never_reads_json(self):
+        with patch("server.Handler.body") as read_body:
+            for player, status in ((Player(self.kp.base), 401), (self.pl, 403)):
+                self.denied(status, player, self.route + "/import", {"files": [file()]})
+            read_body.assert_not_called()
+
     def test_assistant_revoked_during_validation(self):
         seat = self.view(self.pl)["me"]["id"]
         self.kp.action(

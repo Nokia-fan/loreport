@@ -86,7 +86,8 @@ def _text(name, raw):
         text = raw.decode("utf-8-sig")
     except UnicodeError:
         raise ValueError(f"{name} 不是有效的 UTF-8 文本") from None
-    if _BINARY.search(text) or text.startswith(("%PDF-", "GIF87a", "GIF89a", "!<arch>\n")):
+    # GIF image data contains control bytes. Its printable signature alone is prose too.
+    if _BINARY.search(text) or re.match(r"%PDF-[0-9]\.[0-9](?:[\r\n]|\Z)|!<arch>\n", text):
         raise ValueError(f"{name} 含有二进制内容或控制字符")
     return text
 
@@ -195,7 +196,10 @@ def _archive(data):
         _extra(data[pos + n : pos + n + extra])
         pos += n + extra + note
         directory = filename.endswith(b"/")
-        kind = stat.S_IFMT(attrs >> 16)
+        mode = attrs >> 16
+        kind = stat.S_IFMT(mode)
+        if not directory and made >> 8 == 3 and mode & 0o111:
+            raise ValueError("ZIP 中不得包含可执行文件")
         if (
             kind not in (0, stat.S_IFDIR if directory else stat.S_IFREG)
             or attrs & 0x40E

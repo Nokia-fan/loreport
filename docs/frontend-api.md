@@ -304,7 +304,7 @@ Codex 和独立 DSH 的复制文字要求首次配对、新增监听或主动配
 | 方法与后缀 | 请求及约束 |
 | --- | --- |
 | GET 根路径 | 返回本战役的目录和正文总字节数 |
-| POST `/import` | `{version,files:[{path,base64}]}` 或 `{version,zip}`，后者为 ZIP 的标准 Base64，均无 data URL 前缀。认证后在写事务之外解析，提交时复核席位和版本。整批成功或整批拒绝，不覆盖同路径资料 |
+| POST `/import` | `{version,files:[{path,base64}]}` 或 `{version,zip}`，后者为 ZIP 的标准 Base64，均无 data URL 前缀。先核验真人会话和本战役主持权限，再在数据库事务之外解析 JSON 和解压，提交时复核席位和版本。整批成功或整批拒绝，不覆盖同路径资料 |
 | POST `/update` | `{version,id,kind,summary,pinned,current}`。分类为 `story/world/npc/rules/chapter/other` 之一，摘要最多 300 字符。两个标记为布尔值。置顶最多 4 份，设为当前章节会清除上一个标记 |
 | POST `/delete` | `{version,id}`。仅删除当前战役的指定文件，前端先确认 |
 | POST `/query` | `{op:"list",offset?}`、`{op:"search",q,offset?}` 或 `{op:"read",id,offset?,limit?}`。不能提供服务器路径、房间或席位。查无文件返回 404 |
@@ -314,6 +314,8 @@ Codex 和独立 DSH 的复制文字要求首次配对、新增监听或主动配
 导入限额和格式见[用户说明](../README.md#导入限制)。禁止把路径用作主机路径、把正文插入 HTML 或加载其中的外部资源。文件夹上传仅包含浏览器给出的相对路径和字节。ZIP 仅内存解码，校验本地头、目录、偏移、解压大小、CRC、文件类型和路径冲突，目录表上限 512 KiB。
 
 AI 主持只在有效任务的 `GET /api/bridge/state` 收到有界目录和摘录。桥接经 `POST /api/bridge/action` 发送 `{id,job,accessRevision,op:"library.query",data:{room,version,...查询参数}}`。逐次复核租约、任务和权限，返回原始查询结果，不加入时间线、草稿或持久动作回执。修改资料后对尚未执行动作的主持任务换发任务 ID。已提交动作或正在结算时先完成该轮，再修改资料，防止动作重放。
+
+返回资料预览时，`/api/bridge/state` 响应顶层另有 `libraryProofs`，按任务 ID 提供校验值。文件桥接将其保留在本地活动清单，不交给模型。读取含资料的缓存任务和提交回复时，工具向原站点 `POST /api/bridge/library-current` 发送 `{room,seat,job,version,accessRevision,proof}`（JSON 最多 2048 字节）。服务端复核对应租约、席位权限和任务版本，只返回 `{current: boolean}`。校验值不能查资料或代替租约操作。无法确认时停止交付该任务，等桥接重新同步。
 
 ### 模组、声音与封存
 

@@ -130,18 +130,19 @@ def _edit(con, rid, command, data):
         raise LookupError("找不到该资料")
 
 
-def human_request(app, session, rid, command, data):
-    if command in (None, "query"):
-        with app.db.transaction() as con:
-            state = _human_room(app, con, session, rid)
-            if command:
-                return query(con, state, data)
+def human_request(app, session, rid, command, read_body):
+    with app.db.transaction() as con:
+        state = _human_room(app, con, session, rid)
+        if command is None:
             return _inventory(con, state)
-    if command == "import":
-        # Authorize before parsing. Decompression must never occupy the SQLite writer.
+    # Decode JSON and decompress outside SQLite. Reauthorize at use time.
+    data = read_body()
+    if command == "query":
         with app.db.transaction() as con:
             state = _human_room(app, con, session, rid)
-            _check_version(state, data.get("version"))
+            return query(con, state, data)
+    if command == "import":
+        _check_version(state, data.get("version"))
         documents = library_ingest.parse_upload({k: v for k, v in data.items() if k != "version"})
     with app.db.transaction(True) as con:
         state = _human_room(app, con, session, rid)
@@ -279,18 +280,20 @@ def preview(con, state, seat):
     return result
 
 
-def bridge_query(app, con, bearer, body):
-    state, seat = app.key(con, bearer, "lease")
+def check_turn(app, con, state, seat, job_id, access, version):
     _authorize(con, state, seat)
     rooms.allow(seat["kind"] == "ai" and not state["settings"]["frozen"])
+    _check_version(state, version)
+    rooms.allow(type(access) is int and access == state.get("accessRevision", 0))
+    job = next((job for job in app.jobs(con, state, seat) if job["id"] == job_id), None)
+    rooms.allow(job and not job["channel"].startswith("terminal/"), "任务已失效或不可查阅")
+
+
+def bridge_query(app, con, bearer, body):
+    state, seat = app.key(con, bearer, "lease")
     data = body.get("data")
     if not isinstance(data, dict):
         raise ValueError("资料查询须为对象")
     rooms.allow(data.get("room") == state["id"])
-    _check_version(state, data.get("version"))
-    rooms.allow(
-        type(body.get("accessRevision")) is int and body["accessRevision"] == state.get("accessRevision", 0)
-    )
-    job = next((job for job in app.jobs(con, state, seat) if job["id"] == body.get("job")), None)
-    rooms.allow(job and not job["channel"].startswith("terminal/"), "任务已失效或不可查阅")
+    check_turn(app, con, state, seat, body.get("job"), body.get("accessRevision"), data.get("version"))
     return query(con, state, {k: v for k, v in data.items() if k not in ("version", "room")})

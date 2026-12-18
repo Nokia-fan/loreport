@@ -2150,7 +2150,10 @@ def request_json(
 
 
 class Server:
-    def __init__(self, base):
+    @staticmethod
+    def validate_url(base):
+        if not isinstance(base, str):
+            raise BridgeError("invalid server URL")
         p = urllib.parse.urlsplit(base)
         if (
             p.scheme not in ("http", "https")
@@ -2164,6 +2167,10 @@ class Server:
         # Remote bearer credentials require transport encryption.
         if p.scheme != "https" and not is_loopback(p.hostname):
             raise BridgeError("remote server must use HTTPS")
+        return p
+
+    def __init__(self, base):
+        p = self.validate_url(base)
         self.base = base.rstrip("/")
         self.origin = (
             p.scheme,
@@ -2728,6 +2735,7 @@ class FileAdapter:
         self.scope = uuid.uuid4().hex if strict_access and scope is None else scope
         self.strict_access = strict_access
         self.access_revision = None
+        self.library_validation = None
         self.receipts = {}
         self.pending_replies = {}
 
@@ -2770,7 +2778,11 @@ class FileAdapter:
 
     def exchange_key(self, job):
         key = turn_key(job)
-        if self.strict_access:
+        # A new proof must never be paired with an older immutable request.
+        if self.strict_access or (
+            self.library_validation and job["id"] in self.library_validation["proofs"]
+            and not job.get("channel", "").startswith("terminal/")
+        ):
             return archive_hash([self.scope, self.access_revision, key])
         return archive_hash([self.scope, key]) if self.scope is not None else key
 
@@ -2876,6 +2888,11 @@ class FileAdapter:
                 "seat": self.identity,
                 "expires": 0 if offline else time.time() + 60,
                 **(
+                    {"libraryValidation": self.library_validation}
+                    if active and self.library_validation and not offline
+                    else {}
+                ),
+                **(
                     {"accessRevision": self.access_revision}
                     if self.strict_access
                     else {}
@@ -2967,7 +2984,40 @@ def _valid_optional_fields(parsed):
     return True
 
 
+def _has_library_query(intents):
+    rows = intents if isinstance(intents, list) else [intents]
+    return any(isinstance(row, dict) and row.get("op") == "library.query" for row in rows)
+
+
+def _library_reply(response):
+    """Recognize a lookup before any optional-field or speech fallback."""
+    intents = response.get("intents") if isinstance(response, dict) else None
+    if not _has_library_query(intents):
+        return None
+    if (
+        not isinstance(intents, list) or len(intents) > 20
+        or not valid_reply(response.get("text"))
+        or any(
+            not isinstance(row, dict) or not isinstance(row.get("op"), str)
+            or (row["op"] == "library.query" and not isinstance(row.get("data"), dict))
+            for row in intents
+        )
+    ):
+        raise BridgeError("invalid library query response")
+    # Preserve indices for rejected action receipts in process_once.
+    return {"text": response["text"], "intents": intents, "continue": True}
+
+
+def _reject_unparsed_lookup(text):
+    if re.search(r'"intents"\s*:', text) and re.search(r'"op"\s*:\s*"library\.query"', text):
+        raise BridgeError("invalid library query response")
+
+
 def _model_reply(parsed, *, embedded=False):
+    if lookup := _library_reply(parsed):
+        if embedded and not parsed.keys() <= MODEL_RESPONSE_KEYS:
+            raise BridgeError("invalid embedded library query response")
+        return lookup
     if not isinstance(parsed, dict) or not isinstance(parsed.get("text"), str):
         return None
     # Within narrative prose only the documented envelope distinguishes a
@@ -3052,6 +3102,7 @@ def parse_model_response(text):
         extracted = _extract_fenced_structured_json(candidate)
         if extracted is not None:
             return extracted
+        _reject_unparsed_lookup(candidate)
     return {"text": text}
 
 
@@ -3835,6 +3886,12 @@ def process_once(
         if (turn := scoped_turn(memory, view, job)) is not None
     ]
     if isinstance(adapter, FileAdapter):
+        adapter.access_revision = synced_access
+        adapter.library_validation = (
+            {"site": server.base, "proofs": state["libraryProofs"]}
+            if isinstance(server, Server) and view.get("library") and state.get("libraryProofs")
+            else None
+        )
         adapter.bind(manifest)
         adapter.sync_active(jobs)
     memory.sync(view, state.get("cursor"))
@@ -4022,6 +4079,7 @@ def process_once(
                             adapter._media_env = None
                     else:
                         result = adapter.respond(job, ctx)
+                result = _library_reply(result) or result
                 if result is not None and "aside" in result:
                     result = dict(
                         result, text=render_speech(result.get("text"), result["aside"])
@@ -4126,9 +4184,7 @@ def process_once(
             memory.sync(latest_view, cursor)
             synced_access = latest_view.get("accessRevision")
         intents = result.get("intents", [])
-        querying = isinstance(intents, list) and any(
-            isinstance(i, dict) and i.get("op") == "library.query" for i in intents
-        )
+        querying = _has_library_query(intents)
         if not isinstance(intents, list) or len(intents) > 20:
             print("invalid intents rejected", file=sys.stderr)
             intents = []

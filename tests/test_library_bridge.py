@@ -2,7 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from bridge import client, dsh, turn_context, wake_transports as wake
 
@@ -37,6 +37,111 @@ def sample(channel="ic"):
 
 
 class LibraryBridgeTests(unittest.TestCase):
+    def test_broken_lookup_json_never_falls_back_to_dialogue(self):
+        broken = '{"text":"查阅","intents":[{"op":"library.query"'
+        with self.assertRaises(client.BridgeError):
+            client.parse_model_response(broken)
+        with tempfile.TemporaryDirectory() as tmp:
+            result = Path(tmp) / "reply.json"
+            result.write_text(json.dumps(dict(text=broken)), encoding="utf8")
+            with self.assertRaises(wake.WakeTransportError):
+                wake._read_reply(b'{"type":"turn.completed"}', result)
+        prose = '请解释 "intents" 和 "library.query" 的含义。'
+        self.assertEqual(client.parse_model_response(prose), {"text": prose})
+
+    def test_lookup_before_action_filter_and_text_fallback(self):
+        roll = dict(op="game.roll", data={})
+        adapter = client.HTTPAdapter("http://127.0.0.1:1234", "mock")
+        for channel in ("ic", "dm/t"):
+            material = wake._prompt(sample(channel))
+            prompt = json.loads(material)
+            for intents in (
+                [roll] * 20 + [QUERY],
+                [roll, dict(op="library.query")],
+                [roll, dict(op="library.query", data="broken")],
+                [QUERY, None],
+                QUERY,
+            ):
+                with self.subTest(channel=channel, intents=len(intents)):
+                    response = dict(text="查阅", intents=intents, memory={})
+                    message = json.dumps(response)
+                    with self.assertRaises(wake.WakeTransportError):
+                        wake._scope_reply(response, prompt)
+                    peer = Mock()
+                    peer.prompt.return_value = message
+                    with self.assertRaises(dsh.Error):
+                        dsh._answer(peer, material)
+                    answer = {"choices": [{"message": {"content": message}}]}
+                    with patch.object(client, "request_json", return_value=answer):
+                        with self.assertRaises(client.BridgeError):
+                            adapter._infer(prompt, "", [])
+            response = dict(text="查阅", intents=[roll, QUERY], memory={}, aside=7)
+            expected = {"text": "查阅", "intents": [QUERY], "continue": True}
+            self.assertEqual(wake._scope_reply(response, prompt), expected)
+            peer.prompt.return_value = json.dumps(response)
+            self.assertEqual(dsh._answer(peer, material), expected)
+            self.assertEqual(
+                client.parse_model_response(json.dumps(response)),
+                dict(expected, intents=[roll, QUERY]),
+            )
+            prompt["context"]["snapshot"].pop("library")
+            with self.assertRaises(wake.WakeTransportError):
+                wake._scope_reply(response, prompt)
+
+    def test_file_mixed_lookup_cannot_publish_or_execute(self):
+        roll = dict(op="game.roll", data={})
+        for intents in (
+            [roll, QUERY],
+            [roll] * 20 + [QUERY],
+            [roll, dict(op="library.query")],
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                turn = sample()
+                job = turn["job"]
+                job.pop("action_receipts")
+                job.pop("step")
+                state = dict(view=turn["context"]["snapshot"], jobs=[job], cursor=1)
+                memory = client.Memory(Path(tmp) / "memory")
+                memory.root.mkdir()
+                memory.initialize(dict(room="room", seat="s", owner="o", persona="p"))
+                adapter = client.FileAdapter(Path(tmp) / "exchange")
+                server = object.__new__(client.Server)
+                server.state = Mock(return_value=state)
+                server.action = Mock(return_value=ANSWER)
+                server.fail_job = Mock(return_value=True)
+
+                def sync():
+                    client.process_once(
+                        server,
+                        memory,
+                        adapter,
+                        None,
+                        {},
+                        state=state,
+                        heartbeat_interval=0,
+                    )
+
+                sync()
+                (request,) = adapter.root.glob("*.request.json")
+                response = request.with_name(
+                    request.name.replace(".request.", ".response.")
+                )
+                client.atomic_json(
+                    response, dict(text="查阅", intents=intents, memory={})
+                )
+                with patch.object(client, "append_model_memory") as remember:
+                    sync()
+                if intents == [roll, QUERY]:
+                    self.assertEqual(
+                        [c.args[0] for c in server.action.call_args_list],
+                        ["library.query"],
+                    )
+                    self.assertNotIn("memory", remember.call_args.args[2])
+                else:
+                    server.action.assert_not_called()
+                    server.fail_job.assert_called_once()
+                    remember.assert_not_called()
+
     def test_cached_generation_and_dsh_are_bound_to_version(self):
         turn = sample()
         turn["target"] = "seat"

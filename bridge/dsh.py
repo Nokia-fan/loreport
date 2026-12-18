@@ -1355,6 +1355,8 @@ def _answer(
         ).items()
         if v is not None
     }
+    if client._has_library_query(fields.get("intents")):
+        return transport._scope_reply(fields, prompt)
     if (
         not client._valid_optional_fields(fields)
         or (isinstance(fields.get("aside"), str) and len(fields["aside"]) > 1000)
