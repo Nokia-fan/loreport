@@ -21,6 +21,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 import admin
 import agent_accounts
 import character_library
+import helpers
 import media
 import room as rooms
 import scenes
@@ -47,6 +48,8 @@ PUBLIC_FILES = frozenset(
         "index.html",
         "app.js",
         "agents.js",
+        "helpers.js",
+        "helpers.css",
         "style.css",
         "room.js",
         "room.css",
@@ -199,6 +202,19 @@ def _resolve_ui_asset(version, sub):
     if not file.is_relative_to(root) or not file.is_file():
         raise LookupError()
     return file, mime
+
+
+@lru_cache(maxsize=1)
+def helper_download():
+    root = Path(__file__).resolve().parent
+    stream = io.BytesIO()
+    with ZipFile(stream, "w") as archive:
+        archive.writestr(ZipInfo("__main__.py"),
+                         b"from loreport_cli.helper import main\nraise SystemExit(main())\n")
+        for module in ("__init__", "errors", "transport", "helper"):
+            path = f"loreport_cli/{module}.py"
+            archive.writestr(ZipInfo(path), (root / path).read_bytes(), compress_type=ZIP_DEFLATED)
+    return stream.getvalue()
 
 
 @lru_cache(maxsize=1)
@@ -1075,6 +1091,9 @@ class Handler:
             )
         if not post and path == "/agent/manifest.json":
             return self.send(200, agent_download()[1])
+        if not post and path == "/agent/loreport-helper.pyz":
+            return self.send(200, helper_download(), "application/octet-stream",
+                             {"Content-Disposition": 'attachment; filename="loreport-helper.pyz"'})
         if not post and path == "/agent/byoh-agent.pyz":
             return self.send(
                 200,
@@ -1211,6 +1230,34 @@ class Handler:
                 {},
                 headers={"Set-Cookie": self._session_cookie("", max_age=0)},
             )
+        helper = re.fullmatch(r"/api/helpers/([0-9a-f]{24})/(update|pair|revoke)", path)
+        if path == "/api/helpers" or (post and helper):
+            with app.db.transaction(post) as con:
+                owner = app.user(con, session)["id"]
+                if not post:
+                    result = helpers.list_grants(con, owner)
+                else:
+                    result = helpers.manage(con, owner, data, *(helper.groups() if helper else ()))
+                    if "code" in result:
+                        result["sha256"] = hashlib.sha256(helper_download()).hexdigest()
+            return self.send(200, result)
+        image = re.fullmatch(r"/api/helper/attachments/([0-9a-f]{24})", path)
+        if image and not post:
+            with app.db.transaction() as con:
+                body, mime, _ = helpers.image(con, *helpers.authenticate(con, bearer), image[1])
+            return self.send(200, body, mime)
+        if (post, path) in ((True, "/api/helper/pair"), (False, "/api/helper/read"),
+                            (True, "/api/helper/action")):
+            with app.db.transaction(post) as con:
+                if path == "/api/helper/pair":
+                    result = helpers.redeem(con, data)
+                else:
+                    grant, state, actor = helpers.authenticate(con, bearer)
+                    if post:
+                        result = helpers.act(app, con, grant, state, actor, data)
+                    else:
+                        result = helpers.read(con, grant, state, actor)
+            return self.send(200, result)
         agent = re.fullmatch(
             r"/api/agents/([0-9a-f]{24})/(pair|room|disconnect|reset-seat)", path
         )

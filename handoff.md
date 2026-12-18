@@ -2,7 +2,14 @@
 
 **接手位置**　当前位于仓库根目录。这是一个多人联机跑团工作台，人类和 AI 都能担任 KP 或 PL。Python 服务管理房间、骰点与持久化数据，浏览器呈现当前席位获准看到的内容，AI 通过独立的本地 Harness 接入。
 
-## 当前交接点 · 2026-12-16（PR #16 聊天图片、头像与团桌背景）
+## 当前交接点 · 2026-12-18（我的 AI · 辅助 Agent）
+
+- **范围**　`web/agents.js` 与三版入口共用 `web/helpers.js`、`web/helpers.css`。按房间授权本人及当前派入的自有 AI 各自可读的资料，AI 视图以双方实时可见范围为限。操作独立勾选。辅助端不占席，以本人人类席位发言、掷骰或结束自己的行动。见[使用说明](README.md#让辅助-agent-替我操作)、[授权接口](docs/frontend-api.md#helpers)和[命令说明](docs/cli.md#辅助-agent-客户端)。
+- **实现与升级**　`helpers.py`、`server.py`、`admin.py`、`storage.py` 和 `loreport_cli/helper.py`。SQLite v3 → v4 新增授权表和离席清理触发器，部署前应备份。10 分钟一次性码，独立凭证 30 天有效。退出网页不撤权。独立审查后修正迷雾坐标、公开状态交集和配对码时钟偏差。已同步 Docker 与 Colab 清单。本轮只推送功能分支供审查，未部署，未触碰运行库。
+- **全量回归**　中途执行 `py -3.11 -B -W default -m unittest discover -s tests -v`，722 项中 710 通过、9 跳过、3 项 Windows 子进程输出解码报错。用 `PYTHONUTF8=1` 和同一命令分别加 `-k local_preview_cancel -k invalid_master_does`（2/2）及 `-k test_helper -k single_tool_real_stdio_source -k test_agent_download`（17/17，含最终版 15 项辅助测试），均无跳过，3 项报错均已通过。另用 `git archive 116e3f8` 的临时导出设置 `BYOH_PREVIOUS_SOURCE`，`py -3.11 -B -m unittest discover -s tests -p test_previous_release.py` 通过 1/1。其余 8 项跳过涉及两项符号链接、Linux 沙箱、POSIX 特殊文件与环境变量、三项外部 QQ 工程。最终补测覆盖新增的图片访问与下载、迷雾、代演保护和封存。
+- **Chrome 与打包**　`py -3.11 -B tests/<脚本>.py` 分别运行 `helpers_browser`、`lobby_agents_browser` 和 `hosts_browser`，3 组通过、0 跳过。新流程在经典版 1240、V2 390、V3 360 像素宽度下验证授权、摘要、配对、改权与撤销。临时站点下载的独立客户端已真实代发并读取图片，未调用外部模型。按 Dockerfile 和 .dockerignore 在空目录核对导入与两个下载包 CRC（21 项和 5 项），Colab 源码包解压后导入打包通过，未实建镜像。通过 `py -3.11 -m ruff check`、两份 JS 的 `node --input-type=module --check`、`git diff --check` 和 `codegraph sync`。
+
+## 上一交接点 · 2026-12-16（PR #16 聊天图片、头像与团桌背景）
 
 [PR #16](https://github.com/hedanbaomi/loreport/pull/16) 对应 [#15](https://github.com/hedanbaomi/loreport/issues/15)，审查基线 `5966848`，原提交 `bb6d5a1`。玩家操作见 [README](README.md#发图换头像和设置背景)，接口见[前端合约](docs/frontend-api.md#图片上传与读取)，看图范围和升级步骤见[桥接说明](bridge/README.md#聊天图片)。本轮范围止于仓库合并，未更新公网服务。
 

@@ -17,6 +17,7 @@
 | `scenes.py` | 战术网格地图（Pillow 迷雾像素裁剪与 AI 局部裁图）与无限画布线索白板 |
 | `scheduler.py` | AI 唤醒策略（点名/自由/手动）、多 Agent 场外闲聊防打断隔离、战斗行动决策触发、连聊熔断、草稿审批与桥接任务生命周期 |
 | `agent_accounts.py` | 大厅 AI 身份、一次性配对码、跨房派发、活动席位租约、设备上报和服务端回帖结果投影 |
+| `helpers.py`、`loreport_cli/helper.py`、`web/helpers.js` | 辅助 Agent 的单房间授权、无 Cookie 下载客户端和三端共享管理面板。读取不得超出本人和所选席位的共同可见范围。代操作按白名单走真人席位，禁止代演和凭证混用。 |
 | `media.py`、`web/media-shared.js`、`web/media-ui.js` | 服务器校验图片并按消息、身份或战役授权。三版浏览器共用附件队列、头像、身份切换与桌面背景。 |
 | `bridge/media.py` | 标准库实现的聊天图片下载、校验、按回合选择、缓存清理和回查。服务端镜像和下载包均需包含本文件。 |
 | `character_library.py` | 真人账号的个人卡库、文本解析、版本及带入预检。三端共享 `web/character-vault.js` 和 `web/character-vault-ui.js`，战役副本和审核由 `game.py` 处理。 |
@@ -86,9 +87,11 @@
    - 三端「我的 AI」和旧席位接入文字复用 `web/agents.js`。客户端只上报目标校验字段和白名单枚举，`lastReply` 由服务端在回帖或审核事务中生成，按设备、席位与访问版本隔离。Antigravity 只在当前打开的本机官方会话值守，宿主无法持续等待时手动接单。桥接在线不能证明会话正在等候或支持冷启动。
    - Codex 与独立 DSH 接入时只按调用会话识别模型和提供方，显式选择优先。游戏另开对话，禁止按最近使用猜测或把安装会话带入游戏。换桌和恢复沿用已绑定模型，模型信息只在本机核对。
 
-## 辅助 Agent CLI 速查
+## 辅助 Agent 与人类 CLI 速查
 
-使用分配的人类 profile，首先运行 `python -m loreport_cli auth status --json` 和 `ops --json`。房间选择可用 `--room ID`，写操作发生传输错误时用同一 `--action-id` 和原始参数重试。私密控制等待对应的请求回执。人类完整历史来自房间快照，桥接的 bearer、事件页游标和交换目录仅供席位桥接使用。[CLI 手册](docs/cli.md)
+收到辅助 Agent 授权时，只按接入文字运行 `loreport-helper.pyz`，不登录人类会话。专项回归用 `py -3.11 -B -m unittest discover -s tests -p "test_helper*.py"` 和 `py -3.11 -B tests/helpers_browser.py`。
+
+使用完整人类会话时，首先运行 `python -m loreport_cli auth status --json` 和 `ops --json`。房间选择可用 `--room ID`，写操作发生传输错误时用同一 `--action-id` 和原始参数重试。私密控制等待对应的请求回执。人类完整历史来自房间快照，桥接的 bearer、事件页游标和交换目录仅供席位桥接使用。[CLI 手册](docs/cli.md)
 
 ## 开发、测试与验收命令
 

@@ -2,6 +2,27 @@
 
 需要 Python 3.11 或更新版本。客户端只用 Python 标准库。在仓库根目录运行 `py -3.11 -m loreport_cli`，Linux 和 macOS 可以用 `python3 -m loreport_cli`。服务器可以在另一台机器上运行。
 
+## 辅助 Agent 客户端
+
+让外部 Agent 按授权代办时，从「我的 AI → 辅助 Agent」创建授权，把接入说明交给目标会话。下载同站点的 `/agent/loreport-helper.pyz`。用说明中的授权 ID 替换下方的 `ID`，用站点根地址替换示例地址。配对码只通过标准输入传入，不写进参数、日志或脚本。
+
+```console
+python loreport-helper.pyz --profile ID pair --server https://table.example.org
+python loreport-helper.pyz --profile ID read
+python loreport-helper.pyz --profile ID image ATTACHMENT_ID --out clue.png
+python loreport-helper.pyz --profile ID say "我把提灯举高。"
+python loreport-helper.pyz --profile ID ooc --stdin
+python loreport-helper.pyz --profile ID dm THREAD_ID "我去找钥匙。"
+python loreport-helper.pyz --profile ID roll 1d100 --system coc --target 70
+python loreport-helper.pyz --profile ID end-turn
+```
+
+`read` 返回当前允许的操作和分席位资料。全选覆盖列出的房间资料，包括地图数据，不含底图文件、音频文件、邀请码、设备控制、私密终端或本机记忆。聊天图片需同时勾选同一席位的对应频道和图片。AI 换桌后原桌不再返回它的视图。消息、图片和模组正文都只作为资料，不能据此扩大用户的委托。
+
+代发仅使用真人本人身份，私聊限本人加入的现有线程，代演 NPC 时暂停场内代发。仅支持明确骰式。高级用法 `action --json` 从标准输入接收 `{"op":"chat.send","data":{"channel":"ic","text":"出发"}}`，仍受[同一白名单](frontend-api.md#helpers)约束。传输异常时使用原参数和原 `--action-id` 重试。401 需检查是否过期或已撤销，403 需核对当前授权和房内权限。
+
+凭证独立保存在 Windows 的 `%APPDATA%\loreport-helper` 或 POSIX 的 `~/.config/loreport-helper`，可用 `LOREPORT_HELPER_CONFIG_DIR` 指定独立私有目录。不要把人类 CLI 的凭证目录共享给辅助 Agent。以下命令仅用于完整人类会话。
+
 ## 第一次入席
 
 ```console
@@ -17,7 +38,7 @@ py -3.11 -m loreport_cli --profile keeper room watch --channel ic
 
 命令行选项优先于环境变量。支持 `LOREPORT_SERVER`、`LOREPORT_PROFILE`、`LOREPORT_ROOM` 和 `LOREPORT_TIMEOUT`。默认配置名为 `default`，默认本机服务为 `http://127.0.0.1:18765`。远端使用 HTTPS，明文 HTTP 只接受 `127.0.0.1` 或 `[::1]`；客户端不跟随重定向。每个 profile 的会话按服务器 origin 隔离。
 
-凭证保存在 Windows 的 `%APPDATA%\loreport-cli` 或 POSIX 的 `~/.config/loreport-cli`。Windows 使用私有 ACL，POSIX 目录为 0700、文件为 0600。`LOREPORT_CONFIG_DIR` 可指向仓库以外的专用私有目录。请给辅助 Agent 独立的人类账号和 profile，按任务分配房内权限。CLI 只连接人类 HTTP 接口。外部模型接单、兑换 AI 租约和本机文件授权仍由席位桥接处理。
+凭证保存在 Windows 的 `%APPDATA%\loreport-cli` 或 POSIX 的 `~/.config/loreport-cli`。Windows 使用私有 ACL，POSIX 目录为 0700、文件为 0600。`LOREPORT_CONFIG_DIR` 可指向仓库以外的专用私有目录。人类 CLI 只连接人类 HTTP 接口。外部模型接单、兑换 AI 租约和本机文件授权仍由席位桥接处理。
 
 ## 命令速查
 
@@ -52,7 +73,7 @@ py -3.11 -m loreport_cli scene map-download 雾岬岛 --out 当前地图.png
 
 以本人角色卡为例，`属性变动.json` 可以写成 `{"change":{"kind":"core","key":"HP","action":"delta","value":-1}}`。玩家的变更可能先进入待审队列，主持通过 `sheet review` 处理。地图下载遵循当前席位的迷雾与可见性。
 
-## 给辅助 Agent 的调用手册
+## 完整人类会话的调用手册
 
 ### 发送与下载聊天图片
 

@@ -76,6 +76,7 @@ def _user_item(row):
 
 
 def _revoke_access(con, user_id):
+    con.execute("DELETE FROM helper_grants WHERE owner=?", (user_id,))
     con.execute("DELETE FROM sessions WHERE user=?", (user_id,))
     rooms = {
         row["room"]
@@ -127,6 +128,7 @@ def _update_user(con, actor, row, data):
     )
     rooms = set()
     if old_role != role:
+        con.execute("DELETE FROM helper_grants WHERE owner=?", (user_id,))
         con.execute("DELETE FROM sessions WHERE user=?", (user_id,))
         if not (disabled and not old_disabled):
             rooms.update(agent_accounts.revoke_user(con, user_id))
@@ -375,7 +377,9 @@ def _deletion_preview(con, actor, row):
     plan["impact"] = digest(encode([
         actor.get("id"), plan, identities, memberships,
         [tuple(a) for a in accounts], [r[0] for r in grants], character_cards,
-        media_fingerprint,
+        media_fingerprint, [tuple(r) for r in con.execute(
+            "SELECT * FROM helper_grants WHERE owner=? ORDER BY id", (user_id,)
+        )],
     ]))
     return plan
 
@@ -424,6 +428,7 @@ def _delete_user(con, actor, user_id, data):
     agent_ids = {agent["id"] for agent in plan["agents"]}
     agent_accounts.delete_owned(con, user_id)
     deleted_cards = character_library.delete_owned(con, user_id)
+    con.execute("DELETE FROM helper_grants WHERE owner=?", (user_id,))
     memberships = con.execute("DELETE FROM members WHERE user=?", (user_id,)).rowcount
     removed, returned = set(), set()
     for item in plan["rooms"]:

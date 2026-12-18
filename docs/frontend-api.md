@@ -8,6 +8,7 @@
 | --- | --- | --- |
 | 登录、注册、重置、大厅 | `GET /api/me` | [会话与大厅](#session)。创建或加入成功后用响应的房间 ID 打开房间 |
 | 大厅的「我的 AI」 | `GET /api/agents` | [AI 身份和跨房活动](#lobby-agents)。展示本人拥有的 AI、可认领旧席及当前位置 |
+| 我的 AI → 辅助 Agent | `GET /api/helpers` | [单房间委托](#helpers)。管理独立的读写授权 |
 | 房间外壳、聊天、席位、AI、音频 | `GET /api/rooms/{rid}` | [房间同步](#sync)及[房间操作](#room-actions)。同一条轮询驱动房间各面板 |
 | 角色卡、检定、战斗 | 房间响应的 `game` | [游戏命令与可见字段](#game)。所有命令通过房间的 `/action` 提交 |
 | 地图、棋子、白板 | 房间响应的 `scenes`，地图图像另取 | [场景命令与地图图像](#scenes) |
@@ -48,6 +49,27 @@
 | `POST /api/lounge` | `{}` | `{id}`，进入或加入公共闲聊房。按返回 ID 与房间 `kind` 渲染 |
 
 `user` 的字段为 `{id,name,siteRole,isAdmin}`。账户名去首尾空白后 1–48 字符，新密码 8–256 字符。`settings` 为 `{siteName,registrationsOpen}`。大厅的 `rooms[]` 每项为 `{id,name,role,isOwner,seats,updated,archived,siteArchived,type,ruleset,rule}`，`isOwner` 标记本账号是否房主，`seats` 是**数量**，`updated` 是 Unix 毫秒，`type` 为 `campaign | lounge`，`ruleset` 为 `"coc" | "dnd" | "custom"`（`lounge` 固定 `"custom"`，旧库按 `settings.rule` 自动推断），`rule` 为展示规则名。列表按最近更新排序。路由中的 `rid` 取 `id`，邀请码只用于加入。
+
+<a id="helpers"></a>
+### 辅助 Agent 的单房间委托
+
+三端共用 `/helpers.js` 和 `/helpers.css`，在「我的 AI」展开时按需加载授权。管理接口使用人类登录 Cookie。授权绑定账号、房间和本人席位，不新增席位或 AI 账号。以下时间戳均为 Unix 毫秒。
+
+| 方法与路径 | 数据与结果 |
+| --- | --- |
+| `GET /api/helpers` | 返回 `{rooms,helpers,readOptions,actionOptions}`。房间项含 `id,name,sources`，来源项含 `id,name,kind,role`，其中 id 是席位 ID。两个 options 将权限键映射为标签。授权项含 `id,name,room,roomName,reads,actions,paired,expiresAt`。 |
+| `POST /api/helpers` | `{name,room,reads,actions}`。如 `reads: {"本人席位ID":["ic"],"自有AI席位ID":["ownCard"]}`，`actions: ["ic","roll"]`。至少授予一项权限。返回 `{id,code,expiresAt,sha256}`，sha256 用于校验下载包。一次性配对码有效 10 分钟。 |
+| `POST /api/helpers/{id}/update` | 同创建请求，房间不可变，权限全量替换，返回 `{id}`。下次访问立即重查。 |
+| `POST /api/helpers/{id}/pair` | `{}`，立即废止旧码和凭证，返回新的 `{id,code,expiresAt,sha256}`。 |
+| `POST /api/helpers/{id}/revoke` | `{}`，删除授权并返回 `{revoked:true}`。 |
+
+外部 Agent 通过 `GET /agent/loreport-helper.pyz` 下载标准库客户端。向 `POST /api/helper/pair` 发送 `{code}`，换取 `{token,expiresAt}`。数据库只存凭证摘要。令牌有效 30 天，独立于网页会话。下列请求仅使用 `Authorization: Bearer <token>`，不能使用人类 Cookie、设备令牌或席位租约替代。
+
+- `GET /api/helper/read` 返回 `{name,room,actions,views}`。每项仅含来源摘要 `source`、所选 `scopes` 及对应资料。可选 `table`（设置与席位名单）、`ic/ooc/dm/system`（分频道事件，私聊含可见线程）、`images`（已选频道图片）、`ownCard/cards`（本席或其他可见卡）、`records`（申请与台账）、`rolls/combat`（骰点与宏、战斗状态）、`scenes/modules/drafts/audio`（场景数据、可见模组、本人待审发言、音频状态）。系统记录可能包含骰点或改卡信息。全选也是显式枚举，不自动包含未来新增权限。
+- `GET /api/helper/attachments/{id}` 返回图片字节。必须在同一来源授予图片及消息频道，且原消息仍可见。未绑定、隐藏及越权附件不可读。
+- `POST /api/helper/action` 接收 `{id,op,data}`。只支持 `chat.send`（授权键 `ic/ooc/dm`，参数限 `channel,text,mentions?`，私聊仅限本人参与的现有线程）、`game.roll`（`roll`，显式骰式，可附 `system,modifier,target,bonus,advantage,visibility`，仅公开或 `self_gm`）及 `game.end_turn`（`endTurn`，空对象，仅本人行动或响应）。不接受身份、目标房间、NPC 代演或其他操作字段。复用本人权限检查与幂等回执，返回 `{accepted:true}` 或本次骰点结果。相同授权下重试使用同一操作 ID 和原参数。
+
+每次访问按当前账号、房间、成员和席位重新校验。仅列出本人及自己拥有并管理、当前派入该房的大厅 AI。AI 资料取双方当前可见内容的交集，换桌后不再提供原房视图。封存暂停访问，真人离席、账号停用、密码重置、站点角色变化或删除账号会清除相应授权。主动退出网页不会撤销。不会返回邀请码、控制终端、设备密钥或本地文件。
 
 <a id="lobby-agents"></a>
 ### 个人角色卡库

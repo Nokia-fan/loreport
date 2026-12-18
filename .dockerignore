@@ -7,6 +7,12 @@
 !room_runtime.py
 !admin.py
 !agent_accounts.py
+!helpers.py
+!loreport_cli/
+!loreport_cli/__init__.py
+!loreport_cli/errors.py
+!loreport_cli/transport.py
+!loreport_cli/helper.py
 !character_library.py
 !media.py
 !room.py

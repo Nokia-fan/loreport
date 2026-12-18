@@ -38,7 +38,7 @@ DEFAULT_SITE_NAME = "幕间"
 ACTIVE_ACCOUNT = "disabled=0 AND reset_required=0"
 BUSY_TIMEOUT = 12
 READ_POOL_SIZE = 16
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 _SECTION_BITS = {"game": 1, "scenes": 2, "modules": 4}
 _MISSING = object()
 _LOG = logging.getLogger(__name__)
@@ -396,6 +396,16 @@ class Database:
                 _migrate_v2(con)
             if version < 3:
                 _migrate_v3(con)
+            if version < 4:
+                con.execute("""CREATE TABLE IF NOT EXISTS helper_grants(
+                    id TEXT PRIMARY KEY, owner TEXT NOT NULL, room TEXT NOT NULL,
+                    seat TEXT NOT NULL, name TEXT NOT NULL, reads TEXT NOT NULL,
+                    actions TEXT NOT NULL, code_hash TEXT UNIQUE, token_hash TEXT UNIQUE,
+                    expires INTEGER NOT NULL)""")
+                con.execute("CREATE INDEX IF NOT EXISTS helper_owner ON helper_grants(owner)")
+                con.execute("""CREATE TRIGGER IF NOT EXISTS helper_leave AFTER DELETE ON members
+                    BEGIN DELETE FROM helper_grants WHERE room=OLD.room AND seat=OLD.seat;
+                    END""")
             con.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     def _enable_wal(self):
