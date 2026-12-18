@@ -158,6 +158,49 @@ class Helpers(unittest.TestCase):
         self.user.api(route, {"room": "lounge"})
         self.assertEqual(self.read()["views"], [human])
 
+    def test_ai_cards_keep_only_the_shared_hp_projection(self):
+        ai, _ = self.mount(self.user)
+        for sid in (ai, self.sid):
+            self.host.action(self.rid, "game.card_create", {"id": sid, "seat": sid, "name": "水手"})
+            for key, value in (("HP", 4), ("HP_MAX", 10), ("侦查", 55)):
+                self.host.action(
+                    self.rid,
+                    "game.change",
+                    {
+                        "card": sid,
+                        "change": {"kind": "core", "key": key, "value": value},
+                    },
+                )
+        self.pair({ai: ["ownCard", "cards"]}, [])
+        for mode, expected in (("exact", {"hp": 4, "hpMax": 10}), ("fuzzy", {"condition": "轻伤"})):
+            with self.subTest(mode=mode):
+                self.host.action(self.rid, "room.settings", {"teamHP": mode})
+                cards = self.read()["views"][0]["game"]["cards"]
+                self.assertEqual({c["id"] for c in cards}, {ai, self.sid})
+                for card in cards:
+                    self.assertEqual(
+                        {k: card[k] for k in ("hp", "hpMax", "condition") if k in card}, expected
+                    )
+                    self.assertNotIn("core", card)
+                    self.assertNotIn("侦查", json.dumps(card, ensure_ascii=False))
+
+    def test_ai_source_omits_portraits_from_cards_and_chat(self):
+        ai, _ = self.mount(self.user)
+        self.host.action(self.rid, "game.card_create", {"id": "boss", "npc": True, "name": "船长"})
+        avatar = self.host.upload(self.path + "/cards/boss/avatar", make_png())[2]["avatar"]
+        self.host.action(self.rid, "game.card_visibility", {"card": "boss", "public": True})
+        self.host.action(self.rid, "chat.send", {"channel": "ic", "text": "启航", "asNpc": "card:boss"})
+        self.pair({ai: ["cards", "ic"], self.sid: ["cards", "ic"]}, [])
+        partner, human = self.read()["views"]
+        self.assertEqual(human["game"]["cards"][0]["avatar"], avatar)
+        self.assertEqual(human["events"][-1]["avatar"], avatar)
+        self.assertEqual(partner["events"][-1]["identity"], "船长")
+        card = partner["game"]["cards"][0]
+        self.assertEqual(card["id"], "boss")
+        self.assertNotIn("avatar", card)
+        self.assertNotIn("avatarId", card)
+        self.assertNotIn("avatar", partner["events"][-1])
+
     def test_full_read_hidden_edit_dm_roll_and_leave(self):
         other = self.host.api(self.path)["me"]["id"]
         tid = self.user.action(self.rid, "thread.create", {"members": [other], "name": "私聊"})["id"]

@@ -1146,6 +1146,12 @@ def _probe_model(config, *, allow_env):
     )
 
 
+def _library_version(turn):
+    snapshot = turn["context"]["snapshot"]
+    if library := transport._library(snapshot, turn["job"]["channel"]):
+        return snapshot["id"], library["version"]
+
+
 def bind_session(config, directory, turn, *, card=None):
     """Never carry public history across seats or a thread across audiences."""
     job = turn["job"]
@@ -1159,6 +1165,8 @@ def bind_session(config, directory, turn, *, card=None):
         job["channel"] if private else "public",
         sorted(job["event"]["knowers"]) if private else None,
     ]
+    if library_version := _library_version(turn):
+        identity.append(library_version)
     revision = turn["context"].get("_card_revision")
     if revision is not None or card is not None:
         identity.append(client.archive_hash([revision, card]))
@@ -1234,6 +1242,12 @@ def _instructions(prompt, *, retry_hint=None, has_images=False, has_image_tool=F
         )
     hint = f"{retry_hint}\n" if retry_hint else ""
     if channel.startswith("dm/"):
+        if prompt["context"]["snapshot"].get("library"):
+            return (
+                TURN_INSTRUCTIONS + document_instructions + media_note
+                + "Reply only in this DM. Only library.query is allowed. Cite only events from this thread.\n"
+                + hint
+            )
         return TURN_INSTRUCTIONS + document_instructions + media_note + PRIVATE_REPLY + hint
     snapshot = prompt["context"]["snapshot"]
     step_note = (
@@ -1548,7 +1562,10 @@ def play(listener, turn, *, attempts=1, state=None, retry_hint=None):
                         return
                 raise
             transient_unverified = 0
-            if latest is None or wake.scope(latest) != wake.scope(turn):
+            if (
+                latest is None or wake.scope(latest) != wake.scope(turn)
+                or _library_version(latest) != _library_version(turn)
+            ):
                 raise InterruptedError()
             last_check = now
 
@@ -1836,6 +1853,7 @@ def play(listener, turn, *, attempts=1, state=None, retry_hint=None):
                             continue
                         if (
                             wake.scope(following) != wake.scope(turn)
+                            or _library_version(following) != _library_version(turn)
                             or following["job"]["id"] != turn["job"]["id"]
                             or following["job"]["channel"] != turn["job"]["channel"]
                             or following["job"].get("step")

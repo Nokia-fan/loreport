@@ -20,6 +20,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 import admin
 import agent_accounts
+import campaign_library
 import character_library
 import helpers
 import media
@@ -50,6 +51,8 @@ PUBLIC_FILES = frozenset(
         "agents.js",
         "helpers.js",
         "helpers.css",
+        "library.js",
+        "library.css",
         "style.css",
         "room.js",
         "room.css",
@@ -111,6 +114,7 @@ UPLOAD_CONTENT_TYPES = frozenset(
 CHARACTER_ROUTE = re.compile(
     r"/api/characters(?:/(parse)|/([0-9a-f]{24})(?:/(duplicate|delete))?)?"
 )
+LIBRARY_ROUTE = re.compile(r"/api/rooms/([0-9a-f]{24})/library(?:/(import|update|delete|query))?")
 ADMIN_ACCOUNT = re.compile(r"/api/admin/users/([0-9a-f]{24})(?:/(password|sessions|delete))?")
 FAIL_STAGES = frozenset(
     {"wake", "generate", "parse", "policy", "submit", "media", "unknown"}
@@ -1140,6 +1144,12 @@ class Handler:
             if upload_post
             else (self.body() if post else {})
         )
+        library = LIBRARY_ROUTE.fullmatch(path)
+        if library:
+            if post != bool(library[2]):
+                raise LookupError()
+            result = campaign_library.human_request(app, session, library[1], library[2], data)
+            return self.send(200, result)
         avatar_get = AVATAR_GET_ROUTE.fullmatch(path) if not post else None
         if avatar_get:
             with app.db.transaction(False) as con:
@@ -1370,6 +1380,11 @@ class Handler:
             return self.send(200, result)
         if path.startswith("/api/bridge/"):
             command = path.removeprefix("/api/bridge/")
+            if post and command == "action" and data.get("op") == "library.query":
+                # Read-only lookups never generate room events, action receipts or drafts.
+                with app.db.transaction() as con:
+                    result = campaign_library.bridge_query(app, con, bearer, data)
+                return self.send(200, result)
             media_capable = self.headers.get("X-BYOH-Media") == "1"
             if not post and command == "state":
                 need_maintain = False
@@ -1443,6 +1458,11 @@ class Handler:
                             if r["status"] == "pending"
                         ]
                         jobs = app.jobs(con, state, seat, media_capable=media_capable)
+                        if "library" in view:
+                            if jobs and not state["settings"]["frozen"]:
+                                view["library"] = campaign_library.preview(con, state, seat)
+                            else:
+                                view.pop("library")
                         if (
                             not jobs
                             and not scheduler.busy(state, seat["id"])
@@ -1799,7 +1819,7 @@ class Handler:
             return self.send(401, {"error": "登录或席位租约已失效"})
         except PairingChanged:
             return self.send(409, {"error": "席位状态已变化，请重新检查配对信息"})
-        except (agent_accounts.TargetChanged, admin.ImpactChanged) as exc:
+        except (agent_accounts.TargetChanged, admin.ImpactChanged, campaign_library.Changed) as exc:
             return self.send(409, {"error": str(exc)})
         except character_library.CardConflict as exc:
             payload = {"error": str(exc)}

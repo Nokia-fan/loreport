@@ -17,6 +17,7 @@
 | `scenes.py` | 战术网格地图（Pillow 迷雾像素裁剪与 AI 局部裁图）与无限画布线索白板 |
 | `scheduler.py` | AI 唤醒策略（点名/自由/手动）、多 Agent 场外闲聊防打断隔离、战斗行动决策触发、连聊熔断、草稿审批与桥接任务生命周期 |
 | `agent_accounts.py` | 大厅 AI 身份、一次性配对码、跨房派发、活动席位租约、设备上报和服务端回帖结果投影 |
+| `campaign_library.py`、`library_ingest.py`、`web/library.js` | 战役资料库。以房间 ID 和文件 ID 联合查找。ZIP 在内存中校验，虚拟路径不得用于主机文件读写。AI 查阅还要核验租约、任务和资料版本。 |
 | `helpers.py`、`loreport_cli/helper.py`、`web/helpers.js` | 辅助 Agent 的单房间授权、无 Cookie 下载客户端和三端共享管理面板。读取不得超出本人和所选席位的共同可见范围。代操作按白名单走真人席位，禁止代演和凭证混用。 |
 | `media.py`、`web/media-shared.js`、`web/media-ui.js` | 服务器校验图片并按消息、身份或战役授权。三版浏览器共用附件队列、头像、身份切换与桌面背景。 |
 | `bridge/media.py` | 标准库实现的聊天图片下载、校验、按回合选择、缓存清理和回查。服务端镜像和下载包均需包含本文件。 |
@@ -124,6 +125,7 @@
 | Chrome 幕间跑团桌桌面与手机布局验收 | `py -3.11 tests/v3_browser_acceptance.py` |
 | Chrome 接入、大厅 AI 与后台验收 | `py -3.11 tests/agent_onboarding_browser.py`；`py -3.11 tests/lobby_agents_browser.py`；`py -3.11 tests/admin_browser_acceptance.py` |
 | 旧版升级兼容性复测 | 设置 `BYOH_PREVIOUS_SOURCE` 为可信旧版源码目录后运行 `py -3.11 -m unittest discover -s tests -p "test_previous_release.py" -v` |
+| 战役资料库 | `py -3.11 -B -m unittest discover -s tests -k library_ -k test_campaign_library.`、`py -3.11 -B tests/library_browser.py`，含导入安全、战役隔离、模型续轮和下载版 MCP 与 CLI。 |
 | 重房间混合压测（需 `psutil`） | `py -3.11 tests/room_load.py --mixed --seconds 20 --rooms 8 --seats 8` |
 
 注：Windows 环境下涉及符号链接权限与 Linux 命名空间沙盒（`test_bridge_sandbox.py`）的少量用例会按环境自动跳过，完整验证可在 WSL/Linux 下补跑。

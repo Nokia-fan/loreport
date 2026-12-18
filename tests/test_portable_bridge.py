@@ -229,6 +229,42 @@ class PortableBridgeTests(unittest.TestCase):
         self.assertIsNone(self.worker.poll())
         self.assertEqual(self.tool("status")["status"], "ready")
 
+    def test_library_live_mcp_and_cli_bound_to_current_campaign(self):
+        library = f"/api/rooms/{self.a}/library"
+        text = "海雾" * 9000 + "灯塔暗号：落潮见"
+        doc = self.owner.api(library + "/import", {
+            "version": "0", "files": [{"path": "世界观/港口.md",
+                                       "base64": base64.b64encode(text.encode()).decode()}],
+        })["files"][0]
+        agent = self.owner.api("/api/agents", {"name": "主持", "requestId": uid()})
+        self.start(agent)
+        tools = self.rpc("tools/list")["tools"]
+        self.assertIn("campaign_library", {t["name"] for t in tools})
+        sid = self.owner.api(self.agent + "/room", {"room": self.a, "role": "kp"})["activeSeat"]
+        self.ready(self.a)
+        self.owner.action(self.a, "ai.wake", {"seat": sid})
+        turn = self.next_turn(self.a)
+        self.assertNotIn("灯塔暗号", json.dumps(turn, ensure_ascii=False))
+        self.assertEqual(turn["context"]["snapshot"]["library"]["index"][0]["path"], doc["path"])
+        key = turn["key"]
+        hit = self.tool("campaign_library", key=key, op="search", q="灯塔暗号")["items"][0]
+        self.assertEqual((hit["id"], hit["offset"]), (doc["id"], 18000))
+        result = subprocess.run(
+            [*self.command, "library", "--exchange", str(self.exchange), "--key", key,
+             "read", "--id", doc["id"], "--offset", "18000"],
+            env=self.env, cwd=self.root, capture_output=True, encoding="utf-8", timeout=20,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["text"], "灯塔暗号：落潮见")
+        self.assertIn("error", self.tool("campaign_library", key=key, op="read", id=doc["id"], room=self.b))
+        sid = self.owner.api(self.agent + "/room", {"room": self.b, "role": "kp"})["activeSeat"]
+        self.ready(self.b)
+        self.assertIn("error", self.tool("campaign_library", key=key, op="read", id=doc["id"]))
+        self.owner.action(self.b, "ai.wake", {"seat": sid})
+        other = self.next_turn(self.b)
+        self.assertNotIn("library", other["context"]["snapshot"])
+        self.assertIn("error", self.tool("campaign_library", key=other["key"], op="read", id=doc["id"]))
+
     def test_downloaded_worker_mcp_pixels_and_legacy_client_notice(self):
         agent = self.owner.api("/api/agents", {"name": "Viewer", "requestId": uid()})
         self.start(agent)

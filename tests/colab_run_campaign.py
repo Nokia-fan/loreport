@@ -29,6 +29,8 @@ def run():
         "admin.py",
         "agent_accounts.py",
         "helpers.py",
+        "campaign_library.py",
+        "library_ingest.py",
         "media.py",
         "character_library.py",
         "bridge/media.py",

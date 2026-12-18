@@ -221,6 +221,24 @@ def _common(source, owner, field=None):
     return None
 
 
+def _shared_game(state, seat, owner_game):
+    source = game.project(state, seat)
+    # Match the AI room projection without stripping player-authored archive fields.
+    for card in source["cards"]:
+        card.pop("avatar", None)
+        card.pop("avatarId", None)
+    shared = _common(source, owner_game)
+    source_cards = {c["id"]: c for c in source["cards"]}
+    owner_cards = {c["id"]: c for c in owner_game["cards"]}
+    for card in shared["cards"]:
+        a, b = source_cards[card["id"]], owner_cards[card["id"]]
+        if ("core" in a) != ("core" in b):
+            # Only the less privileged view contains the already redacted HP summary.
+            public = b if "core" in a else a
+            card.update({k: public[k] for k in ("hp", "hpMax", "condition") if k in public})
+    return shared
+
+
 def _shared_scenes(state, seat, owner_scenes):
     projected = scenes.project(state, seat)
     # Relative distances depend on a different origin for each seat. Only
@@ -275,7 +293,7 @@ def read(con, grant, state, actor):
         if scopes & {"combat", "cards", "ownCard", "rolls", "records"}:
             if owner_game is None:
                 owner_game = game.project(state, actor)
-            projected = owner_game if seat is actor else _common(game.project(state, seat), owner_game)
+            projected = owner_game if seat is actor else _shared_game(state, seat, owner_game)
             view["game"] = _game_view(projected, sid, scopes)
         if "scenes" in scopes:
             if owner_scenes is None:
@@ -296,6 +314,8 @@ def read(con, grant, state, actor):
             for seat, scopes, events in channels:
                 if channel in scopes and rooms.visible(state, seat, event):
                     message = rooms.public_event(event)
+                    if seat is not actor:
+                        message.pop("avatar", None)
                     if "images" not in scopes:
                         message.pop("attachments", None)
                     elif message.get("attachments"):

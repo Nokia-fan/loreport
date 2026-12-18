@@ -956,6 +956,41 @@ class Worker:
             "turn": dict(turn, target=self.status()["target"]) if turn else None,
         }
 
+    def _campaign_library(self, args):
+        if not isinstance(args, dict) or args.keys() - {"key", "op", "q", "id", "offset"}:
+            raise ValueError("invalid campaign library arguments")
+        key = args.get("key")
+        if not mcp_stdio.valid_turn_key(key):
+            raise ValueError("invalid turn key")
+        with self.lock:
+            if not self.verify_exchange() or not self.route or not self.server.lease:
+                raise ExchangeDeadline("The bridge is refreshing authorization.")
+            adapter = self.route[1]
+            turn = next(mcp_stdio.pending_turns(adapter.root, require_live=True, key=key), None)
+            if not turn:
+                raise ValueError("turn not active")
+            snapshot = turn["context"]["snapshot"]
+            job = turn["job"]
+            if (
+                not self.target or snapshot.get("id") != self.target["room"]
+                or snapshot.get("accessRevision") != self.access_revision
+                or job.get("seat") != self.target["seat"]
+                or job["channel"].startswith("terminal/")
+            ):
+                raise ValueError("turn not active in the selected room")
+            epoch, lease = self.poll_epoch, self.server.lease
+        data = {k: v for k, v in args.items() if k != "key"}
+        result = self.server.library_query(snapshot, job["id"], data, "library:" + secrets.token_hex(12))
+        with self.lock:
+            if (
+                self.stopping.is_set() or self.revoked or not self.verify_exchange()
+                or epoch != self.poll_epoch or self.server.lease != lease
+                or not self.route or self.route[1] is not adapter
+                or not next(mcp_stdio.pending_turns(adapter.root, require_live=True, key=key), None)
+            ):
+                raise ValueError("turn changed while reading the campaign library")
+        return result
+
     def _read_image(self, args):
         if not isinstance(args, dict):
             raise ValueError("tool arguments must be an object")
@@ -1141,6 +1176,8 @@ class Worker:
         return result
 
     def tool(self, name, args):
+        if name == "campaign_library":
+            return self._campaign_library(args)
         if name == "read_image":
             return self._read_image(args)
         waking = name in ("wake_poll", "wake_reply", "wake_receipt", "wake_fail")

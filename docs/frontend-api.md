@@ -12,6 +12,7 @@
 | 房间外壳、聊天、席位、AI、音频 | `GET /api/rooms/{rid}` | [房间同步](#sync)及[房间操作](#room-actions)。同一条轮询驱动房间各面板 |
 | 角色卡、检定、战斗 | 房间响应的 `game` | [游戏命令与可见字段](#game)。所有命令通过房间的 `/action` 提交 |
 | 地图、棋子、白板 | 房间响应的 `scenes`，地图图像另取 | [场景命令与地图图像](#scenes) |
+| 战役资料库 | `GET /api/rooms/{rid}/library` | [目录、导入、搜索和分段阅读](#library) |
 | 结团和战报下载 | 房间的 `archived`、`siteArchived` | [房间操作](#room-actions)中的 `room.archive` 及 [HTML 导出](#export) |
 | 站点管理 | `GET /api/me` 确认 `user.isAdmin`，进入 `/admin` | [管理后台](#admin)。后台有独立路由、鉴权与分页 |
 | 重构后验收 | 两个独立浏览器会话，一间临时战役房 | [联调验收](#acceptance) |
@@ -70,6 +71,8 @@
 - `POST /api/helper/action` 接收 `{id,op,data}`。只支持 `chat.send`（授权键 `ic/ooc/dm`，参数限 `channel,text,mentions?`，私聊仅限本人参与的现有线程）、`game.roll`（`roll`，显式骰式，可附 `system,modifier,target,bonus,advantage,visibility`，仅公开或 `self_gm`）及 `game.end_turn`（`endTurn`，空对象，仅本人行动或响应）。不接受身份、目标房间、NPC 代演或其他操作字段。复用本人权限检查与幂等回执，返回 `{accepted:true}` 或本次骰点结果。相同授权下重试使用同一操作 ID 和原参数。
 
 每次访问按当前账号、房间、成员和席位重新校验。仅列出本人及自己拥有并管理、当前派入该房的大厅 AI。AI 资料取双方当前可见内容的交集，换桌后不再提供原房视图。封存暂停访问，真人离席、账号停用、密码重置、站点角色变化或删除账号会清除相应授权。主动退出网页不会撤销。不会返回邀请码、控制终端、设备密钥或本地文件。
+
+AI 来源的角色卡只有一方能看完整数值时，按另一方可见的队伍血量返回 `hp/hpMax` 或 `condition`，不附带 `core`。AI 来源的卡片省略 `avatar` 和 `avatarId`，聊天事件省略 `avatar`。本人来源保留原有头像字段。
 
 <a id="lobby-agents"></a>
 ### 个人角色卡库
@@ -290,6 +293,27 @@ Codex 和独立 DSH 的复制文字要求首次配对、新增监听或主动配
 大厅与旧席位配对响应中的 `expiresAt` 和 HTTP `Date` 都来自服务端。三版前端根据两者计算有效期并用 `performance.now()` 倒计时。缺少 `Date` 时使用保守的 599 秒窗口，兑换仍按服务端时钟判定。非回环 HTTP 在登记前提示需要 HTTPS。已连接设备通过「连接 Agent」自检或恢复，主卡操作走独立按钮。本机 `locate` 只使用站点根地址和 AI ID，不向服务端发送路径。
 
 前端把当前站点的绝对 `/agent/setup.md` 地址与一次性配对码组成可复制的文字。配对码放在独立文本中，仅供目标 Agent 使用。访客可读取指南、`GET /agent/manifest.json` 和 `GET /agent/byoh-agent.pyz`。大厅 AI 按[跨房配对流程](#lobby-agents)接入。房内旧席位先向同源 `POST /api/bridge/pair-info` 提交 `{code}`，取回身份和连接代次，在本机核对记忆及目录锁。预检不会消耗配对码。准备好后将 `{code,expected}` 发往 `POST /api/bridge/redeem`，其中 `expected` 是刚取得的完整快照。代次变化返回 409，需刷新预检。成功返回 `{credential}`，随后走 identify/connect。独立 DSH 和设备恢复要求先在大厅认领旧席位，见[桥接说明](../bridge/README.md)。
+
+<a id="library"></a>
+### 战役资料库
+
+三版共用 `/library.js` 和 `/library.css`。活动战役内，仅真人 KP、具备 `modules` 的真人副主持可以通过登录 Cookie 使用下列接口。资料非空时，授权房间快照的 `library` 仅含 `version,count`。房间封存、站点封存、离席或撤权时关闭资料窗口。旧 `modules` 数组和个人辅助授权不包含资料库正文。
+
+以下路径均以 `/api/rooms/{rid}/library` 为前缀，POST 发送 JSON。目录响应为 `{version,bytes,files}`，文件项含 `id,path,size,chars,kind,summary,pinned,current`。按当前章节、置顶、路径排序。版本号是字符串，所有写入需提交刚读取的 `version`，过期返回 409。更新成功返回新目录。网络中断后先刷新查看实际结果。
+
+| 方法与后缀 | 请求及约束 |
+| --- | --- |
+| GET 根路径 | 返回本战役的目录和正文总字节数 |
+| POST `/import` | `{version,files:[{path,base64}]}` 或 `{version,zip}`，后者为 ZIP 的标准 Base64，均无 data URL 前缀。认证后在写事务之外解析，提交时复核席位和版本。整批成功或整批拒绝，不覆盖同路径资料 |
+| POST `/update` | `{version,id,kind,summary,pinned,current}`。分类为 `story/world/npc/rules/chapter/other` 之一，摘要最多 300 字符。两个标记为布尔值。置顶最多 4 份，设为当前章节会清除上一个标记 |
+| POST `/delete` | `{version,id}`。仅删除当前战役的指定文件，前端先确认 |
+| POST `/query` | `{op:"list",offset?}`、`{op:"search",q,offset?}` 或 `{op:"read",id,offset?,limit?}`。不能提供服务器路径、房间或席位。查无文件返回 404 |
+
+查询返回 `room,version,op,next`。列表和搜索另有 `items`，一页至多 30 条，搜索词 1–100 字符，精确匹配路径、摘要或正文，命中含 `id,path,snippet,offset`。阅读返回 `id,path,chars,offset,text`，offset 是从 0 开始的 Unicode 字符位置，limit 默认 4000、最大 4000。查询结果受 12000 字节 JSON 预算限制，务必使用 `next` 作为同类查询下一页的 `offset`，直到为 null。搜索结果中的单条 offset 用于跳读，和搜索分页游标不同。
+
+导入限额和格式见[用户说明](../README.md#导入限制)。禁止把路径用作主机路径、把正文插入 HTML 或加载其中的外部资源。文件夹上传仅包含浏览器给出的相对路径和字节。ZIP 仅内存解码，校验本地头、目录、偏移、解压大小、CRC、文件类型和路径冲突，目录表上限 512 KiB。
+
+AI 主持只在有效任务的 `GET /api/bridge/state` 收到有界目录和摘录。桥接经 `POST /api/bridge/action` 发送 `{id,job,accessRevision,op:"library.query",data:{room,version,...查询参数}}`。逐次复核租约、任务和权限，返回原始查询结果，不加入时间线、草稿或持久动作回执。修改资料后对尚未执行动作的主持任务换发任务 ID。已提交动作或正在结算时先完成该轮，再修改资料，防止动作重放。
 
 ### 模组、声音与封存
 

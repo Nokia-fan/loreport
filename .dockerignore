@@ -8,6 +8,8 @@
 !admin.py
 !agent_accounts.py
 !helpers.py
+!campaign_library.py
+!library_ingest.py
 !loreport_cli/
 !loreport_cli/__init__.py
 !loreport_cli/errors.py
