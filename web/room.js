@@ -1,3 +1,4 @@
+import { createLibraryEntry } from "/library.js";
 import { renderGame } from "./game.js";
 import { renderScenes } from "./scenes.js";
 import { agentAddress, agentInstructions, copyAgentInstructions, inviteSiteInfo, legacyAiSeatNote, mentionNotice } from "./agents.js";
@@ -1850,15 +1851,18 @@ export function mountRoom(root, ctx) {
     syncComposerMediaState();
   };
 
+  const archiveEntry = createLibraryEntry("room-small-button");
   const library = () => {
     const container = q("[data-library]");
     const archived = !!view.archived || !!view.siteArchived;
     const canCards = can("cards");
     const canCombat = can("combat");
     const canModules = can("modules");
+    const archiveKey = archiveEntry.sync(view, mySeat());
     const manageNpcs = canManageNpcs();
     const npcList = normalizeNpcIdentities(view);
     const signature = JSON.stringify([
+      archiveKey,
       view.modules,
       npcList.map((n) => [n.id, n.name, n.avatar || "", n.moduleId || ""]),
       canCards,
@@ -1891,12 +1895,13 @@ export function mountRoom(root, ctx) {
     newBtn.dataset.action = "module-new";
     newBtn.hidden = archived || !canModules;
     headBtns.append(newBtn);
+    if (archiveKey) headBtns.append(archiveEntry.button);
     head.append(headTitle, headBtns);
 
     const listWrap = dom("div", "room-library-list");
     const modules = view.modules || [];
     if (!modules.length) {
-      listWrap.append(dom("div", "room-panel-empty", "还没有模组或 NPC 模板。"));
+      listWrap.append(dom("div", "room-panel-empty", "还没有手动录入的模组或 NPC 模板。"));
     } else {
       for (const m of modules) {
         const template = isTemplate(m.kind);
@@ -3395,6 +3400,7 @@ export function mountRoom(root, ctx) {
     },
     destroy() {
       destroyed = true;
+      archiveEntry.destroy();
       clearOnboarding();
       closeDialogSafely(activeBackdropDialog);
       closeDialogSafely(activeNpcDialog?.dialog);

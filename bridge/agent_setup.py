@@ -615,6 +615,12 @@ def exchange_command(command, argv):
             action="store_true",
             help="include more notes and character details",
         )
+    elif command == "library":
+        parser.add_argument("--key", required=True, metavar="HEX")
+        parser.add_argument("op", choices=("list", "search", "read"))
+        parser.add_argument("--q", help="literal search term")
+        parser.add_argument("--id", help="campaign file ID")
+        parser.add_argument("--offset", type=int, default=0)
     elif command == "read-image":
         parser.add_argument("--key", required=True, metavar="HEX")
         parser.add_argument("--event", required=True, metavar="EVENT_ID")
@@ -640,7 +646,7 @@ def exchange_command(command, argv):
     if marker.is_file():
 
         def dispatch(name, payload):
-            if name not in ("next_turn", "reply", "status", "read_image"):
+            if name not in ("next_turn", "reply", "status", "read_image", "campaign_library"):
                 raise ValueError("unknown tool")
             return portable.exchange_tool(directory, name, payload)
 
@@ -659,6 +665,10 @@ def exchange_command(command, argv):
             payload["history"] = args.history
         if args.detail:
             payload["detail"] = True
+    elif command == "library":
+        if dispatch is None:
+            raise client.BridgeError("Use library.query in a continuing reply for single-room bridges.")
+        payload = {k: v for k, v in vars(args).items() if k != "exchange" and v is not None}
     elif command == "read-image":
         event_val = int(args.event) if args.event.isdigit() else args.event
         payload = {
@@ -671,7 +681,7 @@ def exchange_command(command, argv):
         if len(raw) > client.MAX_FILE:
             raise client.BridgeError("Reply JSON is too large.")
         payload = json.loads(raw)
-    tool = {"next-turn": "next_turn", "read-image": "read_image"}.get(command, command)
+    tool = {"next-turn": "next_turn", "read-image": "read_image", "library": "campaign_library"}.get(command, command)
     if dispatch is not None:
         result = dispatch(tool, payload)
     elif command == "status":
@@ -1078,7 +1088,7 @@ def main(argv=None):
                 return deepseek_qq.serve(argv[1:])
             emit(deepseek_qq.binding_command(argv[0], argv[1:], bundle_path(), python_executable()))
             return 0
-        if argv and argv[0] in ("mcp", "next-turn", "reply", "status", "read-image"):
+        if argv and argv[0] in ("mcp", "next-turn", "reply", "status", "read-image", "library"):
             return exchange_command(argv[0], argv[1:])
         if argv and argv[0] in ("wake", "wake-status", "wake-stop", "_wake-worker"):
             return wake_command(argv[0], argv[1:])

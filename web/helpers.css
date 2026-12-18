@@ -1,0 +1,80 @@
+.helper-panel {
+  --helper-accent: var(--accent, var(--c-primary-active));
+  --helper-soft: var(--accent-soft, var(--c-primary-soft));
+  --helper-line: var(--border-default, var(--c-hairline));
+  background: var(--bg-surface, var(--c-surface-elevated));
+  grid-column: 1 / -1;
+  min-width: 0;
+  margin-block: .75rem;
+  padding: .75rem;
+  border: 1px solid var(--helper-line);
+  border-radius: .65rem;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+.helper-panel summary { cursor: pointer; font-weight: 650; color: var(--helper-accent); }
+.helper-panel summary small { margin-inline-start: .8em; font-weight: 400; }
+.helper-panel[open] summary { padding-bottom: .5rem; border-bottom: 1px solid var(--helper-line); }
+.helper-panel p { margin: .4rem 0; font-size: .9em; }
+.helper-panel p:empty { display: none; }
+.helper-panel .helper-content, .helper-panel .helper-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .55rem;
+  min-width: 0;
+}
+.helper-panel .helper-card, .helper-panel fieldset {
+  margin: 0;
+  min-width: 0;
+  padding: .6rem;
+  border: 1px solid var(--helper-line);
+  border-radius: .45rem;
+}
+.helper-panel .helper-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .45rem;
+  align-items: center;
+}
+.helper-panel legend { font-weight: 600; padding: 0 .3rem; }
+.helper-panel .helper-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(8.25rem, 100%), 1fr));
+  margin-top: .4rem;
+  gap: .3rem;
+}
+.helper-panel .helper-options label {
+  display: flex;
+  gap: .4rem;
+  align-items: center;
+  min-height: 2.25rem;
+  margin: 0;
+  padding: .25rem .35rem;
+  border-radius: .35rem;
+  font-weight: 400;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.helper-panel .helper-options label:has(:checked) { background: var(--helper-soft); }
+.helper-panel .helper-options input[type=checkbox] {
+  width: 1rem;
+  height: 1rem;
+  min-height: 0;
+  margin: 0;
+  flex: none;
+  accent-color: var(--helper-accent);
+}
+.helper-panel :is(textarea, select, input[name=helperName]) {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  margin-top: .3rem;
+  padding: .55rem .65rem;
+  font: inherit;
+  color: inherit;
+  background: var(--bg-input, var(--c-canvas));
+  border: 1px solid var(--helper-line);
+  border-radius: .45rem;
+}
+.helper-panel textarea { resize: vertical; white-space: pre-wrap; }

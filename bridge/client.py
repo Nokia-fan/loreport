@@ -2150,7 +2150,10 @@ def request_json(
 
 
 class Server:
-    def __init__(self, base):
+    @staticmethod
+    def validate_url(base):
+        if not isinstance(base, str):
+            raise BridgeError("invalid server URL")
         p = urllib.parse.urlsplit(base)
         if (
             p.scheme not in ("http", "https")
@@ -2164,6 +2167,10 @@ class Server:
         # Remote bearer credentials require transport encryption.
         if p.scheme != "https" and not is_loopback(p.hostname):
             raise BridgeError("remote server must use HTTPS")
+        return p
+
+    def __init__(self, base):
+        p = self.validate_url(base)
         self.base = base.rstrip("/")
         self.origin = (
             p.scheme,
@@ -2390,14 +2397,14 @@ class Server:
             retry_stale=True,
         )
 
-    def action(self, op, data, identifier, job=None, *, timeout=30):
+    def action(self, op, data, identifier, job=None, *, timeout=30, access_revision=None):
         payload = {"op": op, "data": data, "id": identifier}
         if job is not None:
             payload["job"] = job
-        if (
-            job or op == "bridge.reply"
-        ) and getattr(self, "expected_access", None) is not None:
-            payload["accessRevision"] = self.expected_access
+        if access_revision is None:
+            access_revision = getattr(self, "expected_access", None)
+        if (job or op == "bridge.reply") and access_revision is not None:
+            payload["accessRevision"] = access_revision
         return request_json(
             self.base + "/api/bridge/action",
             payload,
@@ -2406,6 +2413,26 @@ class Server:
             pool=self._api_pool,
             retry_stale=True,
         )
+
+    def library_query(self, snapshot, job_id, data, identifier):
+        from bridge import wake_transports as wake
+
+        library = wake._authorized_library(snapshot)
+        if (
+            not library or not job_id or not isinstance(data, dict)
+            or data.get("op") not in ("list", "search", "read")
+            or len(wake._encode(data)) > 4096
+        ):
+            raise ValueError("library query rejected")
+        fields = wake._fields(data, ("op", "q", "id", "offset", "limit"))
+        fields.update(room=snapshot["id"], version=library["version"])
+        answer = self.action(
+            "library.query", fields, identifier, job=job_id,
+            access_revision=snapshot.get("accessRevision"),
+        )
+        if not wake._library_result(answer, snapshot, library) or answer["op"] != data["op"]:
+            raise ValueError("library query result rejected")
+        return answer
 
     def fail_job(self, job_id, reason, *, stage="generate", timeout=10):
         if not self.lease or not job_id:
@@ -2604,8 +2631,11 @@ def active_turn(memory, job):
 
 
 def job_scope(view, job):
+    from bridge import wake_transports as wake
+
     me = view.get("me", {})
     event = job.get("event")
+    library = wake._library(view, job.get("channel"))
     return archive_hash(
         [
             me.get("role"),
@@ -2615,7 +2645,7 @@ def job_scope(view, job):
             job.get("channel"),
             job.get("text"),
             event_fingerprint(event) if isinstance(event, dict) else None,
-        ]
+        ] + ([[view["id"], library["version"]]] if library else [])
     )
 
 
@@ -2705,6 +2735,7 @@ class FileAdapter:
         self.scope = uuid.uuid4().hex if strict_access and scope is None else scope
         self.strict_access = strict_access
         self.access_revision = None
+        self.library_validation = None
         self.receipts = {}
         self.pending_replies = {}
 
@@ -2747,7 +2778,11 @@ class FileAdapter:
 
     def exchange_key(self, job):
         key = turn_key(job)
-        if self.strict_access:
+        # A new proof must never be paired with an older immutable request.
+        if self.strict_access or (
+            self.library_validation and job["id"] in self.library_validation["proofs"]
+            and not job.get("channel", "").startswith("terminal/")
+        ):
             return archive_hash([self.scope, self.access_revision, key])
         return archive_hash([self.scope, key]) if self.scope is not None else key
 
@@ -2819,6 +2854,9 @@ class FileAdapter:
                 # Terminal text belongs only in the live request, never a
                 # second raw copy or the persistent generation cache.
                 if str(job.get("channel", "")).startswith("terminal/"):
+                    snapshot = dict(context.get("snapshot", {}))
+                    snapshot.pop("library", None)
+                    context = dict(context, snapshot=snapshot)
                     source = {"job": view["job"], "context": context}
                     atomic_json(private / (key + ".json"), {"context": context})
                 else:
@@ -2849,6 +2887,11 @@ class FileAdapter:
                 "active": sorted(active),
                 "seat": self.identity,
                 "expires": 0 if offline else time.time() + 60,
+                **(
+                    {"libraryValidation": self.library_validation}
+                    if active and self.library_validation and not offline
+                    else {}
+                ),
                 **(
                     {"accessRevision": self.access_revision}
                     if self.strict_access
@@ -2941,7 +2984,40 @@ def _valid_optional_fields(parsed):
     return True
 
 
+def _has_library_query(intents):
+    rows = intents if isinstance(intents, list) else [intents]
+    return any(isinstance(row, dict) and row.get("op") == "library.query" for row in rows)
+
+
+def _library_reply(response):
+    """Recognize a lookup before any optional-field or speech fallback."""
+    intents = response.get("intents") if isinstance(response, dict) else None
+    if not _has_library_query(intents):
+        return None
+    if (
+        not isinstance(intents, list) or len(intents) > 20
+        or not valid_reply(response.get("text"))
+        or any(
+            not isinstance(row, dict) or not isinstance(row.get("op"), str)
+            or (row["op"] == "library.query" and not isinstance(row.get("data"), dict))
+            for row in intents
+        )
+    ):
+        raise BridgeError("invalid library query response")
+    # Preserve indices for rejected action receipts in process_once.
+    return {"text": response["text"], "intents": intents, "continue": True}
+
+
+def _reject_unparsed_lookup(text):
+    if re.search(r'"intents"\s*:', text) and re.search(r'"op"\s*:\s*"library\.query"', text):
+        raise BridgeError("invalid library query response")
+
+
 def _model_reply(parsed, *, embedded=False):
+    if lookup := _library_reply(parsed):
+        if embedded and not parsed.keys() <= MODEL_RESPONSE_KEYS:
+            raise BridgeError("invalid embedded library query response")
+        return lookup
     if not isinstance(parsed, dict) or not isinstance(parsed.get("text"), str):
         return None
     # Within narrative prose only the documented envelope distinguishes a
@@ -3026,6 +3102,7 @@ def parse_model_response(text):
         extracted = _extract_fenced_structured_json(candidate)
         if extracted is not None:
             return extracted
+        _reject_unparsed_lookup(candidate)
     return {"text": text}
 
 
@@ -3440,7 +3517,11 @@ def edit_memory(memory, persona_root, op, request):
         else memory.root / ("persona.json" if name == "persona-local.json" else name)
     )
     if op == "memory.read":
-        text = json.dumps(load_json(path, {}), ensure_ascii=False)
+        value = load_json(path, {})
+        if name == "snapshot.json" and isinstance(value, dict):
+            # A device administrator is not necessarily a module reader.
+            value.pop("library", None)
+        text = json.dumps(value, ensure_ascii=False)
         if len(text) > 140000:
             raise BridgeError(
                 "memory entry too large for private relay; inspect locally"
@@ -3805,6 +3886,12 @@ def process_once(
         if (turn := scoped_turn(memory, view, job)) is not None
     ]
     if isinstance(adapter, FileAdapter):
+        adapter.access_revision = synced_access
+        adapter.library_validation = (
+            {"site": server.base, "proofs": state["libraryProofs"]}
+            if isinstance(server, Server) and view.get("library") and state.get("libraryProofs")
+            else None
+        )
         adapter.bind(manifest)
         adapter.sync_active(jobs)
     memory.sync(view, state.get("cursor"))
@@ -3992,6 +4079,7 @@ def process_once(
                             adapter._media_env = None
                     else:
                         result = adapter.respond(job, ctx)
+                result = _library_reply(result) or result
                 if result is not None and "aside" in result:
                     result = dict(
                         result, text=render_speech(result.get("text"), result["aside"])
@@ -4096,9 +4184,20 @@ def process_once(
             memory.sync(latest_view, cursor)
             synced_access = latest_view.get("accessRevision")
         intents = result.get("intents", [])
+        querying = _has_library_query(intents)
         if not isinstance(intents, list) or len(intents) > 20:
             print("invalid intents rejected", file=sys.stderr)
             intents = []
+        if querying:
+            # A lookup is never a chat message or a notebook proposal.
+            result.pop("memory", None)
+            result["_bridge_rejected"] = list(result.get("_bridge_rejected", [])) + [
+                i for i, item in enumerate(intents)
+                if not isinstance(item, dict) or item.get("op") != "library.query"
+            ]
+            result["continue"] = True
+            if job["step"] >= MAX_STEPS - 1:
+                result["text"] = "本轮查阅次数已用完，请重新唤醒我。"
         receipts = deliver_intents(server, job, memory, result, intents)
         try:
             # Direct files and cached replies need the same check as MCP, on
@@ -4167,9 +4266,12 @@ def valid_reply(value):
 
 
 def deliver_intents(server, job, memory, result, intents):
+    from bridge import wake_transports as wake
+
     identifier = str(job["id"])
     step_key = ":step:" + str(job["step"]) if job["step"] else ""
     receipts = result.setdefault("_bridge_receipts", [])
+    queries = sum(row.get("op") == "library.query" for row in receipts)
     for index, intent in enumerate(intents[len(receipts) :], start=len(receipts)):
         op = intent.get("op") if isinstance(intent, dict) else None
         receipt = {
@@ -4183,7 +4285,25 @@ def deliver_intents(server, job, memory, result, intents):
             and result.get("continue") is not True
             and valid_reply(result.get("text"))
         )
-        if (
+        if op == "library.query":
+            queries += 1
+            snapshot = memory._load_snapshot()
+            if (
+                queries > 3 or job["step"] >= MAX_STEPS - 1
+                or index in result.get("_bridge_rejected", [])
+                or not wake._library(snapshot, job.get("channel"))
+            ):
+                receipt["error"] = "library query rejected"
+            else:
+                try:
+                    receipt["result"] = server.library_query(
+                        snapshot, identifier, intent.get("data"),
+                        "job:" + identifier + step_key + ":intent:" + str(index),
+                    )
+                    receipt["ok"] = True
+                except (HTTPFailure, ValueError):
+                    receipt["error"] = "library query rejected"
+        elif (
             not isinstance(op, str)
             or not isinstance(intent.get("data"), dict)
             or not (

@@ -2,7 +2,30 @@
 
 **接手位置**　当前位于仓库根目录。这是一个多人联机跑团工作台，人类和 AI 都能担任 KP 或 PL。Python 服务管理房间、骰点与持久化数据，浏览器呈现当前席位获准看到的内容，AI 通过独立的本地 Harness 接入。
 
-## 当前交接点 · 2026-12-16（PR #16 聊天图片、头像与团桌背景）
+## 当前交接点 · 2026-12-18（战役资料库审查修复）
+
+- **上传**　`server.py`、`campaign_library.py` 在解析资料请求前核验会话和本团权限，提交时复核。`library_ingest.py` 拒收 Unix ZIP 中带执行位的文件，保留正常目录，修正 GIF、PDF 格式说明文字误判。文件夹接口只能校验浏览器提供的相对路径和字节。
+- **主持查阅**　`bridge/client.py`、`bridge/dsh.py` 和 `bridge/wake_transports.py` 在裁剪动作和回退为普通发言之前识别查询轮。`integrations/mcp_stdio.py` 交付含资料的缓存任务前向原站点核实租约、席位、权限版本、任务及资料版本。`bridge/portable.py` 的本地工作统计保持离线。独立复审发现单房间桥接在其他席位改权后仍复用旧快照，已复现并修正交换键。服务端、常驻桥接和 MCP / CLI 需配套升级，详见[桥接说明](bridge/README.md#战役资料库)。本次只合并仓库，未部署。
+- **回归**　`PYTHONUTF8=1 py -3.11 -B -W default -m unittest discover -s tests -k library_ -k test_campaign_library. -k test_helper -k test_bridge. -k test_bridge_live. -k test_agent_download. -k test_storage_upgrade. -k test_dsh. -k test_wake_transports. -k test_turn_context. -k test_mcp. -k test_portable_bridge. -k test_agent_accounts. -k test_p2_consolidation. -v` 通过 219 项，因 Windows 无符号链接权限跳过 1 项。补入改权场景后，用 `git archive` 导出暂存树，将 `BYOH_PREVIOUS_SOURCE` 指向 `4ae74a9` 的独立归档，运行 `py -3.11 -B -W default -m unittest discover -s tests -k library_ -k test_campaign_library. -k test_helper -k test_previous_release. -k test_agent_download. -k test_mcp. -v`，62 项全过。归档内运行 `py -3.11 -B tests/library_browser.py`，经典 1280、V2 390、V3 360 三种 Chrome 视口全过。Ruff、`git diff --check`、`codegraph sync` 通过。未使用外部模型或正式数据库。
+
+## 上一交接点 · 2026-12-18（战役资料库）
+
+- **工作区**　在 `codex/scoped-helper-agent` 的 `2e5686c` 基础上开发，本轮将资料库与辅助 Agent 的两处修复一并提交到功能分支供审查。原有部署记录和 HTTPS 测试改动另留本地，未部署或打开正式数据库。入口和容量见[使用说明](README.md#战役资料库)，管理接口见[前端合约](docs/frontend-api.md#library)，主持查阅见[桥接说明](bridge/README.md#战役资料库)。发布时先备份，SQLite v4 → v5 自动迁移后旧程序需恢复旧库。已有 AI 需更新常驻桥接及配套客户端。
+- **实现与复核**　`library_ingest.py` 校验文件和 ZIP，仅内存解码。`campaign_library.py`、`storage.py`、`server.py` 与 `room.py` 按房间、席位、文件、任务及版本授权，`web/library.js`、`web/library.css` 共用三版界面。独立审查覆盖上传、迁移和桥接。按复核修正中文跳读、空闲与冻结时的摘录、查询夹带动作及资料更新导致的任务失效。`scheduler.py` 为尚未执行操作的主持任务换发 ID，已有动作时拒绝本次修改以防重放。未改旧模组存储，不把新资料库权限附加给个人辅助凭证。
+- **AI 验收**　`bridge/client.py`、`bridge/turn_context.py`、`bridge/wake_transports.py` 和 `bridge/dsh.py` 接通只读查询续轮，`bridge/portable.py`、`bridge/agent_setup.py` 与 `integrations/mcp_stdio.py` 支持大厅直接查阅。回环站点实测下载包的 MCP 搜索、CLI 跳到 18000 字处及换房失效。本地模拟 HTTP 模型完成搜索、读取 24000 字后的线索、最终发言，查询轮未执行夹带的发言。201 份资料测试可搜到首轮目录外的内容。无外部模型推理或真实 QQ 验收。
+- **Python**　用 `git archive 2e5686c` 的临时导出作为 `BYOH_PREVIOUS_SOURCE`，执行 `PYTHONUTF8=1 py -3.11 -B -W default -m unittest discover -s tests -v`，752 项中 744 通过、8 跳过、0 失败（两项符号链接，Linux 沙箱、POSIX 环境变量与 FIFO 各一项，外部 QQ 工程三项）。全量启动后补充两项测试和快照过滤等收尾改动。最终执行 `PYTHONUTF8=1 py -3.11 -B -W default -m unittest discover -s tests -k test_campaign_library. -k test_library_ingest. -k test_library_bridge. -k test_bridge_live.LiveBridgeTests.test_library_ -k test_library_live_mcp -k test_agent_download. -k test_storage_upgrade.`，3.11 和同参数 3.14 各 41/41，均无跳过。3.14 首次缺 h11，临时 PYTHONPATH 引入本机纯 Python h11 0.16.0 后通过，未改系统环境。
+- **Chrome 与打包**　`PYTHONUTF8=1 py -3.11 -B tests/<脚本>.py` 分别执行 `library_browser`、`browser_acceptance`、`v2_browser_acceptance`、`v3_browser_acceptance`、`frontend_render_acceptance`，5 组通过、0 跳过。资料库最终版另验经典 1280、V2 390、V3 360 三种桌面 Chrome 视口，3/3 通过，含越界 ZIP 原子拒绝、同名异目录、HTML 纯文本、删除和封存后关窗。按 Docker 清单组装独立目录并解压 Colab 包，两者的 Agent / 辅助客户端共 4 个包 CRC 通过，均能运行 Agent 的 `library --help`，未构建实际镜像或运行云端。Ruff、4 份 JS 的 Node 模块语法检查、`git diff --check` 与 `codegraph sync` 通过。
+
+## 上一交接点 · 2026-12-18（我的 AI · 辅助 Agent）
+
+- **审查修复**　基于 `2e5686c`，本地 `helpers.py` 与 `tests/test_helpers.py` 修复 AI 资料交集丢失队友公开血量、NPC 卡片及发言携带头像的问题，保留本人视图。新增两项测试先复现再通过，独立复核未发现阻塞项。执行 `PYTHONUTF8=1 py -3.11 -B -W default -m unittest discover -s tests -k test_helper -k test_media. -k test_game. -k test_turn_context. -k test_module_save_from_file_and_show`，75 通过、0 跳过。`py -3.11 -B tests/helpers_browser.py` 三版 Chrome 3/3 通过。`py -3.11 -m ruff check helpers.py tests/test_helpers.py`、`git diff --check`、`codegraph sync` 通过。两处修复随战役资料库一并提交，未部署。
+- **模组读取核查**　未改模组机制。临时站点用人类 CLI 分别导入主线、王国、教会、地理四个 Markdown 文件。每份 400 字时默认领单能读完全部。每份 6000 个汉字时，KP 和获授 modules 的副主持桥接收全，PL 收到空列表。默认 MCP 和 Codex/DSH 提示构造分别保留 1200、1200、152、0 字，MCP detail 保留 4000、2976、720、156 字，QQ 公开投影不带模组。以上为两组本地入参检查，不含模型推理。参见 `room.py`、`bridge/turn_context.py` 和 `bridge/wake_transports.py`。
+- **范围**　`web/agents.js` 与三版入口共用 `web/helpers.js`、`web/helpers.css`。按房间授权本人及当前派入的自有 AI 各自可读的资料，AI 视图以双方实时可见范围为限。操作独立勾选。辅助端不占席，以本人人类席位发言、掷骰或结束自己的行动。见[使用说明](README.md#让辅助-agent-替我操作)、[授权接口](docs/frontend-api.md#helpers)和[命令说明](docs/cli.md#辅助-agent-客户端)。
+- **实现与升级**　`helpers.py`、`server.py`、`admin.py`、`storage.py` 和 `loreport_cli/helper.py`。SQLite v3 → v4 新增授权表和离席清理触发器，部署前应备份。10 分钟一次性码，独立凭证 30 天有效。退出网页不撤权。独立审查后修正迷雾坐标、公开状态交集和配对码时钟偏差。已同步 Docker 与 Colab 清单。本轮只推送功能分支供审查，未部署，未触碰运行库。
+- **全量回归**　中途执行 `py -3.11 -B -W default -m unittest discover -s tests -v`，722 项中 710 通过、9 跳过、3 项 Windows 子进程输出解码报错。用 `PYTHONUTF8=1` 和同一命令分别加 `-k local_preview_cancel -k invalid_master_does`（2/2）及 `-k test_helper -k single_tool_real_stdio_source -k test_agent_download`（17/17，含最终版 15 项辅助测试），均无跳过，3 项报错均已通过。另用 `git archive 116e3f8` 的临时导出设置 `BYOH_PREVIOUS_SOURCE`，`py -3.11 -B -m unittest discover -s tests -p test_previous_release.py` 通过 1/1。其余 8 项跳过涉及两项符号链接、Linux 沙箱、POSIX 特殊文件与环境变量、三项外部 QQ 工程。最终补测覆盖新增的图片访问与下载、迷雾、代演保护和封存。
+- **Chrome 与打包**　`py -3.11 -B tests/<脚本>.py` 分别运行 `helpers_browser`、`lobby_agents_browser` 和 `hosts_browser`，3 组通过、0 跳过。新流程在经典版 1240、V2 390、V3 360 像素宽度下验证授权、摘要、配对、改权与撤销。临时站点下载的独立客户端已真实代发并读取图片，未调用外部模型。按 Dockerfile 和 .dockerignore 在空目录核对导入与两个下载包 CRC（21 项和 5 项），Colab 源码包解压后导入打包通过，未实建镜像。通过 `py -3.11 -m ruff check`、两份 JS 的 `node --input-type=module --check`、`git diff --check` 和 `codegraph sync`。
+
+## 上一交接点 · 2026-12-16（PR #16 聊天图片、头像与团桌背景）
 
 [PR #16](https://github.com/hedanbaomi/loreport/pull/16) 对应 [#15](https://github.com/hedanbaomi/loreport/issues/15)，审查基线 `5966848`，原提交 `bb6d5a1`。玩家操作见 [README](README.md#发图换头像和设置背景)，接口见[前端合约](docs/frontend-api.md#图片上传与读取)，看图范围和升级步骤见[桥接说明](bridge/README.md#聊天图片)。本轮范围止于仓库合并，未更新公网服务。
 

@@ -1,6 +1,7 @@
 """End-to-end bridge tests against the actual server and an isolated local model."""
 
 import json
+import base64
 import hashlib
 import io
 import tempfile
@@ -102,6 +103,229 @@ class LiveBridgeTests(unittest.TestCase):
     def wake(self):
         self.human("ai.wake", {"seat": self.seat})
         return self.server.state()["jobs"][0]
+
+    def library_fixture(self):
+        route = "/api/rooms/" + self.room_id + "/library"
+        raw = ("海浪" * 12000 + "约定灯号 蓝绿红").encode()
+        body = {"version": "0", "files": [{"path": "港口/秘密.md", "base64": base64.b64encode(raw).decode()}]}
+        inventory = self.browser.api(route + "/import", body)
+        self.human("seat.update", {"seat": self.seat, "role": "kp"})
+        return route, inventory["version"], inventory["files"][0]["id"]
+
+    def test_library_probe_rechecks_role_job_and_version(self):
+        route, version, fid = self.library_fixture()
+        self.assertNotIn("library", self.server.state()["view"])
+        job = self.wake()
+        view = self.server.state()["view"]
+        read = {"op": "read", "id": fid, "offset": 24000}
+        def fetch(snapshot, jid):
+            return self.server.library_query(snapshot, jid, read, "probe")
+
+        self.assertEqual(fetch(view, job["id"])["text"], "约定灯号 蓝绿红")
+        self.assertEqual(self.server.state()["view"]["revision"], view["revision"])
+        with self.assertRaises(HTTPFailure):
+            fetch(view, "nonexistent")
+        inventory = self.browser.api(route + "/update", {
+            "id": fid, "version": version, "current": True, "pinned": True,
+            "kind": "chapter", "summary": "灯塔",
+        })
+        current = self.server.state()
+        new_job = current["jobs"][0]["id"]
+        self.assertNotEqual(new_job, job["id"])
+        self.assertEqual(current["view"]["library"]["index"][0]["summary"], "灯塔")
+        self.assertEqual(len(current["view"]["library"]["excerpts"][0]["text"]), 512)
+        with self.assertRaises(HTTPFailure):
+            fetch(view, job["id"])
+        with self.assertRaises(HTTPFailure):
+            fetch(current["view"], job["id"])
+        self.assertEqual(fetch(current["view"], new_job)["text"], "约定灯号 蓝绿红")
+        self.human("seat.update", {"seat": self.seat, "role": "pl"})
+        self.assertNotIn("library", self.server.state()["view"])
+        with self.assertRaises(HTTPFailure):
+            fetch(current["view"], new_job)
+        self.human("seat.update", {"seat": self.seat, "role": "kp"})
+        job = self.wake()
+        current = self.server.state()
+        self.browser.api(route + "/delete", {"id": fid, "version": inventory["version"]})
+        self.assertNotIn("library", self.server.state()["view"])
+        with self.assertRaises(HTTPFailure):
+            fetch(current["view"], job["id"])
+
+    def test_cached_library_turn_is_checked_before_the_next_sync(self):
+        route, version, fid = self.library_fixture()
+        self.browser.api(route + "/update", {
+            "id": fid, "version": version, "current": False, "pinned": True,
+            "kind": "chapter", "summary": "灯塔",
+        })
+        self.human("chat.send", {"channel": "ic", "text": "问路", "mentions": [self.seat]})
+        adapter = FileAdapter(self.root / "exchange")
+        process_once(self.server, self.memory, adapter, self.owner["id"], self.policy)
+        turn = mcp_stdio.tool(adapter.root, "next_turn", {})
+        key = turn["key"]
+        library = turn["context"]["snapshot"]["library"]
+        self.assertEqual(len(library["excerpts"][0]["text"]), 512)
+        self.assertTrue(mcp_stdio.next_wake(adapter.root, key=key))
+        manifest = client.load_json(adapter.root / "active.json")
+        job = turn["job"]["id"]
+        proof = manifest["libraryValidation"]["proofs"][job]
+        self.assertNotIn(proof, json.dumps(turn))
+        self.assertNotIn(self.server.lease, json.dumps(manifest))
+        with patch.object(client, "request_json", side_effect=client.TransportError("offline")):
+            self.assertIsNone(mcp_stdio.next_wake(adapter.root, key=key))
+        changed = dict(manifest, libraryValidation={"site": self.server.base, "proofs": {job: "0" * 64}})
+        atomic_json(adapter.root / "active.json", changed)
+        self.assertEqual(mcp_stdio.tool(adapter.root, "next_turn", {}), {"waiting": True})
+        atomic_json(adapter.root / "active.json", manifest)
+        self.assertTrue(mcp_stdio.next_wake(adapter.root, key=key))
+        self.browser.api(route + "/delete", {"id": fid, "version": library["version"]})
+        # No new process_once: even the still-live local exchange must not serve this.
+        self.assertEqual(mcp_stdio.tool(adapter.root, "next_turn", {"key": key}), {"waiting": True})
+        self.assertIsNone(mcp_stdio.next_wake(adapter.root, key=key))
+        with self.assertRaises(ValueError):
+            mcp_stdio.tool(adapter.root, "reply", {"key": key, "text": "旧版本"})
+        self.assertFalse((adapter.root / (key + ".response.json")).exists())
+
+    def test_library_turn_refreshes_after_another_seat_changes_access(self):
+        self.library_fixture()
+        other = self.human("seat.add", {"name": "同行", "persona": "导游"})["seat"]
+        self.wake()
+        adapter = FileAdapter(self.root / "exchange")
+
+        def sync():
+            process_once(self.server, self.memory, adapter, self.owner["id"], self.policy)
+            return mcp_stdio.tool(adapter.root, "next_turn", {})
+
+        initial = sync()
+        self.human("seat.update", {"seat": other, "role": "assistant", "permissions": ["modules"]})
+        self.assertEqual(mcp_stdio.tool(adapter.root, "next_turn", {}), {"waiting": True})
+        refreshed = sync()
+        self.assertEqual(refreshed["job"]["id"], initial["job"]["id"])
+        self.assertNotEqual(refreshed["key"], initial["key"])
+        self.assertEqual(mcp_stdio.tool(adapter.root, "next_turn", {"key": initial["key"]}), {"waiting": True})
+
+    def test_library_cached_query_rejects_revoked_lease(self):
+        self.library_fixture()
+        self.wake()
+        adapter = FileAdapter(self.root / "exchange")
+
+        def sync():
+            process_once(self.server, self.memory, adapter, self.owner["id"], self.policy)
+
+        sync()
+        initial = mcp_stdio.tool(adapter.root, "next_turn", {})
+        mcp_stdio.tool(adapter.root, "reply", {
+            "key": initial["key"], "text": "查阅", "continue": True,
+            "intents": [{"op": "library.query", "data": {"op": "search", "q": "约定灯号"}}],
+        })
+        sync()
+        sync()
+        turn = mcp_stdio.tool(adapter.root, "next_turn", {})
+        self.assertIn("蓝绿红", json.dumps(turn["job"]["action_receipts"], ensure_ascii=False))
+        self.server.connect(self.credential, self.memory.manifest())
+        self.assertEqual(mcp_stdio.tool(adapter.root, "next_turn", {}), {"waiting": True})
+
+    def test_library_loopback_model_search_read_reply_is_private(self):
+        _, _, fid = self.library_fixture()
+        self.wake()
+        prompts = []
+
+        class Reader(ModelHandler):
+            def do_POST(self):
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                prompts.append(json.loads(request["messages"][0]["content"]))
+                if len(prompts) == 1:
+                    data = {"op": "search", "q": "约定灯号"}
+                elif len(prompts) == 2:
+                    hit = prompts[-1]["job"]["action_receipts"][0]["result"]["items"][0]
+                    data = {"op": "read", "id": hit["id"], "offset": hit["offset"]}
+                else:
+                    data = None
+                message = {"text": "船长点亮了信号灯。"} if data is None else {
+                    "text": "查阅中", "continue": True,
+                    "intents": [
+                        {"op": "library.query", "data": data},
+                        {"op": "chat.send", "data": {"channel": "ic", "text": "不应发布"}},
+                    ],
+                }
+                body = json.dumps({"choices":[{"message":{"content":json.dumps(message)}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        model = ThreadingHTTPServer(("127.0.0.1", 0), Reader)
+        thread = threading.Thread(target=model.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(model.server_close)
+        self.addCleanup(model.shutdown)
+        adapter = HTTPAdapter(f"http://127.0.0.1:{model.server_port}/v1/chat/completions", "local-test")
+        for _ in range(3):
+            process_once(self.server, self.memory, adapter, self.owner["id"], self.policy)
+        self.assertEqual(len(prompts), 3)
+        self.assertNotIn("蓝绿红", json.dumps(prompts[0], ensure_ascii=False))
+        read = prompts[-1]["job"]["action_receipts"][0]["result"]
+        self.assertEqual((read["id"], read["text"]), (fid, "约定灯号 蓝绿红"))
+        events = self.server.state()["view"]["events"]
+        self.assertEqual([e["text"] for e in events if e["seat"] == self.seat], ["船长点亮了信号灯。"])
+        with self.app.db.transaction() as con:
+            self.assertFalse(con.execute("SELECT 1 FROM receipts WHERE result LIKE '%蓝绿红%'").fetchone())
+
+    def test_library_refreshes_pending_file_turn_and_preserves_committed_actions(self):
+        route, version, fid = self.library_fixture()
+        self.human("seat.update", {"seat": self.seat, "role": "assistant", "permissions": ["modules"]})
+        self.wake()
+        adapter = FileAdapter(self.root / "exchange")
+
+        def sync():
+            process_once(self.server, self.memory, adapter, self.owner["id"], self.policy)
+            return mcp_stdio.tool(adapter.root, "next_turn", {})
+
+        initial = sync()
+        self.assertEqual(initial["context"]["snapshot"]["library"]["version"], version)
+        new = self.browser.api(route + "/update", {
+            "id": fid, "version": version, "current": True, "pinned": False,
+            "kind": "chapter", "summary": "只供主持",
+        })
+        current = sync()
+        self.assertNotEqual(initial["key"], current["key"])
+        self.assertEqual(current["context"]["snapshot"]["library"]["version"], new["version"])
+        self.assertTrue(mcp_stdio.tool(adapter.root, "next_turn", {"key":initial["key"]})["waiting"])
+        private = client.edit_memory(self.memory, self.memory.root, "memory.read", {"path": "snapshot.json"})
+        self.assertNotIn("library", json.loads(private))
+        self.assertIn("library", self.memory.context()["snapshot"])
+        # An already committed roll must not be replayed by changing the job ID.
+        self.server.action("game.roll", {"expression": "1d6"}, "first-roll", job=current["job"]["id"])
+        from urllib.error import HTTPError
+
+        with self.assertRaises(HTTPError) as exc:
+            self.browser.api(route + "/delete", {"id": fid, "version": new["version"]})
+        self.assertEqual(exc.exception.code, 400)
+        self.assertEqual(self.browser.api(route), new)
+        self.assertEqual(self.server.state()["jobs"][0]["id"], current["job"]["id"])
+        mcp_stdio.tool(adapter.root, "reply", {"key": current["key"], "text": "已查阅"})
+        self.assertTrue(sync()["waiting"])
+        self.assertEqual(len(self.server.state()["view"]["game"]["rolls"]), 1)
+
+    def test_library_large_index_search_and_pins_stay_bounded(self):
+        route, version, _ = self.library_fixture()
+        files = [{"path": f"地理/海图{i:03}.md", "base64": base64.b64encode(
+            ("浪" * 900 + f"灯号{i:03}").encode()).decode()} for i in range(200)]
+        inventory = self.browser.api(route + "/import", {"files": files, "version": version})
+        for i in range(5):
+            inventory = self.browser.api(route + "/update", {
+                "id": inventory["files"][i]["id"], "version": inventory["version"],
+                "current": i == 4, "pinned": i < 4, "kind": "world", "summary": "海" * 300,
+            })
+        job = self.wake()
+        view = self.server.state()["view"]
+        preview = view["library"]
+        self.assertEqual(len(preview["excerpts"]), 5)
+        self.assertLessEqual(len(json.dumps(preview, ensure_ascii=False, separators=(",",":")).encode()), 20480)
+        self.assertTrue(preview["more"])
+        self.assertNotIn("海图199", json.dumps(preview, ensure_ascii=False))
+        hit = self.server.library_query(view, job["id"], {"op":"search","q":"灯号199"}, "search")["items"][0]
+        self.assertEqual(hit["path"], "地理/海图199.md")
 
     def test_terminal_file_turn_keeps_only_the_current_seat_job(self):
         adapter = FileAdapter(self.root / "exchange")

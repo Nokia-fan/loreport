@@ -1,0 +1,115 @@
+dialog.campaign-library {
+  --lib-line: var(--border-default, var(--c-hairline, #ddd));
+  --lib-accent: var(--accent, var(--c-primary-active, #8f412f));
+  --lib-soft: var(--accent-soft, var(--c-primary-soft, #f9ebe4));
+  --lib-card: var(--bg-surface-card, var(--c-surface-elevated, white));
+  width: min(980px, 96vw);
+  max-width: 96vw;
+  max-height: 94dvh;
+  margin: auto;
+  padding: clamp(12px, 2vw, 24px);
+  box-sizing: border-box;
+  border-radius: 16px;
+  border: 1px solid var(--lib-line);
+  background: var(--bg-surface, var(--c-surface-elevated, white));
+  color: var(--ink-primary, var(--c-ink, #202920));
+  font: 14px/1.55 system-ui, sans-serif;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  box-shadow: 0 20px 80px #0004;
+}
+.campaign-library::backdrop { background: rgba(8, 14, 19, .62); }
+.campaign-library [hidden] { display: none !important; }
+.campaign-library .library-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-block: 8px;
+}
+.campaign-library > .library-row {
+  margin-top: 0;
+  border-bottom: 1px solid var(--lib-line);
+  padding-bottom: 10px;
+}
+.campaign-library > .library-row strong { font-size: 1.35em; }
+.campaign-library > .library-row small { margin-right: auto; }
+.campaign-library [role=status] { color: var(--lib-accent); }
+.campaign-library [role=status].failed,
+.campaign-library [data-testid=library-delete] { color: var(--rule-dnd, #b13432); }
+.campaign-library [data-testid=library-delete] { margin-left: auto; }
+.campaign-library :is(button, input, select, textarea) {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--lib-line);
+  border-radius: 7px;
+  font: inherit;
+  background: var(--lib-card);
+  color: inherit;
+  max-width: 100%;
+  min-width: 0;
+  width: auto;
+  white-space: normal;
+}
+.campaign-library :is(button, summary, label) { cursor: pointer; }
+.campaign-library button:disabled { opacity: .45; cursor: default; }
+.campaign-library button:is(:hover:not(:disabled), [aria-pressed=true], [data-testid=library-save]) {
+  color: var(--lib-accent);
+  border-color: var(--lib-accent);
+  background: var(--lib-soft);
+}
+.campaign-library label { display: inline-flex; align-items: center; gap: 5px; }
+.campaign-library input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--lib-accent); }
+.campaign-library input[type=search] { flex: 1; }
+.campaign-library textarea { width: 100%; resize: vertical; }
+.campaign-library small { font-size: 12px; opacity: .85; }
+.campaign-library summary { padding: 4px 0; }
+.campaign-library .library-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  gap: 18px;
+  margin-top: 12px;
+  border-top: 1px solid var(--lib-line);
+  padding-top: 10px;
+}
+.campaign-library .library-split > * { min-width: 0; }
+.campaign-library [data-testid=library-list] {
+  max-height: 52dvh;
+  overflow: auto;
+  padding-right: 4px;
+}
+.campaign-library [data-testid=library-list] details {
+  padding-left: 7px;
+  border-left: 1px solid var(--lib-line);
+}
+.campaign-library [data-testid=library-list] button {
+  display: block;
+  text-align: start;
+  width: 100%;
+  margin-bottom: 4px;
+  overflow-wrap: anywhere;
+  height: auto;
+}
+.campaign-library [data-testid=library-list] small { display: block; }
+.campaign-library section { padding-top: 8px; }
+.campaign-library pre {
+  margin: 8px 0;
+  padding: 14px;
+  height: clamp(160px, 32dvh, 380px);
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--lib-card);
+  border: 1px solid var(--lib-line);
+  border-radius: 10px;
+  color: inherit;
+  font: 15px/1.8 system-ui, sans-serif;
+}
+@media (max-width: 680px) {
+  .campaign-library .library-split { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .campaign-library [data-testid=library-list] { max-height: 27dvh; }
+  .campaign-library > .library-row small { order: 1; width: 100%; }
+  .campaign-library > .library-row strong { margin-right: auto; }
+}

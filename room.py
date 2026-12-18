@@ -670,6 +670,9 @@ def project(con, room, seat, since=None, with_events=True):
             lambda: {"game": game.project(room, seat), "scenes": scenes.project(room, seat)},
         ),
     }
+    if (room.get("libraryCount") and can(seat, "modules") and not room.get("archived")
+            and room.get("kind", "campaign") == "campaign"):
+        projected["library"] = {"version": room["libraryVersion"], "count": room["libraryCount"]}
     if human(seat):
         projected["desktopBackground"] = media.project_background(con, room, seat)
     else:

@@ -1,3 +1,4 @@
+import { helperPanel } from "./helpers.js";
 import { mediaClient } from "./media-shared.js";
 import { createAvatarNode, openAvatarDialog, updateAvatarNode } from "./media-ui.js";
 
@@ -267,6 +268,9 @@ export function mountLobbyAgents(root, { api, actionId, rooms, notify, onAuthInv
         element("p", {"data-card-preview": "", "aria-live": "polite", hidden: true, style: "overflow-wrap:anywhere"}),
         element("div", {"data-persona-actions": "", hidden: true}, label("人格卡操作", element("select", {"data-persona-action": ""}, element("option", {value: "bind"}, "绑定或更换"), element("option", {value: "clear"}, "解除绑定"), element("option", {value: "status"}, "查看状态"))))),
       element("div", {"data-pair-instructions": ""}), element("div", {class: "lobby-agent-buttons"}, button("生成新配对码", "data-pair-new"), button("完成", "data-pair-close")))
+  );
+  root.querySelector(".lobby-agent-create").before(
+    helperPanel({ element, api, request, signal, address: agentAddress(), copyAgentInstructions })
   );
   const find = (selector, scope = root) => scope.querySelector(selector);
   const dialog = find("dialog");

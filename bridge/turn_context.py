@@ -238,6 +238,8 @@ def _receipts(receipts, game, audience, detail, *, me=None, seat=None):
     selected = []
     budget = 65536 if detail else 16384
     for receipt in receipts:
+        if receipt.get("op") == "library.query":
+            continue
         row = wake._fields(receipt, ("index", "op", "ok", "error"))
         answer = receipt.get("result")
         if isinstance(answer, dict) and answer.get("staged") is True:
@@ -488,6 +490,13 @@ def project(turn, args, *, local_documents=False, include_media_paths=True):
             me=me,
             seat=my_seat,
         )
+    if library := wake._library(snapshot, channel):
+        view["library"] = library
+        if "action_receipts" in job:
+            job["action_receipts"].extend(
+                wake._library_receipts(turn["job"]["action_receipts"], snapshot, library)
+            )
+            job["action_receipts"].sort(key=wake._receipt_index)
     scene = wake._project_scene(
         snapshot.get("scenes"), me, budget=16000 if detail else 6000
     )
@@ -526,6 +535,8 @@ def project(turn, args, *, local_documents=False, include_media_paths=True):
     if "events" in snapshot:
         view["events"] = list(reversed(recent))
     compact = {"snapshot": view} if "snapshot" in context else {}
+    if "library" in view:
+        compact["libraryGuide"] = wake.LIBRARY_GUIDE
     compact.update(
         background(context, job, detail=detail, include_notes=bool(history or detail))
     )

@@ -1,3 +1,4 @@
+import { createLibraryEntry } from "/library.js";
 /**
  * Loreport V2 — Studio Panel (Human & AI Seats, Modules/Templates,
  * Ruleset-Aware Room Settings with Dirty Protection, Audio Mixer & Local Volume,
@@ -853,7 +854,9 @@ export function createStudioPanel({
     seatsHost.append(aiCard);
   }
 
+  const archiveEntry = createLibraryEntry("btn-xs btn-soft");
   function renderModulesSection(view) {
+    const archiveKey = archiveEntry.sync(view, view.me);
     const writable = isRoomWritable(view);
     const isLounge = view.kind === "lounge";
     const canModules = hasPerm(view, "modules") && writable;
@@ -863,7 +866,7 @@ export function createStudioPanel({
     const modules = view.modules || [];
     const npcIdentities = normalizeNpcIdentities(view);
 
-    const digest = JSON.stringify({ modules, npcIdentities, canModules, canCards, canCombat, canNpc });
+    const digest = JSON.stringify({ archiveKey, modules, npcIdentities, canModules, canCards, canCombat, canNpc });
     if (digest === lastModulesDigest) return;
     lastModulesDigest = digest;
 
@@ -914,8 +917,9 @@ export function createStudioPanel({
         headButtons.childNodes.length ? headButtons : null
       )
     );
+    if (archiveKey) modCard.append(archiveEntry.button);
     if (!modules.length) {
-      modCard.append(el("div", { class: "field-hint" }, "尚未录入模组资料或 NPC 模板。点击上方「管理 NPC 头像」可直接创建 NPC 身份并配置头像。"));
+      modCard.append(el("div", { class: "field-hint" }, "尚未手动录入模组或 NPC 模板。点击上方「管理 NPC 头像」可直接创建 NPC 身份并配置头像。"));
     } else {
       for (const m of modules) {
         const isNpcModule = m.kind === "npc" || m.kind === "monster";
@@ -1490,6 +1494,7 @@ export function createStudioPanel({
       renderExportSection(view);
     },
     destroy() {
+      archiveEntry.destroy();
       if (activeDialog?.open) {
         try { activeDialog.close(); } catch {}
       }

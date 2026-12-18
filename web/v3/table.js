@@ -49,7 +49,7 @@ function welcomeAtTable(party, openModule, openSheet) {
     if (!view) return;
     const playing = channel === "ic" && isRoomWritable(view) && view.me.role !== "observer";
     const canWrite = playing && hasPerm(view, "modules");
-    const prepared = canWrite && view.modules?.length > 0;
+    const prepared = canWrite && (view.modules?.length > 0 || view.library?.count > 0);
     const signature = [channel, playing, canWrite, Boolean(view.invite), prepared].join("|");
     if (previous === signature) return;
     previous = signature;

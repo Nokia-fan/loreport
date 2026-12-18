@@ -839,6 +839,22 @@ def _pending_intent_count(work):
     )
 
 
+def refresh_library_jobs(room):
+    """Retain the trigger and its reserved slot, but invalidate cached prompts."""
+    import room as rooms
+
+    jobs = _clean(room)["jobs"]
+    for key, job in list(jobs.items()):
+        if not rooms.can(room["seats"][job["seat"]], "modules"):
+            continue
+        if job.get("hasActions") or _pending_intent_count(job):
+            # Replaying this job under a new ID could repeat a committed action.
+            raise ValueError("AI 主持正在结算操作，请等它完成本轮回复后再修改资料")
+        jobs.pop(key)
+        job["id"] = uuid.uuid4().hex
+        jobs[job["id"]] = job
+
+
 def preserve_job(room, seat, job_id):
     _, job = _job(room, seat, job_id)
     job["hasActions"] = True
