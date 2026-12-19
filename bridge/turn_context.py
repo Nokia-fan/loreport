@@ -536,7 +536,11 @@ def project(turn, args, *, local_documents=False, include_media_paths=True):
         view["events"] = list(reversed(recent))
     compact = {"snapshot": view} if "snapshot" in context else {}
     if "library" in view:
-        compact["libraryGuide"] = wake.LIBRARY_GUIDE
+        compact["libraryGuide"] = (
+            wake.FINAL_LIBRARY_GUIDE if job.get("step") == 2 else wake.LIBRARY_GUIDE
+        )
+        if previous := wake._previous_reads(context, job, snapshot):
+            compact["previousLibraryReads"] = previous
     compact.update(
         background(context, job, detail=detail, include_notes=bool(history or detail))
     )

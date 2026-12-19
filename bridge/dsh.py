@@ -1240,7 +1240,9 @@ def _instructions(prompt, *, retry_hint=None, has_images=False, has_image_tool=F
             )
             + "\n"
         )
-    hint = f"{retry_hint}\n" if retry_hint else ""
+    hint = transport.library_instructions(prompt)
+    if retry_hint:
+        hint += f"{retry_hint}\n"
     if channel.startswith("dm/"):
         if prompt["context"]["snapshot"].get("library"):
             return (

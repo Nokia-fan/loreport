@@ -224,6 +224,35 @@ class LiveBridgeTests(unittest.TestCase):
         self.server.connect(self.credential, self.memory.manifest())
         self.assertEqual(mcp_stdio.tool(adapter.root, "next_turn", {}), {"waiting": True})
 
+    def test_library_two_read_batches_survive_fresh_codex_processes(self):
+        from bridge import wake_transports as wake
+
+        _, _, fid = self.library_fixture()
+        self.wake()
+        adapter = FileAdapter(self.root / "exchange", strict_access=True)
+
+        def sync():
+            process_once(self.server, self.memory, adapter, self.owner["id"], self.policy)
+
+        sync()
+        for offset in (0, 24000):
+            turn = mcp_stdio.next_wake(adapter.root)
+            self.assertNotIn("previousLibraryReads", json.loads(wake._prompt(turn))["context"])
+            mcp_stdio.tool(adapter.root, "reply", {
+                "key": turn["key"], "text": "查阅", "continue": True,
+                "intents": [{"op": "library.query", "data": {
+                    "op": "read", "id": fid, "offset": offset, "limit": 10,
+                }}],
+            })
+            sync()
+            sync()
+        final = mcp_stdio.next_wake(adapter.root)
+        for prompt in (json.loads(wake._prompt(final)), mcp_stdio.tool(adapter.root, "next_turn", {})):
+            self.assertEqual(prompt["context"]["previousLibraryReads"][0]["text"], "海浪" * 5)
+            self.assertEqual(prompt["job"]["action_receipts"][0]["result"]["text"], "约定灯号 蓝绿红")
+        self.human("seat.update", {"seat": self.seat, "role": "pl"})
+        self.assertIsNone(mcp_stdio.next_wake(adapter.root))
+
     def test_library_loopback_model_search_read_reply_is_private(self):
         _, _, fid = self.library_fixture()
         self.wake()
@@ -263,6 +292,8 @@ class LiveBridgeTests(unittest.TestCase):
         for _ in range(3):
             process_once(self.server, self.memory, adapter, self.owner["id"], self.policy)
         self.assertEqual(len(prompts), 3)
+        self.assertIn("library.query", prompts[0]["instruction"])
+        self.assertIn("Final step", prompts[2]["instruction"])
         self.assertNotIn("蓝绿红", json.dumps(prompts[0], ensure_ascii=False))
         read = prompts[-1]["job"]["action_receipts"][0]["result"]
         self.assertEqual((read["id"], read["text"]), (fid, "约定灯号 蓝绿红"))
