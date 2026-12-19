@@ -141,9 +141,35 @@ def render_speech(text, aside=None):
 
 
 class HTTPFailure(BridgeError):
-    def __init__(self, status):
+    def __init__(self, status, *, review_reason=None):
         self.status = status
+        self.review_reason = review_reason
         super().__init__("HTTP " + str(status))
+
+
+def _review_reason(response):
+    """Use only known validation errors, never forward a raw HTTP body to a model."""
+    try:
+        body = json.loads(response.read(2048))
+    except (ValueError, RecursionError, OSError, http.client.HTTPException):
+        return None
+    message = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(message, str):
+        return None
+    for prefix, reason in (
+        ("审批标识无效", "approve 必须是布尔值 true 或 false"),
+        ("申请不存在或已处理", "申请已失效或已处理，请核对当前待审申请 ID"),
+        ("请选择有效的待审核申请列表", "请核对待审核申请 ID 列表"),
+        ("角色卡版本冲突", "角色卡已变更，请重新核对档案版本"),
+        ("目标席位原角色卡", "原卡已变化，请重新预览带入"),
+        ("目标席位已有角色卡", "已有角色卡，请先确认覆盖"),
+        ("战役规则已变化", "战役规则已变化，请重新预览带入"),
+        ("目标席位已离开", "目标席位已离开或不可用"),
+        ("角色卡档案格式无效", "档案格式或长度不符合限制，请核对原档案与追加内容"),
+    ):
+        if message.startswith(prefix):
+            return reason
+    return None
 
 
 class TransportError(BridgeError):
@@ -1569,6 +1595,8 @@ def _execute_on_conn(conn, method, target, data, headers, limit):
         if 300 <= status < 400:
             raise BridgeError("redirect refused")
         if status < 200 or status >= 400:
+            if status == 400 and target == "/api/bridge/action":
+                raise HTTPFailure(status, review_reason=_review_reason(response))
             raise HTTPFailure(status)
         body = response.read(limit + 1)
         if len(body) > limit:
@@ -2874,7 +2902,7 @@ class FileAdapter:
         published = load_json(request, {})
         card = published.get("context", {}).get("master_card", {})
         persona.check_reply(result, [card.get("text")])
-        return result
+        return scope_reviews(result, published)
 
     def disconnect(self):
         self.sync_active([], offline=True)
@@ -3259,6 +3287,7 @@ class HTTPAdapter:
                 "write the closing IC narration in text and include the final intent "
                 '{"op":"room.archive","data":{"archived":true}} without continue. '
                 + persona.ROLE + media_hint + instruction
+                + wake_transports.review_instructions(projected)
                 + ("\n" + wake_transports.library_instructions(projected)
                    if projected.get("context", {}).get("libraryGuide") else "")
             ),
@@ -3317,7 +3346,9 @@ class HTTPAdapter:
         except (KeyError, IndexError, TypeError) as e:
             raise BridgeError("invalid inference response") from e
         candidate = _LEADING_THINK_RE.sub("", text.lstrip("\ufeff").strip()).strip()
-        return persona.parse_request(_strip_outer_fence(candidate) or candidate) or parse_model_response(text)
+        if request := persona.parse_request(_strip_outer_fence(candidate) or candidate):
+            return request
+        return scope_reviews(parse_model_response(text), projected)
 
 
 class HostPolicy:
@@ -4211,6 +4242,19 @@ def process_once(
             if job["step"] >= MAX_STEPS - 1:
                 result["text"] = "本轮查阅次数已用完，请重新唤醒我。"
         receipts = deliver_intents(server, job, memory, result, intents)
+        reviews = [r for r in receipts if r.get("op") == "game.review"]
+        if reviews:
+            # The model's first text predates the ruling. Wait for confirmation
+            # even when it forgot continue; never publish a premature approval.
+            result.pop("memory", None)
+            result["continue"] = True
+            if job["step"] >= MAX_STEPS - 1:
+                if not all(_review_complete(r) for r in reviews):
+                    result["text"] = "角色卡审批未全部完成，请核对待审申请。"
+                elif any(r.get("result", {}).get("staged") for r in reviews):
+                    result["text"] = "角色卡审批操作已加入草稿，等待确认。"
+                else:
+                    result["text"] = "角色卡审批已处理。"
         try:
             # Direct files and cached replies need the same check as MCP, on
             # the latest seat view. Reject a bad proposal without stalling play.
@@ -4277,6 +4321,80 @@ def valid_reply(value):
     return isinstance(value, str) and bool(value.strip()) and len(value) <= 16000
 
 
+def scope_reviews(response, projected):
+    """Do not let a host substitute an ID it never received in full."""
+    intents = response.get("intents")
+    if not isinstance(intents, list) or _has_library_query(intents):
+        return response
+    for intent in intents:
+        if isinstance(intent, dict) and intent.get("op") == "game.review":
+            try:
+                data = review_data(intent.get("data"), projected.get("context", {}).get("snapshot", {}))
+            except ValueError:
+                # Keep the operation in place so the next step gets a refusal,
+                # not a published claim that an invalid operation succeeded.
+                data = {}
+            intent["data"] = data
+            response["continue"] = True
+    return response
+
+
+def review_data(data, snapshot):
+    """Bind a decision to explicit pending request IDs, never to a seat or card."""
+    from bridge import wake_transports as wake
+
+    if not wake._has_perm(snapshot.get("me"), "cards"):
+        raise ValueError("本席没有角色卡审批权限")
+    if not isinstance(data, dict):
+        raise ValueError("审批参数必须在 data 内")
+    data = dict(data)
+    for alias, field in (("requestId", "id"), ("approved", "approve")):
+        if alias in data and field not in data:
+            data[field] = data.pop(alias)
+    if not data:
+        raise ValueError("无法审批，请核对完整待审申请 requests[].id 和布尔值 approve")
+    if type(data.get("approve")) is not bool:
+        raise ValueError("approve 必须是布尔值 true 或 false")
+    if set(data) not in ({"id", "approve"}, {"ids", "approve"}):
+        raise ValueError("请仅提交待审申请 id 或 ids 和 approve，不能批量审批未核对的申请")
+    ids = data.get("ids", [data.get("id")])
+    if (not isinstance(ids, list) or not 1 <= len(ids) <= 200
+            or not all(isinstance(i, str) and i for i in ids) or len(set(ids)) != len(ids)):
+        raise ValueError("请提供有效且不重复的申请 ID")
+    pending = {r["id"]: r for r in snapshot.get("game", {}).get("requests", [])
+               if r.get("status") == "pending"}
+    for key in ids:
+        if key not in pending:
+            raise ValueError("未找到待审申请，请用 requests[].id，不能用角色卡或席位 ID")
+        if not pending[key].get("change") or pending[key].get("changeOmitted"):
+            raise ValueError("缺少完整申请，请查看详情后再审批")
+    return data
+
+
+def _review_outcome(data, answer):
+    """Report skipped applications separately from explicit server failures."""
+    if "id" in data:
+        return dict(approve=data["approve"], id=data["id"], requested=1, processed=1, failed=0, skipped=0)
+    # Replacing a card can cancel later applications in this very batch.
+    # Never forward a potentially huge array of diagnostics to the model.
+    requested = set(data["ids"])
+    processed = requested.intersection(answer.get("ids", []))
+    failed = requested.intersection(item["id"] for item in answer.get("failed", []))
+    return dict(
+        approve=data["approve"], requested=len(requested), processed=len(processed),
+        failed=len(failed), skipped=len(requested - processed - failed),
+    )
+
+
+def _review_complete(receipt):
+    result = receipt.get("result", {})
+    return receipt["ok"] and (
+        result.get("staged") is True
+        or (result.get("requested") == result.get("processed") and result.get("requested", 0) > 0
+            and result.get("failed") == 0 and result.get("skipped") == 0)
+    )
+
+
 def deliver_intents(server, job, memory, result, intents):
     from bridge import wake_transports as wake
 
@@ -4327,10 +4445,24 @@ def deliver_intents(server, job, memory, result, intents):
         ):
             receipt["error"] = "intent rejected"
         else:
+            data = intent["data"]
+            if op == "game.review" and result.get("_bridge_review") != [index, archive_hash(data)]:
+                try:
+                    data = review_data(data, memory._load_snapshot())
+                except ValueError as exc:
+                    receipt["error"] = str(exc)
+                    receipts.append(receipt)
+                    _save_turn(memory, job, result)
+                    continue
+                # A lost HTTP reply can leave an already approved request in
+                # the next snapshot. Replay only this exact idempotent action.
+                intent["data"] = data
+                result["_bridge_review"] = [index, archive_hash(data)]
+                _save_turn(memory, job, result)
             try:
                 answer = server.action(
                     op,
-                    intent["data"],
+                    data,
                     "job:" + identifier + step_key + ":intent:" + str(index),
                     job=identifier,
                 )
@@ -4339,8 +4471,15 @@ def deliver_intents(server, job, memory, result, intents):
                     raise
                 print("intent rejected by server: " + str(exc), file=sys.stderr)
                 receipt["error"] = str(exc)
+                if op == "game.review":
+                    receipt["error"] = exc.review_reason or {
+                        400: "审批未通过校验，请核对申请内容和当前角色卡",
+                        403: "席位或任务不再有审批权限",
+                    }.get(exc.status, "审批目标已变化，请刷新申请")
             else:
                 receipt["ok"] = True
+                if op == "game.review" and not answer.get("staged"):
+                    answer = _review_outcome(data, answer)
                 receipt["result"] = (
                     answer
                     if len(json.dumps(answer, ensure_ascii=False)) <= 16384

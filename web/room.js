@@ -1,3 +1,4 @@
+import { createMentionInbox, decorateMention } from "./mentions.js";
 import { createLibraryEntry } from "/library.js";
 import { renderGame } from "./game.js";
 import { renderScenes } from "./scenes.js";
@@ -1215,6 +1216,18 @@ export function mountRoom(root, ctx) {
     dom("p", "", "发送第一条消息，邀请大家入座。"),
   );
   const eventNodes = new Map();
+  const inbox = createMentionInbox({
+    viewport: messagesBox,
+    jump(event) {
+      channel = event.channel;
+      unreadByChannel.delete(channel);
+      render();
+      clearTimeout(jumpScrollTimer);
+      jumpScrollPending = stickToBottom = false;
+      return eventNodes.get(String(event.id))?.el;
+    },
+  });
+  q(".room-main-top").append(inbox.button);
   const receiptNodes = new Map();
   let renderedChannel = null;
   let lastEventsRef = null;
@@ -1257,6 +1270,8 @@ export function mountRoom(root, ctx) {
       dom("strong", "", speaker),
       dom("span", "room-chip", portraits[voice]),
     );
+    article.dataset.eventId = String(event.id);
+    decorateMention(article, meta, event);
     const idChip = dom("span", "room-id", shortId(event.seat));
     idChip.title = String(event.seat || "");
     meta.append(idChip);
@@ -2172,6 +2187,7 @@ export function mountRoom(root, ctx) {
     audioPanel();
     renderThinkingBanner();
     renderMessages();
+    inbox.update(view);
     composer();
     library();
     review();
@@ -3418,6 +3434,7 @@ export function mountRoom(root, ctx) {
       backdropCtrl.destroy();
       pendingChatIds.clear();
       clearTimeout(jumpScrollTimer);
+      inbox.destroy();
       messagesResizeObserver?.disconnect();
       messagesBox.removeEventListener("scroll", onMessagesScroll);
       jumpBtn.removeEventListener("mousedown", onJumpMouseDown);

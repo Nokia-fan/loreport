@@ -1,3 +1,4 @@
+import { createMentionInbox, decorateMention } from "/mentions.js";
 /**
  * Loreport V2 — Main Narrative Timeline, Floating Jump-to-Bottom,
  * Draft Approval Dock, and Persistent IME-Safe Composer
@@ -41,6 +42,7 @@ export function createStageTimeline({
   act,
   onOpenQuickDice,
   onChannelChange,
+  onMentionCount,
   emptyState,
   compactComposer = false,
   variant = "v2",
@@ -186,6 +188,19 @@ export function createStageTimeline({
   const emptyPlaceholder = emptyState || el("div", { class: "empty-state", style: { margin: "auto", maxWidth: "420px" } }, "幕布已拉开，发出第一句台词开始故事吧。");
   const noMatchPlaceholder = el("div", { class: "empty-state", hidden: true, style: { margin: "auto", maxWidth: "420px" } }, "无匹配消息");
   timelineList.append(emptyPlaceholder, noMatchPlaceholder);
+  const inbox = createMentionInbox({
+    viewport: timelineList,
+    onCount: onMentionCount,
+    jump(event) {
+      setChannel(event.channel);
+      searchFilter = searchInput.value = "";
+      applySearchFilter();
+      cancelAutoScroll();
+      isNearBottom = false;
+      return renderedEvents.get(String(event.id))?.node;
+    },
+  });
+  stageHeader.lastElementChild.prepend(inbox.button);
 
   const jumpUnreadBadge = el("span", { class: "jump-unread-badge", hidden: true, "data-testid": "jump-unread-badge" }, "0");
   const jumpBottomBtn = el(
@@ -704,6 +719,7 @@ export function createStageTimeline({
       );
     }
     speakerWrap.append(el("span", { class: "msg-identity" }, identity));
+    decorateMention(card, speakerWrap, ev);
 
     if (ev.name && ev.name !== identity) {
       speakerWrap.append(el("span", { class: "msg-seat-sub" }, `(${ev.name})`));
@@ -1229,6 +1245,7 @@ export function createStageTimeline({
     } else {
       syncAttachmentUi();
     }
+    inbox.checkVisible();
     if (onChannelChange) onChannelChange(activeChannel);
   }
 
@@ -1238,6 +1255,7 @@ export function createStageTimeline({
     setChannel,
     addMention,
     scrollToBottom,
+    checkMentions: inbox.checkVisible,
     resize() {
       if (!currentView) return;
       if (isNearBottom) scrollToBottom(false);
@@ -1245,6 +1263,7 @@ export function createStageTimeline({
     },
     destroy() {
       destroyed = true;
+      inbox.destroy();
       resizeObserver?.disconnect();
       if (scrollSettleTimer) {
         clearTimeout(scrollSettleTimer);
@@ -1297,6 +1316,7 @@ export function createStageTimeline({
       updateComposerChrome(view);
       renderDrafts(view);
       syncMessages(view, isFirstLoad);
+      inbox.update(view);
     },
   };
 }

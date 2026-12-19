@@ -162,6 +162,7 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
 
   // Unread tracking across channels
   let unreadSeeded = false;
+  let unreadMentions = 0;
   const lastReadEventByChannel = new Map();
   const lastReadCtrlByChannel = new Map();
 
@@ -253,6 +254,10 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
     onAuthInvalid: safeAuthInvalid,
     onRefreshView: refreshRoomView,
     onOpenQuickDice: () => select("dice"),
+    onMentionCount: (count) => {
+      unreadMentions = count;
+      updateDockBadges();
+    },
     onChannelChange: (channel) => {
       if (view) {
         markChannelRead(view, channel);
@@ -578,8 +583,13 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
       const b = btn.querySelector(".dock-badge");
       if (!b) continue;
       const n = badgeCounts[btn.dataset.tool] || 0;
-      b.hidden = n === 0;
-      b.textContent = formatBadgeCount(n);
+      const mentioned = btn.dataset.tool === "messages" && unreadMentions > 0;
+      b.hidden = !n && !mentioned;
+      b.textContent = mentioned ? "@" + formatBadgeCount(unreadMentions) : formatBadgeCount(n);
+      if (btn.dataset.tool === "messages") {
+        btn.title = mentioned ? unreadMentions + " 条未读点名" : "记录";
+      }
+      if (btn.dataset.tool === "sheet") btn.title = n ? n + " 条角色卡申请待审核" : "角色";
     }
   }
 
@@ -589,7 +599,9 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
     const people = tool === "party";
     const reading = tool === "messages";
     desk.dataset.tool = tool;
+    const wasInert = journal.inert;
     journal.inert = bigMap || (compact.matches && !reading);
+    if (wasInert && !journal.inert) stage.checkMentions();
     party.root.hidden = bigMap || (collapsed.matches && !people);
     work.hidden = reading || people;
     for (const btn of dock.children) btn.setAttribute("aria-pressed", String(btn.dataset.tool === tool));
@@ -614,6 +626,9 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
       dock.querySelector('[data-tool="' + next + '"]')?.focus({ preventScroll: true });
     tool = next;
     layout();
+    if (next === "sheet" && view.game?.requests?.some(r => r.status === "pending")) {
+      work.scrollTop = 0;
+    }
   }
 
   function syncDock() {

@@ -694,13 +694,188 @@ _IMPORT_ATTRIBUTES = frozenset(
 )
 
 
+_ABILITIES = dict(zip("力量 敏捷 体质 智力 感知 魅力".split(), "STR DEX CON INT WIS CHA".split()))
+_CARD_STATS = {
+    **{k.replace(" ", ""): v for k, v in _IMPORT_RESOURCES.items()},
+    "生命值上限": "HP_MAX", "hp上限": "HP_MAX",
+    "护甲等级": "AC", "护甲值": "AC", "ac": "AC", "armorclass": "AC",
+    "先攻": "先攻", "先攻加值": "先攻", "initiative": "先攻",
+    "速度": "速度", "移动速度": "速度", "步行": "速度", "speed": "速度",
+    "被动察觉": "被动察觉", "熟练加值": "熟练加值", "熟练奖励": "熟练加值",
+    "法术攻击": "法术攻击", "法术攻击加值": "法术攻击",
+    "法术豁免dc": "法术豁免DC", "豁免dc": "法术豁免DC", "武器主攻": "武器主攻",
+}
+_SCORE_LABELS = ("最终", "最终值", "最终属性值", "属性值", "能力值", "数值", "score", "值")
+
+
+def _md_cells(line):
+    return [
+        unicodedata.normalize("NFKC", cell).strip().replace("−", "-")
+        .replace("**", "").replace("__", "").replace("`", "")
+        for cell in line.strip().removeprefix("|").removesuffix("|").split("|")
+    ]
+
+
+def _md_label(text):
+    if re.search(r"临时|调整值|修正|加成", text):
+        return ""
+    return text.split("(", 1)[0].replace(" ", "").casefold()
+
+
+def _ability(label):
+    for name, code in _ABILITIES.items():
+        if label.upper() in (name, code, name + code, code + name):
+            return code
+
+
+def _md_stat(label, value, notes=""):
+    """Only read the leading value of a known field, never bonuses in surrounding prose."""
+    key = _ability(label) or _CARD_STATS.get(label)
+    signed = key in ("先攻", "熟练加值", "法术攻击", "武器主攻")
+    if key and (signed or not value.startswith(("+", "-"))):
+        match = re.match(r"([+-]?\d{1,7})(?:\s*/\s*(\d{1,7}))?(?=$|[\s,，;。(/]|尺|ft|次)", value)
+        resource = key in ("HP", "MP", "SAN")
+        if match and (resource or not match[2]):
+            suffix = value[match.end():].lstrip()
+            if resource and (suffix.startswith("/") or suffix.lstrip("( ").startswith("临时")):
+                return
+            yield key, int(match[1])
+            if match[2]:
+                yield key + "_MAX", int(match[2])
+    if label == "感官":
+        passive = re.search(r"被动察觉\s*(\d{1,7})\b", notes)
+        if passive:
+            yield "被动察觉", int(passive[1])
+    if label in ("法术攻击/豁免dc", "法术攻击/法术豁免dc", "法术攻击/dc", "施法属性", "法术攻击"):
+        spells = notes if label == "施法属性" else value
+        match = re.fullmatch(r"(?:法术攻击\s*)?([+-]?\d{1,7})\s*/\s*(?:DC\s*)?(\d{1,7})", spells, re.I)
+        if match:
+            yield "法术攻击", int(match[1])
+            yield "法术豁免DC", int(match[2])
+
+
+def _md_resources(label, remaining):
+    names = label.split("(", 1)[0].split("/")
+    counts = remaining.split("/")
+    if len(names) == 1:
+        counts = [remaining]
+    if len(names) != len(counts):
+        return
+    for name, count in zip(names, counts):
+        name = re.sub(r"\s+\d+d\d+$", "", name.strip(), flags=re.I)
+        if re.fullmatch(r"[一二三四五六七八九1-9]环", name):
+            name += "法术位"
+        if not re.fullmatch(r"[\w -]{1,80}", name):
+            continue
+        count = count.strip()
+        if re.fullmatch(r"[□☐■☑\s]+", count):
+            yield name, count.count("□") + count.count("☐")
+        else:
+            match = re.fullmatch(r"(\d{1,7})(?:\s*/\s*\d{1,7})?\s*(?:次|HP|小时)?", count, re.I)
+            if match:
+                yield _CARD_STATS.get(_md_label(name), name), int(match[1])
+
+
+def _md_table(headers, rows):
+    labels = [_md_label(cell) for cell in headers]
+    first = labels[0]
+    if first in ("属性", "能力", "能力值", "ability", "项目", "名称", "指标", "字段"):
+        score = next((labels.index(key) for key in _SCORE_LABELS if key in labels), None)
+        if score is not None:
+            for row in rows:
+                label = _md_label(row[0])
+                notes = row[labels.index("说明")] if "说明" in labels else ""
+                yield from _md_stat(label, row[score], notes)
+                if _ability(label) and "豁免" in labels:
+                    yield from _md_save(_ability(label), row[labels.index("豁免")])
+            return
+    if first == "资源" and labels[1] in ("可用次数", "剩余次数", "剩余", "数量", "次数", "当前"):
+        for row in rows:
+            available = row[1]
+            if "消耗记录" in labels:
+                record = row[labels.index("消耗记录")]
+                if re.fullmatch(r"[□☐■☑\s]+|\d{1,7}\s*/\s*\d{1,7}", record):
+                    available = record
+            yield from _md_resources(row[0], available)
+        return
+    if labels == ["关联属性", "技能与检定加值"]:
+        for row in rows:
+            for skill in row[1].split("、"):
+                match = re.match(r"([\u3400-\u9fff]{1,12})\s*([+-]\d{1,7})(?=$|\s|\()", skill)
+                if match:
+                    yield match[1], int(match[2])
+        return
+    # A horizontal ability matrix may also contain base scores, bonuses and modifiers.
+    if first in ("属性", "能力", "能力值", "ability", "项目", "") and any(_ability(key) for key in labels[1:]):
+        by_label = {_md_label(row[0]): row for row in rows}
+        for key in _SCORE_LABELS:
+            if key in by_label:
+                for label, value in zip(labels[1:], by_label[key][1:]):
+                    yield from _md_stat(label, value)
+                break
+        if "豁免" in by_label:
+            for label, value in zip(labels[1:], by_label["豁免"][1:]):
+                if code := _ability(label):
+                    yield from _md_save(code, value)
+    elif len(rows) == 1 and sum(bool(_ability(key) or key in _CARD_STATS) for key in labels) >= 2:
+        for label, value in zip(labels, rows[0]):
+            yield from _md_stat(label, value)
+
+
+def _md_save(code, value):
+    if re.fullmatch(r"[+-]?\d{1,7}", value):
+        name = next(key for key, abbr in _ABILITIES.items() if abbr == code)
+        yield name + "豁免", int(value)
+
+
 def _parse_import(source):
     """Recognize numerical blocks and keep other lines in private archive sections."""
     core = {}
     archive = {}
     section = "导入档案"
-    for line in source.splitlines():
+    lines = source.splitlines()
+    table_end = 0
+    fence = None
+    for index, line in enumerate(lines):
         stripped = line.strip()
+        if index < table_end:
+            archive.setdefault(section or "导入档案", []).append(line)
+            continue
+        if fence or stripped.startswith(("```", "~~~")):
+            if fence is None:
+                # Remember the whole opening run. Shorter fences can be
+                # literal examples inside a longer Markdown code block.
+                fence = re.match(r"`{3,}|~{3,}", stripped)[0]
+            elif stripped.startswith(fence) and not stripped.rstrip(fence[0]):
+                fence = None
+            archive.setdefault(section or "导入档案", []).append(line)
+            continue
+        if "|" in line and index + 2 < len(lines) and "|" in lines[index + 1]:
+            headers = _md_cells(line)
+            dividers = _md_cells(lines[index + 1])
+            if (len(headers) == len(dividers) >= 2
+                    and all(re.fullmatch(r":?-+:?", cell) for cell in dividers)):
+                table_end = index + 2
+                rows = []
+                while table_end < len(lines) and "|" in lines[table_end]:
+                    if lines[table_end].lstrip().startswith(("```", "~~~")):
+                        break
+                    cells = _md_cells(lines[table_end])
+                    if len(cells) == len(headers):
+                        rows.append(cells)
+                    table_end += 1
+                if section in (None, "导入档案"):
+                    for key, number in _md_table(headers, rows):
+                        if len(core) >= 200:
+                            break
+                        if abs(number) <= 1000000:
+                            core.setdefault(key, number)
+                archive.setdefault(section or "导入档案", []).append(line)
+                continue
+        if section in (None, "导入档案") and stripped.startswith(("- ", "* ")):
+            bonus = re.match(r"^[-*] 熟练加值\s*([+-]\d{1,7})(?=$|[。,\s])", _md_cells(stripped)[0])
+            if bonus and len(core) < 200 and abs(int(bonus[1])) <= 1000000:
+                core.setdefault("熟练加值", int(bonus[1]))
         title, *suffix = re.split(r"[:：]", stripped, maxsplit=1)
         value = suffix[0] if suffix else ""
         header = title.strip("#【】[]").strip().casefold()
@@ -2177,6 +2352,12 @@ def apply(room, seat, op, data, emit):
         approve = data.get("approve")
         if type(approve) is not bool:
             raise ValueError("审批标识无效")
+        feedback = data.get("feedback", "")
+        if not isinstance(feedback, str) or len(feedback) > 500:
+            raise ValueError("打回意见应为不超过 500 字的文字")
+        feedback = feedback.strip()
+        if feedback and (approve or data.get("all") is True or "ids" in data):
+            raise ValueError("仅单条打回时可填写意见")
         if data.get("all") is True or "ids" in data:
             if data.get("all") is True:
                 targets = [r for r in g["requests"] if r["status"] == "pending"]
@@ -2270,8 +2451,10 @@ def apply(room, seat, op, data, emit):
                     exclude_request_id=request["id"],
                 )
         request["status"] = "approved" if approve else "rejected"
+        if feedback:
+            request["feedback"] = feedback
         emit(
-            "角色卡申请已" + ("通过" if approve else "拒绝"),
+            "角色卡申请已" + ("通过" if approve else "拒绝") + ("，请在角色面板查看意见" if feedback else ""),
             _audience(room, request["seat"]),
         )
     elif op == "game.share":

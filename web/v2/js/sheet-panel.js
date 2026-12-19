@@ -7,7 +7,8 @@
 
 import { hasPerm, isRoomWritable, normalizeRuleset } from "./contract.js";
 import { clear, el, openModal, toast, uid } from "./dom.js";
-import { describeVaultImportChange, replacedCardEdits, resolvePendingCardTitle } from "/character-vault.js";
+import { describeVaultImportChange } from "/character-vault.js";
+import { createReviewList } from "/card-review.js";
 import { openImportFromVaultDialog } from "/character-vault-ui.js";
 import { createMediaClient, normalizeNpcIdentities } from "/media-shared.js";
 import { createAvatarNode, openAvatarDialog } from "/media-ui.js";
@@ -135,7 +136,6 @@ export function createSheetPanel({
   let selectedCardId = "";
   let statSearch = "";
   let lastRenderDigest = "";
-  let lastRequestsDigest = "";
   let activeVaultDialog = null;
   let activeAvatarDialog = null;
   const media = createMediaClient({ onAuthInvalid });
@@ -269,9 +269,8 @@ export function createSheetPanel({
   );
 
   const extraDetailHost = el("div", { style: { display: "flex", flexDirection: "column", gap: "12px" } });
-  const requestsHost = el("div", { style: { display: "flex", flexDirection: "column", gap: "8px" } });
-
-  root.append(topSelectorBar, headAndVitalsHost, statsCard, extraDetailHost, requestsHost);
+  const reviews = createReviewList({ act, describe: describeCardChange, notify: toast });
+  root.append(reviews.root, topSelectorBar, headAndVitalsHost, statsCard, extraDetailHost);
 
   function notifyChangeOutcome(res, appliedMsg) {
     if (isPendingApproval(res, currentView)) {
@@ -1268,153 +1267,6 @@ export function createSheetPanel({
     );
   }
 
-  function renderRequests(view) {
-    const pending = (view?.game?.requests || []).filter((r) => r.status === "pending");
-    const writable = isRoomWritable(view) && view?.me?.role !== "observer";
-    const isCardAdmin = hasPerm(view, "cards") && isRoomWritable(view);
-    const meId = view?.me?.id || "";
-    const superseded = replacedCardEdits(view?.game?.requests, meId, describeCardChange);
-    const cardMap = new Map((view?.game?.cards || []).map((c) => [c.id, c.name]));
-    const seatMap = new Map((view?.seats || []).map((s) => [s.id, s.name]));
-
-    const digest = JSON.stringify({
-      isCardAdmin,
-      writable,
-      meId,
-      pending,
-      superseded,
-      cards: pending.map((r) => resolvePendingCardTitle(r, cardMap, seatMap)),
-      seats: pending.map((r) => seatMap.get(r.seat) || r.seat),
-    });
-    if (digest === lastRequestsDigest) return;
-    lastRequestsDigest = digest;
-
-    clear(requestsHost);
-    if (superseded.length) {
-      requestsHost.append(el("details", { class: "tool-card" },
-        el("summary", null, `因角色卡被覆盖而失效的修改（${superseded.length}）`),
-        superseded.map((text) => el("p", { style: { whiteSpace: "pre-wrap", overflowWrap: "anywhere" } }, text))
-      ));
-    }
-    if (!pending.length) return;
-
-    const bulkControls = isCardAdmin && pending.length > 1
-      ? (() => {
-          const approveAllBtn = el("button", { type: "button", class: "btn-xs btn-primary" }, "全部通过");
-          const rejectAllBtn = el("button", { type: "button", class: "btn-xs btn-danger" }, "全部驳回");
-          const runBulk = async (approve) => {
-            if (approveAllBtn.disabled || rejectAllBtn.disabled) return;
-            approveAllBtn.disabled = rejectAllBtn.disabled = true;
-            const targetIds = pending.map((r) => r.id);
-            const verb = approve ? "通过" : "驳回";
-            try {
-              const res = await act("game.review", { ids: targetIds, approve });
-              const processed = Number(res?.processed ?? 0);
-              const failed = Array.isArray(res?.failed) ? res.failed : [];
-              if (failed.length) {
-                const detail = failed[0]?.error ? `（${failed[0].error}）` : "";
-                toast(
-                  processed > 0
-                    ? `已${verb} ${processed} 条，${failed.length} 条失败${detail}`
-                    : `批量${verb}失败：${failed[0]?.error || `${failed.length} 条未处理`}`,
-                  processed > 0 ? "warn" : "error"
-                );
-                if (approveAllBtn.isConnected) approveAllBtn.disabled = false;
-                if (rejectAllBtn.isConnected) rejectAllBtn.disabled = false;
-              } else {
-                toast(`已批量${verb} ${processed || targetIds.length} 条改卡申请`, approve ? "ok" : "info");
-              }
-            } catch (err) {
-              toast(err.message || "批量审批失败", "error");
-              if (approveAllBtn.isConnected) approveAllBtn.disabled = false;
-              if (rejectAllBtn.isConnected) rejectAllBtn.disabled = false;
-            }
-          };
-          approveAllBtn.addEventListener("click", () => runBulk(true));
-          rejectAllBtn.addEventListener("click", () => runBulk(false));
-          return el("div", { style: { display: "flex", gap: "5px" } }, approveAllBtn, rejectAllBtn);
-        })()
-      : null;
-
-    requestsHost.append(
-      el(
-        "div",
-        { class: "tool-card" },
-        el(
-          "div",
-          { class: "tool-card-head" },
-          el("h3", { class: "tool-card-title" }, `待审批改卡申请 (${pending.length})`),
-          bulkControls
-        ),
-        pending.map((req) => {
-          const cardTitle = resolvePendingCardTitle(req, cardMap, seatMap);
-          const requester = seatMap.get(req.seat) || "";
-          const desc = describeCardChange(req.change);
-          const canCancel = writable && req.seat === meId;
-
-          const makeCancelBtn = () => {
-            const cancelBtn = el("button", {
-              type: "button",
-              class: "btn-xs btn-ghost",
-              "data-testid": `sheet-cancel-request-${req.id}`,
-              onClick: () => runGuarded(cancelBtn, async () => {
-                try {
-                  await act("game.request_cancel", { id: req.id });
-                  toast("已撤回待审核申请", "info");
-                } catch (err) {
-                  toast(err.message || "撤回申请失败", "error");
-                }
-              }),
-            }, "撤回");
-            return cancelBtn;
-          };
-
-          let actionControls;
-          if (isCardAdmin) {
-            const okBtn = el("button", { type: "button", class: "btn-xs btn-primary" }, "通过");
-            const noBtn = el("button", { type: "button", class: "btn-xs btn-danger" }, "驳回");
-            const reviewOne = async (approve) => {
-              if (okBtn.disabled || noBtn.disabled) return;
-              okBtn.disabled = noBtn.disabled = true;
-              try {
-                await act("game.review", { id: req.id, approve });
-                toast(approve ? "已通过改卡申请" : "已驳回申请", approve ? "ok" : "info");
-              } catch (err) {
-                toast(err.message || (approve ? "审批失败" : "驳回失败"), "error");
-                if (okBtn.isConnected) okBtn.disabled = false;
-                if (noBtn.isConnected) noBtn.disabled = false;
-              }
-            };
-            okBtn.addEventListener("click", () => reviewOne(true));
-            noBtn.addEventListener("click", () => reviewOne(false));
-            actionControls = el(
-              "div",
-              { style: { display: "flex", gap: "6px", marginTop: "4px", flexWrap: "wrap" } },
-              okBtn,
-              noBtn,
-              canCancel ? makeCancelBtn() : null
-            );
-          } else {
-            actionControls = el(
-              "div",
-              { style: { display: "flex", gap: "6px", alignItems: "center", marginTop: "4px", flexWrap: "wrap" } },
-              el("span", { class: "badge badge-warn" }, "等待主持审核"),
-              canCancel ? makeCancelBtn() : null
-            );
-          }
-
-          return el(
-            "div",
-            { class: "archive-item" },
-            el("div", { style: { fontSize: "12px", fontWeight: "600" } }, `${cardTitle}${requester ? ` · ${requester}` : ""}`),
-            el("div", { class: "field-hint" }, desc),
-            actionControls
-          );
-        })
-      )
-    );
-  }
-
   return {
     el: root,
     update(view) {
@@ -1463,7 +1315,10 @@ export function createSheetPanel({
         lastRenderDigest = digest;
         renderCardDetail();
       }
-      renderRequests(view);
+      reviews.update({
+        game: view.game, seats: view.seats, me: view.me,
+        admin: hasPerm(view, "cards"), writable,
+      });
     },
     destroy() {
       activeVaultDialog?.close();

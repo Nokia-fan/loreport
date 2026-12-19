@@ -2,7 +2,30 @@
 
 **接手位置**　当前位于仓库根目录。这是一个多人联机跑团工作台，人类和 AI 都能担任 KP 或 PL。Python 服务管理房间、骰点与持久化数据，浏览器呈现当前席位获准看到的内容，AI 通过独立的本地 Harness 接入。
 
-## 当前交接点 · 2026-12-19（主持主动查阅剧情与世界观）
+## 当前交接点 · 2026-12-19（PR #20 审查修复与整合）
+
+- **合并范围**　保留人物卡导入及 AI 审卡改动，在同一 PR 上追加真人点名、未读提醒与三版真人审卡（`2e22a44`），并处理两项独立审查发现。未部署，未改运行中的服务、桥接或数据库。
+- **导入**　`game.py` 按完整起始围栏识别 Markdown 代码块，短围栏、有尾注的伪闭合行以及块内数值示例都保留为档案。紧接表格、含竖线的围栏同样生效。回归见 `tests/test_markdown_card_import.py`。
+- **批审**　`bridge/client.py` 用提交 ID 与服务端实际执行及失败 ID 核对，分别报告申请、处理、失败和跳过数。`bridge/turn_context.py` 和 `bridge/wake_transports.py` 保留这些信息。临时站点通过文件桥接、MCP 和真实 HTTP 提交同批覆盖与旧卡修改，验证原修改取消、新卡未被误改，末步仅发表一条未全部完成提示。
+- **验证**　暂存区导出的独立副本运行 `PYTHONUTF8=1 py -3.11 -B -m unittest discover -s tests -v -k test_game. -k test_markdown_card_import. -k test_character_library. -k test_card_review_bridge. -k test_bridge_live. -k test_bridge. -k test_turn_context. -k test_wake_transports. -k test_room. -k test_wake_mentions.`，161 项中 160 通过、1 项因 Windows 无符号链接权限跳过，0 失败。`py -3.11 -B tests/table_notifications_browser.py` 通过，另在临时 Chrome 站点复测两份长卡 2/2 通过。改动文件 Ruff、Node 语法检查及 `git diff --cached --check` 全部通过。没有重跑外部真实模型。
+
+## 上一交接点 · 2026-12-19（真人点名与主持审卡）
+
+- **范围**　基于 PR #20 的 `3a58493`，本地分支 `codex/human-mentions-and-card-review`。未修改远端 PR，未部署。保留先前未提交的部署说明及 HTTPS 测试改动。
+- **点名**　`room.py` 在发送时绑定有权接收的真人席位，投影只返回本人 `mentioned:true`。三版共用 `web/mentions.js`，高亮、跨频道跳转、可见已读和跨标签页同步均按战役与席位区分。已读只在本浏览器保存消息编号，历史事件不补算。AI 调度逻辑不变。
+- **审卡**　`web/card-review.js` 在角色面板顶部按申请 ID 更新待审队列，展示数值前后对比、完整档案和操作按钮，支持带意见打回。批量操作先确认明确 ID，按实际处理数提示。`game.py` 校验单条打回意见，原申请仅申请人和有审卡权限的席位可见。详情见 `docs/frontend-api.md`。
+- **验证**　`PYTHONUTF8=1 py -3.11 -B -m unittest discover -s tests -v -k test_game. -k test_room. -k test_wake_mentions. -k test_room_hot_paths. -k test_p2_network. -k test_character_library. -k test_helpers. -k test_card_review_bridge. -k test_bridge_live. -k test_portable_bridge. -k test_frontend. -k test_v2. -k test_v3. -k test_media.` 共 163 项，全部通过。使用 `py -3.11 -B tests/<脚本>.py` 在临时站点运行 `table_notifications_browser`、`browser_acceptance`、`frontend_render_acceptance`、`v2_browser_acceptance`、`v3_browser_acceptance`、`personal_cards_browser`，6/6 通过。专项覆盖三版真人审卡、打回意见可见范围、跨标签页乱序已读、回看不抢滚动、长卡、批审取消与确认、390px 宽度批准。Ruff、7 个 JS 文件的 `node --check` 与 `git diff --check` 通过。
+- **独立审查**　PR #20 固定提交存在两处待处理的边界问题。批审覆盖后同卡剩余申请可能自动取消，AI 回执只检查失败数会误报全部执行。Markdown 长围栏内的短围栏可能使示例数值进入角色卡。此次仅审查 PR，未改这两处。
+
+## 上一交接点 · 2026-12-19（Markdown 角色卡导入与 AI 审卡）
+
+- **范围**　基于 `bf87f68`。在 `game.py` 的共用导入解析器提取常见 Markdown 表格的数值，同时保留表格原文。既有卡不会自动重算。开启审批时以申请的 `change` 为准，原卡在批准前不变。
+- **桥接**　`bridge/wake_transports.py`、`bridge/turn_context.py`、`bridge/client.py`、`bridge/dsh.py` 按权限和申请 ID、卡名、席位名优先交付完整待审项。超限标记省略，自动审卡仅接受本轮完整申请的明确 ID 和布尔决定，先核对回执再发表。复现了错用卡 ID、档案版本冲突两种 400。历史请求无原始参数，无法确定当时是哪一种。未更改服务端审批权限和存储格式。
+- **本地验收**　临时站点用 Chrome V3 文本导入两份长卡，刷新后逐项对照个人卡库预览、战役卡和界面，2/2 一致。`py -3.11 -B tests/kp_review_probe.py --model gpt-6.3-astra` 通过 2/2 次，均为隔离站点下载桥接、合成双申请和真实 Codex。仅批准指定文末印鉴对应的申请，另一份仍待审，各发表一次，未出现私密校验串或 HTTP 400。
+- **自动测试**　首轮相关回归 325 项，321 通过、4 跳过。补充复测后在暂存区导出的干净副本执行 `PYTHONUTF8=1 py -3.11 -B -m unittest discover -s tests -v -k test_game. -k test_markdown_card_import. -k test_character_library. -k test_card_review_bridge. -k test_audit_bridge. -k test_bridge_live. -k test_bridge. -k test_turn_context. -k test_wake_transports. -k test_library_bridge. -k test_dsh. -k test_mcp. -k test_agent_download. -k test_portable_bridge. -k test_p2_network. -k test_deepseek_qq. -k test_bridge_media. -k test_room.`，共 287 项，283 通过、4 跳过（Windows 符号链接权限 1 项，未配置外部 QQ Bridge 3 项），0 失败。改动的 Python 文件通过 `py -3.11 -m ruff check`，`git diff --cached --check` 通过。
+- **交付范围**　仅提交草稿 PR。未上线，未替换运行中的桥接。后续如上线，服务端导入与常驻桥接均需更新。超出普通审批窗口时先点名指定申请 ID，仍装不下的交给人类主持。
+
+## 上一交接点 · 2026-12-19（主持主动查阅剧情与世界观）
 
 - **修复**　基于 `15d3c48`。在 `bridge/wake_transports.py`、`bridge/dsh.py`、`bridge/client.py` 的主持指令中说明如何按需阅读、等待回执及保护秘密。`campaign_library.py` 说明空摘录仍可按需读正文。最后一步通过 `bridge/turn_context.py` 和唤醒投影携带同任务首批正文，复核战役、权限与版本。独立复审后优先保留主人格卡和两批结果，补测接近 128 KiB 时的笔记裁剪。
 - **真实模型**　临时站点执行 `py -3.11 -B tests/kp_library_probe.py --model gpt-6.3-astra`，分别验证直接开场、`--followup` 追问和 `--followup --chain` 跨文件长文查阅。三组均答对两个随机编号，没有发表查阅消息或主持秘密。长文组第一步读两份并搜索，第二步再读，最后一步保留首批两份资料。旧桥接配新版服务端执行追问场景时未发出查询，两个编号都没答出。已运行设备需更换桥接程序。真实推理只使用合成内容，独立 DSH 和本机 HTTP 使用离线或模拟回归。

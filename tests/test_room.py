@@ -72,6 +72,56 @@ class LiveRoom(unittest.TestCase):
         for p in (self.pl, self.other):
             p.api("/api/join", {"invite": invite})
 
+    def test_human_mention_is_bound_to_recipient_and_visible_version(self):
+        kp, pl, other = (self.view(p)["me"]["id"] for p in (self.kp, self.pl, self.other))
+
+        def event(player, key):
+            return next(e for e in self.view(player)["events"] if e["id"] == key)
+
+        msg = self.kp.action(self.room, "chat.send", {
+            "channel": "ic", "text": "甲", "mentions": [kp, pl, pl, "unknown"],
+        })["id"]
+        self.assertTrue(event(self.pl, msg)["mentioned"])
+        for player in self.kp, self.other:
+            self.assertNotIn("mentioned", event(player, msg))
+            self.assertNotIn("_humanMentions", event(player, msg))
+        self.kp.action(self.room, "timeline.edit", {"event": msg, "hide": True})
+        self.assertNotIn("mentioned", event(self.pl, msg))
+        self.kp.action(self.room, "timeline.edit", {"event": msg, "restore": True})
+        self.assertTrue(event(self.pl, msg)["mentioned"])
+        self.pl.action(self.room, "game.card_create", {"name": "水手"})
+        msg = self.other.action(self.room, "chat.send", {"channel": "ooc", "text": "＠水手 你好"})["id"]
+        self.assertTrue(event(self.pl, msg)["mentioned"])
+        self.assertNotIn("mentioned", event(self.kp, msg))
+        self.kp.action(self.room, "room.settings", {"listen": "read"})
+        tid = self.pl.action(self.room, "thread.create", {"members": [other], "name": "支线"})["id"]
+        msg = self.pl.action(self.room, "chat.send", {
+            "channel": "dm/" + tid, "text": "乙", "mentions": [kp, other],
+        })["id"]
+        self.assertTrue(event(self.other, msg)["mentioned"])
+        self.assertNotIn("mentioned", event(self.kp, msg))
+
+    def test_rejection_feedback_is_private_and_single_item_only(self):
+        self.kp.action(self.room, "room.settings", {"cardApproval": True})
+        self.pl.action(self.room, "game.card_create", {})
+        rid = self.pl.action(self.room, "game.import", {"text": "HP: 9/13"})["requestId"]
+        for params in (
+            {"ids": [rid], "approve": False, "feedback": "反馈"},
+            {"id": rid, "approve": True, "feedback": "反馈"},
+            {"id": rid, "approve": False, "feedback": "多" * 501},
+        ):
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                self.kp.action(self.room, "game.review", params)
+            self.assertEqual(err.exception.code, 400)
+        msg = "私密打回意见"
+        self.kp.action(self.room, "game.review", {"id": rid, "approve": False, "feedback": msg})
+        for player in self.kp, self.pl:
+            req = self.view(player)["game"]["requests"][0]
+            self.assertEqual((req["status"], req["feedback"]), ("rejected", msg))
+            self.assertNotIn(msg, json.dumps(self.view(player)["events"], ensure_ascii=False))
+        self.assertNotIn(msg, json.dumps(self.view(self.other), ensure_ascii=False))
+        self.assertNotIn("HP", self.view(self.pl)["game"]["cards"][0]["core"])
+
     def test_secrets_corrections_and_export(self):
         kp, pl, other = (
             self.view(p)["me"]["id"] for p in (self.kp, self.pl, self.other)

@@ -1,9 +1,6 @@
 // Combat and character tools. All user content is inserted through textContent.
-import {
-  describeVaultImportChange,
-  replacedCardEdits,
-  resolvePendingCardTitle,
-} from "./character-vault.js";
+import { describeVaultImportChange } from "./character-vault.js";
+import { createReviewList } from "./card-review.js";
 import { openImportFromVaultDialog } from "./character-vault-ui.js";
 import { createMediaClient } from "./media-shared.js";
 import { createAvatarNode, openAvatarDialog } from "./media-ui.js";
@@ -1583,12 +1580,23 @@ export function renderGame(container, ctx) {
     localWriteWrap,
   );
 
-  // 5. Pending review section.
-  const pendingSec = section("待审核变更");
-  pendingSec.el.hidden = true;
-  const pendingWrap = group();
-  pendingSec.el.append(pendingWrap);
-  let lastPendingSig = "";
+  const reviewStatus = el("div", "", "game-hint");
+  reviewStatus.setAttribute("role", "status");
+  reviewStatus.hidden = true;
+  let reviewTimer;
+  const reviews = createReviewList({
+    act: (op, data) => run(op.slice("game.".length), data),
+    describe: formatChangeSummary,
+    notify: (text, kind) => {
+      if (kind === "error") return notify?.(text, kind);
+      reviewStatus.textContent = text;
+      reviewStatus.hidden = false;
+      clearTimeout(reviewTimer);
+      reviewTimer = setTimeout(() => { reviewStatus.hidden = true; }, 4500);
+    },
+    classic: true,
+  });
+  archivedHint.after(reviewStatus, reviews.root);
 
   // 6. Ledger section.
   const ledgerSec = section("变动台账");
@@ -1923,103 +1931,7 @@ export function renderGame(container, ctx) {
     // 5. Pending requests section (shown to KP for review, and to players for their own pending requests).
     const cardNames = new Map(cards.map((c) => [c.id, c.name]));
     const seatNames = new Map(seats.map((s) => [s.id, s.name]));
-    const pendingItems = (g.requests || []).filter(
-      (r) => r.status === "pending" && (gmCards || r.seat === me.id),
-    );
-    const superseded = replacedCardEdits(g.requests, me.id, formatChangeSummary);
-    pendingSec.el.hidden = !pendingItems.length && !superseded.length;
-    pendingSec.heading.textContent = !pendingItems.length
-      ? "角色卡申请记录"
-      : gmCards
-        ? `待审核变更（${pendingItems.length}）`
-        : `我的待审核申请（${pendingItems.length}）`;
-    const pendingSig = JSON.stringify([
-      writable,
-      gmCards,
-      me.id,
-      pendingItems,
-      superseded,
-      [...cardNames.entries()],
-      [...seatNames.entries()],
-    ]);
-    if (pendingSig !== lastPendingSig) {
-      lastPendingSig = pendingSig;
-      const nodes = [];
-      if (gmCards && writable && pendingItems.length > 0) {
-        const bulkBar = el("div", null, "game-pending-bulk");
-        const notifyBulkReview = (res, approve, fallbackCount) => {
-          const verb = approve ? "通过" : "驳回";
-          const processed = Number(res?.processed ?? 0);
-          const failed = Array.isArray(res?.failed) ? res.failed : [];
-          if (failed.length) {
-            const detail = failed[0]?.error ? `（${failed[0].error}）` : "";
-            notify?.(
-              processed > 0
-                ? `已${verb} ${processed} 条，${failed.length} 条失败${detail}`
-                : `批量${verb}失败：${failed[0]?.error || `${failed.length} 条未处理`}`,
-              "error",
-            );
-          } else {
-            notify?.(
-              `已批量${verb} ${processed || fallbackCount} 条待审核变更。`,
-              approve ? "success" : "info",
-            );
-          }
-        };
-        add(
-          bulkBar,
-          button("全部通过", async () => {
-            const ids = pendingItems.map((r) => r.id);
-            const res = await run("review", { ids, approve: true });
-            notifyBulkReview(res, true, ids.length);
-          }),
-          button("全部驳回", async () => {
-            const ids = pendingItems.map((r) => r.id);
-            const res = await run("review", { ids, approve: false });
-            notifyBulkReview(res, false, ids.length);
-          }),
-        );
-        nodes.push(bulkBar);
-      }
-      for (const r of pendingItems) {
-        const item = el("div", null, "game-pending-item");
-        const cardName = resolvePendingCardTitle(r, cardNames, seatNames);
-        const requesterName = seatNames.get(r.seat) || "";
-        const summary = formatChangeSummary(r.change);
-        const headerText = gmCards
-          ? `${cardName}${requesterName && requesterName !== cardName ? `（${requesterName}）` : ""} · ${summary}`
-          : `${cardName} · ${summary}（待主持人审核）`;
-        item.append(el("p", headerText));
-        const isMine = r.seat === me.id;
-        if (writable && (gmCards || isMine)) {
-          const actionsRow = el("div", null, "game-pending-item-actions");
-          if (gmCards) {
-            add(
-              actionsRow,
-              button("通过", () => run("review", { id: r.id, approve: true })),
-              button("拒绝", () => run("review", { id: r.id, approve: false })),
-            );
-          }
-          if (isMine) {
-            const cancelBtn = button("撤回", async () => {
-              await run("request_cancel", { id: r.id });
-              notify?.("已撤回待审核申请。", "info");
-            });
-            cancelBtn.dataset.testid = `pending-cancel-${r.id}`;
-            actionsRow.append(cancelBtn);
-          }
-          item.append(actionsRow);
-        }
-        nodes.push(item);
-      }
-      if (superseded.length) {
-        const history = el("details");
-        history.append(el("summary", `因角色卡被覆盖而失效的修改（${superseded.length}）`));
-        for (const text of superseded) history.append(el("p", text, "game-archive-body"));
-        nodes.push(history);
-      }
-      pendingWrap.replaceChildren(...nodes);
-    }
+    reviews.update({ game: g, seats, me, admin: gmCards, writable });
 
     // 6. Ledger section (keyed entries preserve <details> state).
     const recentLedger = (g.ledger || []).slice(-20).reverse();
@@ -2085,6 +1997,7 @@ export function renderGame(container, ctx) {
         } catch {}
       }
       activeNpcAvatarDialog = null;
+      clearTimeout(reviewTimer);
       bindings.clear();
       chosenFiles.clear();
       cardNodes.clear();

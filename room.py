@@ -430,12 +430,14 @@ def visible(room, seat, event):
     return False
 
 
-def public_event(event):
+def public_event(event, viewer_id=None):
     result = {
         k: v
         for k, v in event.items()
-        if k not in ("audience", "acl", "restoredFrom")
+        if k not in ("audience", "acl", "restoredFrom", "_humanMentions")
     }
+    if not event["hidden"] and viewer_id in event.get("_humanMentions", ()):
+        result["mentioned"] = True
     if event["hidden"]:
         result["text"] = ""
         if "attachments" in result:
@@ -456,7 +458,7 @@ def event_stream(con, room, seat, since=None, through=None, start_id=0):
     for row in con.event_rows(room["id"], since, through, start_id):
         event = event_from_row(row)
         if visible(room, seat, event):
-            yield public_event(event)
+            yield public_event(event, seat["id"])
 
 
 def export_events(con, room, seat):
@@ -793,6 +795,7 @@ class Commands:
         attachments=None,
         avatar_id=_UNSET,
         as_npc=None,
+        human_mentions=(),
     ):
         if channel.strip().startswith("terminal/"):
             raise ValueError("终端消息不进入公共记录")
@@ -825,12 +828,15 @@ class Commands:
             event["attachments"] = attachments
         if as_npc:
             event["asNpc"] = as_npc
+        if human_mentions:
+            event["_humanMentions"] = human_mentions
         if hasattr(audience, "acl"):
             event["acl"] = audience.acl
         row = self.con.execute(
             "INSERT INTO events(room,revision,body) VALUES(?,?,?) RETURNING id",
             (self.room["id"], event["revision"], encode(event)),
         ).fetchone()
+        event.pop("_humanMentions", None)
         event["id"] = row["id"]
         if resolved_avatar and eff_portrayal != "npc":
             media.record_room_avatar_ref(self.con, self.room["id"], resolved_avatar)
@@ -915,6 +921,15 @@ class Commands:
                 import media
 
                 avatar_id, as_npc = media.proxy_portrait(room, seat, game_state, as_npc)
+        named = named_seats(room, channel, text, mentions)
+        # Bind notifications to eligible seats at send time. A moderator who
+        # can listen to a private thread is not a participant in that thread.
+        members = room["threads"][channel[3:]]["members"] if channel.startswith("dm/") else None
+        human_mentions = [
+            sid for sid, recipient in room["seats"].items()
+            if sid in named and sid != seat["id"] and human(recipient)
+            and (members is None or sid in members) and channel_access(room, recipient, channel)
+        ]
         event = self.record(
             seat,
             channel,
@@ -923,6 +938,7 @@ class Commands:
             identity,
             portrayal,
             attachments=described or None,
+            human_mentions=human_mentions,
             avatar_id=avatar_id,
             as_npc=as_npc,
         )
@@ -932,7 +948,6 @@ class Commands:
             media.bind_attachments(
                 self.con, room["id"], seat["id"], event["id"], att_ids
             )
-        named = named_seats(room, channel, text, mentions)
         eligible, connecting = {}, {}
         runtime = getattr(self.con, "runtime", None)
         access_revision = room.get("accessRevision", 0)
