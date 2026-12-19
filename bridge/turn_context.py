@@ -80,10 +80,26 @@ def validate_memory(job, context, memory):
     if channel.startswith("terminal/"):
         raise ValueError("terminal turns cannot persist memory")
     trigger = {"channel": channel, **(job.get("event") or {})}
-    # A refreshed source supersedes the trigger if its visibility has changed.
+    batch = (
+        [
+            e
+            for e in job.get("hostBatch", [])
+            if channel == "ic"
+            and isinstance(e, dict)
+            and e.get("id") is not None
+            and e.get("channel") == "ic"
+            and e.get("kind") == "human"
+            and e.get("audience") is None
+            and not e.get("acl")
+            and not e.get("hidden")
+        ]
+        if isinstance(job.get("hostBatch"), list)
+        else []
+    )
+    # A refreshed source supersedes the trigger or batch if its visibility has changed.
     sources = {
         str(e["id"]): e
-        for e in [trigger, *snapshot.get("events", [])]
+        for e in [*batch, trigger, *snapshot.get("events", [])]
         if isinstance(e, dict) and e.get("id") is not None
     }
     allowed = {
@@ -92,6 +108,16 @@ def validate_memory(job, context, memory):
         if wake._safe_event(e, channel, audience)
         and (audience is None or e.get("channel") == channel)
     }
+    if audience is None and (bound := story.scope(snapshot, job)):
+        material = context.get("_story")
+        digest = (
+            material.get("digest")
+            if isinstance(material, dict) and material.get("scope") == bound
+            else None
+        )
+        story_ids = story.cited_ids(digest, job.get("action_receipts", []), bound=bound)
+        # If an event is in the current window, its visibility in `sources` is authoritative.
+        allowed.update(eid for eid in story_ids if eid not in sources)
     if not isinstance(memory, dict):
         raise ValueError("invalid memory proposal")
     for entries in memory.values():
@@ -539,8 +565,9 @@ def project(turn, args, *, local_documents=False, include_media_paths=True):
     if "events" in snapshot:
         view["events"] = list(reversed(recent))
     compact = {"snapshot": view} if "snapshot" in context else {}
-    if host and history:
-        if material := story.attach(context, turn["job"], compact, job):
+    if host:
+        material = story.attach(context, turn["job"], compact, job)
+        if history and material:
             compact["story"] = material
     if "action_receipts" in job:
         job["action_receipts"].sort(key=wake._receipt_index)

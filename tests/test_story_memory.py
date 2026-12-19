@@ -178,3 +178,186 @@ class StoryTest(unittest.TestCase):
         self.assertIn("新通告", str(json.loads(wake._prompt(fresh))))
         t.human("seat.update", {"seat": t.seat, "role": "pl"})
         self.assertIsNone(mcp_stdio.next_wake(adapter.root))
+
+    def test_history_zero_preserves_story_receipts_without_digest(self):
+        turn = example()
+        view, job = turn["context"]["snapshot"], turn["job"]
+        view["events"] = [event(1, "古老誓言")]
+        ans = story.query(view, job, dict(op="read", id=1))
+        job["step"] = 1
+        job["action_receipts"] = [dict(index=0, op="story.query", ok=True, result=ans)]
+        turn["context"]["_story"] = story.prepare(view, job)
+        projected = turn_context.project(turn, {"history": 0})
+        self.assertNotIn("story", projected["context"])
+        self.assertIn("storyGuide", projected["context"])
+        self.assertEqual(projected["context"]["snapshot"]["historyVersion"], "history:12")
+        self.assertEqual(projected["job"]["action_receipts"][0]["result"]["text"], "古老誓言")
+
+    def test_multi_job_history_version_and_proofs_keep_ooc_dm_visible(self):
+        import server as srv
+        from storage import digest
+
+        app = srv.App.__new__(srv.App)
+        state = dict(
+            id="port",
+            kind="campaign",
+            archived=False,
+            settings=dict(frozen=False),
+            storyRevision=7,
+            accessRevision=3,
+            me=dict(id="host", role="kp", kind="ai"),
+        )
+        seat = dict(id="host", role="kp", kind="ai")
+        ic_job = dict(id="j-ic", seat="host", channel="ic", text="hi", event=event(10, "hi"))
+        ooc_job = dict(id="j-ooc", seat="host", channel="ooc", text="ooc", event=event(11, "ooc", channel="ooc"))
+        dm_job = dict(
+            id="j-dm",
+            seat="host",
+            channel="dm/t1",
+            text="dm",
+            event=event(12, "dm", channel="dm/t1", knowers=["host", "human"]),
+        )
+        bearer = "tok"
+        for ordered in ([ic_job, ooc_job, dm_job], [ooc_job, ic_job, dm_job]):
+            job_histories = {j["id"]: app.history_version(state, seat, j) for j in ordered}
+            history = next((v for v in job_histories.values() if v), None)
+            self.assertEqual(history, "history:7")
+            proofs = {
+                j["id"]: app.library_proof(
+                    digest(bearer), state["id"], seat["id"], j["id"], job_histories[j["id"]], state["accessRevision"]
+                )
+                for j in ordered
+                if job_histories[j["id"]]
+            }
+            self.assertEqual(set(proofs), {"j-ic"})
+        snap = dict(state, historyVersion="history:7")
+        self.assertTrue(mcp_stdio._library_current(None, dict(job=ooc_job, context=dict(snapshot=snap))))
+        self.assertTrue(mcp_stdio._library_current(None, dict(job=dm_job, context=dict(snapshot=snap))))
+        forged = dict(job=ooc_job, context=dict(snapshot=snap, _story=dict(scope={}, digest={})))
+        self.assertFalse(mcp_stdio._library_current(None, forged))
+        forged_receipt = dict(
+            job=dict(ooc_job, action_receipts=[dict(op="story.query", ok=True, result={})]),
+            context=dict(snapshot=snap),
+        )
+        self.assertFalse(mcp_stdio._library_current(None, forged_receipt))
+        demoted = dict(snap, me=dict(id="host", role="pl", kind="ai"))
+        self.assertFalse(mcp_stdio._library_current(None, dict(job=ic_job, context=dict(snapshot=demoted))))
+        self.assertIsNone(dsh._history_version(dict(job=ooc_job, context=dict(snapshot=snap))))
+        self.assertEqual(dsh._history_version(dict(job=ic_job, context=dict(snapshot=snap))), "history:7")
+
+    def test_memory_citation_accepts_recalled_old_story_and_rejects_unverified(self):
+        turn = example()
+        view, job = turn["context"]["snapshot"], turn["job"]
+        all_events = [event(1, "神父答应交付银钥"), *[event(i, "赶路") for i in range(2, 602)]]
+        view["events"] = all_events
+        job["event"] = all_events[-1]
+        read_ans = story.query(view, job, dict(op="read", id=1))
+        search_ans = story.query(view, job, dict(op="search", q="赶路"))
+        material = story.prepare(view, job)
+        # Keep only the trailing 500 events in snapshot context like Memory.context()
+        view_500 = dict(view, events=all_events[-500:])
+        job_with_receipt = dict(
+            job,
+            step=1,
+            action_receipts=[
+                dict(index=0, op="story.query", ok=True, result=read_ans),
+                dict(index=1, op="story.query", ok=True, result=search_ans),
+            ],
+        )
+        ctx = dict(snapshot=view_500, _story=material)
+        turn_context.validate_memory(job_with_receipt, ctx, {"campaign": [{"text": "银钥", "event": 1}]})
+        # Also passes via digest alone (without read receipt)
+        turn_context.validate_memory(job, ctx, {"campaign": [{"text": "银钥", "event": 1}]})
+        # Unrecalled old event ID is still rejected
+        with self.assertRaises(ValueError):
+            turn_context.validate_memory(job_with_receipt, ctx, {"campaign": [{"text": "猜的", "event": 50}]})
+        # Forged scope receipt ID is rejected
+        forged_ans = dict(read_ans, id=50, room="other")
+        forged_job = dict(job, step=1, action_receipts=[dict(index=0, op="story.query", ok=True, result=forged_ans)])
+        with self.assertRaises(ValueError):
+            turn_context.validate_memory(forged_job, dict(snapshot=view_500), {"campaign": [{"text": "越权", "event": 50}]})
+        # Hidden event in current window overrides digest ID
+        hidden_view = dict(view, events=[event(1, "隐藏", hidden=True), *all_events[-500:]])
+        with self.assertRaises(ValueError):
+            turn_context.validate_memory(job, dict(snapshot=hidden_view, _story=material), {"campaign": [{"text": "银钥", "event": 1}]})
+        # wake_transports._scope_reply keeps recalled ID from prompt
+        prompt = dict(job=job_with_receipt, context=dict(snapshot=view_500, story=material["digest"]))
+        scoped = wake._scope_reply({"text": "记下", "memory": {"campaign": [{"text": "银钥", "event": 1}]}}, prompt)
+        self.assertEqual(scoped["memory"]["campaign"][0]["event"], 1)
+
+    def test_dsh_and_http_instructions_include_story_guide(self):
+        turn = example()
+        turn["context"]["_story"] = story.prepare(turn["context"]["snapshot"], turn["job"])
+        prompt = json.loads(wake._prompt(turn, omit_trigger=True))
+        self.assertIn("storyGuide", prompt["context"])
+        dsh_text = dsh._instructions(prompt)
+        self.assertIn("context.storyGuide", dsh_text)
+        self.assertIn("story.query", dsh_text)
+        captured = {}
+
+        def fake_req(url, payload, **kw):
+            captured["content"] = payload["messages"][0]["content"]
+            return {"choices": [{"message": {"content": "收到"}}]}
+
+        from unittest.mock import patch
+
+        adapter = client.HTTPAdapter("http://127.0.0.1:9999/v1/chat/completions", "test-model")
+        with patch.object(client, "request_json", fake_req):
+            adapter._infer(prompt, "", ())
+        sent = json.loads(captured["content"])
+        self.assertIn("context.storyGuide", sent["instruction"])
+        self.assertIn("story.query", sent["instruction"])
+
+    def test_codex_private_documents_round_uses_ephemeral_without_resume(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        turn = example()
+        turn["context"]["snapshot"]["events"] = [event(1, "港口")]
+        turn["context"]["master_card"] = {"text": "主卡", "documents": True}
+        continuity = wake.CodexContinuity()
+        thread = str(uuid.uuid4())
+        calls = []
+
+        def fake_run(cmd, workspace, cancel, **kw):
+            calls.append(list(cmd))
+            out_path = Path(cmd[cmd.index("--output-last-message") + 1])
+            if len(calls) == 1:
+                out_path.write_text(
+                    json.dumps({"text": json.dumps({"read_documents": ["secret.txt"]})}),
+                    encoding="utf-8",
+                )
+            else:
+                out_path.write_text(json.dumps({"text": "已阅。"}), encoding="utf-8")
+            stdout = json.dumps({"type": "thread.started", "thread_id": thread}) + "\n"
+            stdout += json.dumps({"type": "turn.completed"}) + "\n"
+            return 0, stdout.encode(), b""
+
+        class FakeReader:
+            def __init__(self, *args, **kw):
+                pass
+
+            def read(self, path):
+                return "机密文档正文"
+
+        with tempfile.TemporaryDirectory() as td:
+            config = {
+                "agent": "codex",
+                "model": "gpt-test",
+                "_continuity": continuity,
+                "_exchange": Path(td),
+            }
+            with (
+                patch.object(wake, "_codex_route", return_value=(None, "gpt-test")),
+                patch.object(wake, "_find_codex", return_value="codex"),
+                patch.object(wake, "_run_process", fake_run),
+                patch("bridge.persona._revision_for", return_value="rev1"),
+                patch("bridge.persona._TurnReader", FakeReader),
+            ):
+                wake._codex(config, turn, None)
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("--ephemeral", calls[0])
+        self.assertIn("--ephemeral", calls[1])
+        self.assertNotIn("resume", calls[1])
+        self.assertIsNone(continuity.pending)

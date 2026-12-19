@@ -1576,16 +1576,25 @@ class Handler:
                         }
                         # The same lease-bound proof protects cached story context
                         # even in rooms without a module library.
-                        history = app.history_version(state, seat, jobs[0] if jobs else None)
+                        job_histories = {
+                            job["id"]: app.history_version(state, seat, job)
+                            for job in jobs
+                        }
+                        history = next((v for v in job_histories.values() if v), None)
                         if history:
                             view["historyVersion"] = history
-                        if "library" in view or history:
-                            result["libraryProofs"] = {
-                                job["id"]: app.library_proof(
-                                    digest(bearer), state["id"], seat["id"], job["id"],
-                                    view.get("library", {}).get("version", history), view["accessRevision"],
-                                ) for job in jobs
-                            }
+                        library_version = view.get("library", {}).get("version")
+                        proofs = {
+                            job["id"]: app.library_proof(
+                                digest(bearer), state["id"], seat["id"], job["id"],
+                                library_version or job_histories[job["id"]],
+                                view["accessRevision"],
+                            )
+                            for job in jobs
+                            if library_version or job_histories[job["id"]]
+                        }
+                        if proofs:
+                            result["libraryProofs"] = proofs
                     else:
                         raise LookupError()
             return self.send(200, result)

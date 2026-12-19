@@ -478,3 +478,129 @@ class HostInferenceTests(unittest.TestCase):
             [e["text"] for e in view["events"] if e["seat"] == site.seat and e["channel"] == "ic"],
             ["受理：甲先出发、乙跟随", "受理：乙检查暗门、甲查验地图", "受理：乙拿出火把"],
         )
+
+    def test_memory_citation_of_host_batch_commits_via_mcp(self):
+        from bridge import client
+        from integrations import mcp_stdio
+        from test_bridge_live import LiveBridgeTests
+
+        site = LiveBridgeTests()
+        self.addCleanup(site.doCleanups)
+        site.setUp()
+        site.human("seat.update", {"seat": site.seat, "role": "kp"})
+        first_id = site.human("chat.send", {"channel": "ic", "text": "甲拾起黄铜钥匙"})["id"]
+        site.human("chat.send", {"channel": "ic", "text": "乙推开木门", "mentions": [site.seat]})
+        adapter = client.FileAdapter(site.root / "exchange", strict_access=True)
+        client.process_once(site.server, site.memory, adapter, site.owner["id"], site.policy)
+        turn = mcp_stdio.next_wake(adapter.root)
+        self.assertEqual([e["id"] for e in turn["job"]["hostBatch"]], [first_id])
+        # wake_transports._scope_reply retains hostBatch ID
+        prompt = json.loads(wake_transports._prompt(turn, omit_trigger=True))
+        scoped = wake_transports._scope_reply(
+            {"text": "记下钥匙", "memory": {"campaign": [{"text": "甲有黄铜钥匙", "event": first_id}]}},
+            prompt,
+        )
+        self.assertEqual(scoped["memory"]["campaign"][0]["event"], first_id)
+        # MCP reply validates memory against hostBatch and commits to campaign.json
+        mcp_stdio.tool(
+            adapter.root,
+            "reply",
+            {"key": turn["key"], "text": "好的", "memory": scoped["memory"]},
+        )
+        client.process_once(site.server, site.memory, adapter, site.owner["id"], site.policy)
+        campaign = client.load_json(site.memory.root / "campaign.json", {})
+        self.assertTrue(
+            any(f.get("source", {}).get("event") == first_id for f in campaign.get("facts", []))
+        )
+
+    def test_manual_wake_cleans_expired_job_before_expediting_host_queue(self):
+        from room import make_seat
+
+        owner = make_seat("owner", "GM", "kp")
+        host = make_seat("owner", "AI-KP", "kp", "ai")
+        host["status"] = "online"
+        room = {"id": "r1", "kind": "campaign", "seats": {owner["id"]: owner, host["id"]: host}, "settings": {"publicLimit": 5}}
+        st = scheduler._state(room)
+        # Case 1: quiet window (due > now) with stale expired job
+        scheduler.on_event(room, {"id": 1, "channel": "ic", "seat": owner["id"], "version": 1, "text": "开门"}, {host["id"]: "host"})
+        queued_id = st["hosting"][host["id"]][0]["id"]
+        st["jobs"]["expired"] = {
+            "id": "expired", "seat": host["id"], "channel": "ic", "event": {"id": 0, "channel": "ic"},
+            "text": "old", "expires": time.time() - 10, "process": "other", "deadline": 0, "epoch": "e0", "turn": None,
+        }
+        manual_id = scheduler.wake(room, host["id"], {"id": 2, "channel": "ic", "seat": owner["id"], "text": ""}, manual=True)
+        self.assertEqual(manual_id, queued_id)
+        self.assertEqual(list(st["jobs"]), [queued_id])
+        self.assertEqual(st["jobs"][queued_id]["wakeReason"], "manual")
+        self.assertFalse(st.get("hosting"))
+        # Case 2: already-due batch released during _clean() returns its ID instead of None
+        st["jobs"].clear()
+        with patch.object(scheduler, "HOST_PAUSE", 0):
+            scheduler.on_event(room, {"id": 3, "channel": "ic", "seat": owner["id"], "version": 1, "text": "点灯"}, {host["id"]: "host"})
+            # Move it back into hosting with due in the past alongside an expired job
+            moved = st["jobs"].pop(next(iter(st["jobs"])))
+            st.setdefault("hosting", {})[host["id"]] = [{
+                "id": moved["id"], "events": [moved["event"]], "epoch": moved["epoch"],
+                "due": time.time() - 1, "start": time.time() - 2, "sealed": True, "bytes": 0, "mention": False,
+            }]
+        st["jobs"]["expired2"] = {
+            "id": "expired2", "seat": host["id"], "channel": "ic", "event": {"id": 0, "channel": "ic"},
+            "text": "old", "expires": time.time() - 10, "process": "other", "deadline": 0, "epoch": "e0", "turn": None,
+        }
+        released = scheduler.wake(room, host["id"], {"id": 4, "channel": "ic", "seat": owner["id"], "text": ""}, manual=True)
+        self.assertEqual(released, moved["id"])
+        self.assertEqual(st["jobs"][moved["id"]]["wakeReason"], "manual")
+        self.assertFalse(st.get("hosting"))
+
+    def test_next_expiry_ignores_infinite_host_deadlines(self):
+        from room import make_seat
+
+        owner = make_seat("owner", "GM", "kp")
+        host = make_seat("owner", "AI-KP", "kp", "ai")
+        host["status"] = "offline"
+        room = {"id": "r1", "kind": "campaign", "seats": {owner["id"]: owner, host["id"]: host}, "settings": {"publicLimit": 5}}
+        st = scheduler._state(room)
+        st["hosting"] = {host["id"]: [{
+            "id": "g1", "events": [{"id": 1, "channel": "ic", "seat": owner["id"], "version": 1}],
+            "epoch": "e0", "due": time.time() + 1, "start": time.time(), "sealed": False, "bytes": 10, "mention": False,
+        }]}
+        self.assertIsNone(scheduler.next_expiry(room))
+
+    def test_timeline_changed_releases_handoff_on_deleted_non_batch_job(self):
+        from room import make_seat
+
+        owner = make_seat("owner", "GM", "kp")
+        host = make_seat("owner", "AI-KP", "kp", "ai")
+        host["status"] = "online"
+        unit = {"id": "u1", "name": "主持单位", "seat": host["id"], "controller": host["id"], "active": True}
+        room = {
+            "id": "r1",
+            "kind": "campaign",
+            "seats": {owner["id"]: owner, host["id"]: host},
+            "settings": {"publicLimit": 5},
+            "game": {"mode": "combat", "round": 1, "current": "u1", "ended": False, "initiative": [unit]},
+        }
+        st = scheduler._state(room)
+        turn = scheduler._turn(room)
+        st["jobs"]["old"] = {
+            "id": "old",
+            "seat": host["id"],
+            "channel": "ic",
+            "event": {"id": 5, "channel": "ic", "seat": owner["id"], "hidden": False},
+            "text": "开始",
+            "epoch": "e0",
+            "turn": turn,
+            "expires": time.time() + 60,
+            "handoff": {
+                "kind": "turn",
+                "turn": turn,
+                "event": {"id": 6, "channel": "ic", "seat": owner["id"], "text": "轮到你了"},
+                "fromReaction": False,
+            },
+        }
+        scheduler.timeline_changed(room, {"id": 5, "channel": "ic", "hidden": True, "revision": 10})
+        self.assertNotIn("old", st["jobs"])
+        self.assertEqual(len(st["jobs"]), 1)
+        new_job = next(iter(st["jobs"].values()))
+        self.assertEqual(new_job.get("wakeReason"), "turn")
+        self.assertEqual(new_job.get("combatKind"), "turn")

@@ -103,6 +103,46 @@ def query(view, job, data):
     return result
 
 
+def cited_ids(digest, receipts=(), *, bound=None):
+    """Return integer event IDs present in a verified story digest or lookup receipt."""
+    ids = set()
+    if isinstance(digest, dict):
+        for row in digest.get("summary", ()):
+            if isinstance(row, dict) and type(row.get("id")) is int:
+                ids.add(str(row["id"]))
+        for group in digest.get("npcs", ()):
+            if isinstance(group, dict):
+                for row in group.get("interactions", ()):
+                    if isinstance(row, dict) and type(row.get("id")) is int:
+                        ids.add(str(row["id"]))
+        for item in digest.get("corrections", ()):
+            if isinstance(item, dict):
+                if type(item.get("id")) is int:
+                    ids.add(str(item["id"]))
+                for ctx_row in item.get("context", ()):
+                    if isinstance(ctx_row, dict) and type(ctx_row.get("id")) is int:
+                        ids.add(str(ctx_row["id"]))
+    for row in receipts or ():
+        if (
+            not isinstance(row, dict)
+            or row.get("op") != "story.query"
+            or row.get("ok") is not True
+        ):
+            continue
+        answer = row.get("result")
+        if not isinstance(answer, dict):
+            continue
+        if bound is not None and not all(answer.get(k) == v for k, v in bound.items()):
+            continue
+        if answer.get("op") == "read" and type(answer.get("id")) is int:
+            ids.add(str(answer["id"]))
+        elif answer.get("op") == "search" and isinstance(answer.get("items"), list):
+            for item in answer["items"]:
+                if isinstance(item, dict) and type(item.get("id")) is int:
+                    ids.add(str(item["id"]))
+    return ids
+
+
 def attach(context, job, compact, clean_job):
     """Gate both the digest and prior lookup receipts on the exact live seat and job."""
     from .wake_transports import _game_material

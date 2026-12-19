@@ -1977,6 +1977,8 @@ def _scope_reply(response, prompt):
 
     proposal = response.get("memory")
     if isinstance(proposal, dict):
+        from . import story
+
         channel = prompt["job"]["channel"]
         events = prompt["context"]["snapshot"].get("events", [])
         visible_ids = {
@@ -1987,6 +1989,16 @@ def _scope_reply(response, prompt):
         job_event = prompt["job"].get("event", {})
         if "id" in job_event:
             visible_ids.add(str(job_event["id"]))
+        if not private:
+            for item in prompt["job"].get("hostBatch", ()):
+                if isinstance(item, dict) and "id" in item:
+                    visible_ids.add(str(item["id"]))
+            visible_ids.update(
+                story.cited_ids(
+                    prompt["context"].get("story"),
+                    prompt["job"].get("action_receipts", ()),
+                )
+            )
         clean_memory = {}
         for kind, entries in proposal.items():
             if kind not in ("campaign", "persona") or not isinstance(entries, list):
@@ -2328,7 +2340,12 @@ def _codex(config, turn, cancel):
             if config.get("home"):
                 options["codex_home"] = config["home"]
             image_paths = [item["localPath"] for item in all_media]
-            invocation = command + (["resume", thread] if thread else [])
+            ephemeral_docs = bool(scope_key and documents)
+            if ephemeral_docs:
+                exec_idx = command.index("exec") + 1
+                invocation = [*command[:exec_idx], "--ephemeral", *command[exec_idx:]]
+            else:
+                invocation = command + (["resume", thread] if thread else [])
             if image_paths:
                 # Pass --image=<path> and "-- -" so variadic --image never swallows stdin "-".
                 invoke_cmd = [*invocation, *(f"--image={p}" for p in image_paths), "--", "-"]
@@ -2352,7 +2369,7 @@ def _codex(config, turn, cancel):
                 raise WakeTransportError(_codex_error(status, stdout, stderr))
             _check_cancel(cancel)
             reply = _read_reply(stdout, result)
-            if scope_key:
+            if scope_key and not ephemeral_docs:
                 thread = _game_thread(stdout, thread)
             return reply
 

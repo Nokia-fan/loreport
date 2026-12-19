@@ -246,12 +246,18 @@ def _library_current(directory, source):
         row["result"] for row in job.get("action_receipts", [])
         if isinstance(row, dict) and row.get("op") == "library.query" and "result" in row
     ]
-    if "library" not in snapshot and "historyVersion" not in snapshot:
-        return not results and "_story" not in source.get("context", {})
+    story_results = [
+        row["result"] for row in job.get("action_receipts", [])
+        if isinstance(row, dict) and row.get("op") == "story.query" and "result" in row
+    ]
+    has_story = "_story" in source.get("context", {}) or bool(story_results)
+    needs_history = "historyVersion" in snapshot and job.get("channel") == "ic"
+    if "library" not in snapshot and not needs_history:
+        return not results and not has_story
     try:
         from bridge import story, wake_transports
 
-        if "historyVersion" in snapshot and not story.scope(snapshot, job):
+        if (needs_history or has_story) and not story.scope(snapshot, job):
             return False
 
         library = wake_transports._library(snapshot, job["channel"])
@@ -311,7 +317,10 @@ def pending_turns(directory, *, require_live=False, key=None, skip=()):
     for turn in _local_pending(directory, require_live=require_live, key=key, skip=skip):
         if not _library_current(directory, turn):
             continue
-        if {"library", "historyVersion"}.intersection(turn["context"].get("snapshot") or {}):
+        snap = turn["context"].get("snapshot") or {}
+        if "library" in snap or (
+            "historyVersion" in snap and turn["job"].get("channel") == "ic"
+        ):
             # The worker may have changed assignments during the round trip.
             if turn["key"] not in active(directory, require_live=require_live):
                 continue

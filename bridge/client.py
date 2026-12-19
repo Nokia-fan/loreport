@@ -3323,6 +3323,8 @@ class HTTPAdapter:
                 + wake_transports.review_instructions(projected)
                 + ("\n" + wake_transports.library_instructions(projected)
                    if projected.get("context", {}).get("libraryGuide") else "")
+                + ("\nFollow context.storyGuide; you may use story.query as a private lookup intent."
+                   if projected.get("context", {}).get("storyGuide") else "")
             ),
             **projected,
         }
