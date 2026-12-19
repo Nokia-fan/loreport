@@ -2,7 +2,13 @@
 
 **接手位置**　当前位于仓库根目录。这是一个多人联机跑团工作台，人类和 AI 都能担任 KP 或 PL。Python 服务管理房间、骰点与持久化数据，浏览器呈现当前席位获准看到的内容，AI 通过独立的本地 Harness 接入。
 
-## 当前交接点 · 2026-12-19（自动主持）
+## 当前交接点 · 2026-12-19（自动主持复审与真实 Codex 验收）
+
+- **复审**　以 PR #21 初版 `4ff7dbf` 为起点，独立复现并修复三处丢消息风险。临时离线不再删除同席待审草稿、队列或尚未超时的在途任务。修订或隐藏一条输入后，未受影响且尚未执行动作的同组发言使用新任务键优先重排，旧回复失效。等待队列达到 128 组时，仍可接收能放进最后一组的消息。复审复测通过，见 `scheduler.py`、`tests/test_auto_host.py`。
+- **真实模型**　按用户授权在本机临时站点使用下载桥接和真实 Codex。初版及修复版分别验证一次，修复版运行 `py -3.11 -B tests/kp_host_probe.py --model gpt-6.3-astra`。三名临时玩家发送两批各三条场内消息，确认首轮模型进程活跃后发第二批，另有两次同 ID 重试和一条场外干扰。两轮均只产生两个任务、两条回复，六个随机票号按序各出现一次，未带场外标记。未使用真实战役或公网数据。
+- **回归**　`PYTHONUTF8=1 py -3.11 -B -m unittest discover -s tests -v -k test_auto_host. -k test_scheduler. -k test_wake_mentions. -k test_turn_context. -k test_decision_wake. -k test_wake_transports. -k test_card_review_bridge. -k test_agent_download. -k test_room. -k test_bridge_live. -k test_agent_accounts. -k test_portable_bridge.` 153/153 通过。干净副本执行 `py -3.11 -B tests/auto_host_browser.py`，三版 Chrome 均通过。Ruff 与差异检查通过。合并范围仅 PR #21，未部署公网。
+
+## 上一交接点 · 2026-12-19（自动主持）
 
 - **范围**　基于 `a5cb8cf`。战役 AI 主 KP/DM 默认 `wake=host`。旧数据无偏好标记，旧主 KP 的 `mention` 会随新版服务端启用自动主持。手动、自由和新版明确设置的选择保留。三版网页共用 `web/host-wake.js`，CLI 支持 `--wake host`。仅提交草稿 PR，未合并、未部署、未更换运行中的桥接。
 - **实现**　`room.py`、`scheduler.py`、`server.py` 按战役和席位存事件引用。非战斗场内真人发言停顿 1.5 秒合并，连续输入上限 5 秒。点名或点击唤醒可提前结算等待窗口，思考和待审期间的输入有独立队列，离桌、冻结、失权或转入战斗清理失效工作。桥接按 `job.hostBatch` 和原触发事件处理本轮输入，后续动作不提前进入当前模型上下文。限制与升级说明见 `docs/frontend-api.md`、`bridge/README.md`。

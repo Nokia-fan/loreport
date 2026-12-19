@@ -224,6 +224,89 @@ class AutoHostTests(unittest.TestCase):
             self.assertEqual(view["job"]["hostBatch"], [])
             self.assertNotIn("标记", json.dumps(view, ensure_ascii=False))
 
+    def test_disconnect_preserves_pending_draft_and_followup_but_no_offline_backfill(self):
+        t = self.site
+        t.act("seat.update", seat=self.sid, draft=True)
+        t.send("观察")
+        t.send("开门", mentions=[self.sid])
+        first, = self.jobs()
+        t.reply(self.lease, first["id"], "门打开了")
+        with patch.object(scheduler, "HOST_PAUSE", 0):
+            t.send("照明")
+            t.bridge(self.lease, "bridge.status", None, status="offline")
+            self.assertEqual(self.jobs(), [])
+            drafts = t.user.api("/api/rooms/" + t.rid)["drafts"]
+            self.assertEqual([d["id"] for d in drafts], [first["id"]])
+            t.send("离线时不补发")
+            t.act("ai.draft", id=first["id"], approve=True)
+            self.assertFalse(self.jobs())
+            self.lease = t.connect(self.bot)
+            follow, = self.jobs()
+            self.assertEqual(follow["text"], "照明")
+            self.assertEqual(follow["hostBatch"], [])
+            t.reply(self.lease, follow["id"], "灯亮了")
+            t.act("ai.draft", id=follow["id"], approve=True)
+            self.assertFalse(self.jobs())
+        events = t.user.api("/api/rooms/" + t.rid)["events"]
+        self.assertEqual([e["text"] for e in events if e["seat"] == self.sid], ["门打开了", "灯亮了"])
+
+    def test_disconnect_and_reconnect_resume_the_same_inflight_job(self):
+        t = self.site
+        t.send("查验", mentions=[self.sid])
+        first, = self.jobs()
+        t.bridge(self.lease, "bridge.status", None, status="offline")
+        self.assertFalse(self.jobs())
+        self.lease = t.connect(self.bot)
+        self.assertEqual(self.jobs()[0]["id"], first["id"])
+        t.reply(self.lease, first["id"])
+        self.assertFalse(self.jobs())
+
+    def test_edit_during_review_keeps_other_speaker_ahead_of_followups(self):
+        t = self.site
+        guest = player(t.user, t.rid)
+        t.act("seat.update", seat=self.sid, draft=True)
+        edited = t.send("需要修订")
+        guest.action(t.rid, "chat.send", {"channel": "ic", "text": "核对灯塔", "mentions": [self.sid]})
+        first, = self.jobs()
+        t.reply(self.lease, first["id"], "已过时")
+        t.send("再读地图", mentions=[self.sid])
+        t.act("timeline.edit", event=edited, text="已更正")
+        self.assertFalse(t.user.api("/api/rooms/" + t.rid)["drafts"])
+        retry, = self.jobs()
+        self.assertNotEqual(retry["id"], first["id"])
+        self.assertEqual((retry["text"], retry["hostBatch"]), ("核对灯塔", []))
+        t.reply(self.lease, retry["id"], "灯塔在西边")
+        t.act("ai.draft", id=retry["id"], approve=True)
+        self.assertEqual(self.jobs()[0]["text"], "再读地图")
+
+    def test_hide_trigger_revokes_old_job_and_requeues_surviving_message_once(self):
+        t = self.site
+        t.send("需要保留")
+        hidden = t.send("待隐藏", mentions=[self.sid])
+        first, = self.jobs()
+        t.act("timeline.edit", event=hidden, hide=True)
+        with self.assertRaises(HTTPError) as cm:
+            t.reply(self.lease, first["id"])
+        self.assertEqual(cm.exception.code, 403)
+        retry, = self.jobs()
+        self.assertEqual((retry["text"], retry["hostBatch"]), ("需要保留", []))
+        t.reply(self.lease, retry["id"])
+        self.assertFalse(self.jobs())
+
+    def test_full_queue_can_fill_its_last_batch(self):
+        t = self.site
+        t.send("首条", mentions=[self.sid])
+        first, = self.jobs()
+        with patch.object(scheduler, "HOST_BACKLOG", 1), patch.object(scheduler, "HOST_BATCH_SIZE", 2):
+            t.send("动作甲")
+            t.send("动作乙", mentions=[self.sid])
+            overflow = t.act("chat.send", channel="ic", text="动作丙", mentions=[self.sid])
+            self.assertEqual(overflow["agentMentions"][0]["status"], "not_sent")
+        t.reply(self.lease, first["id"])
+        follow, = self.jobs()
+        self.assertEqual([e["text"] for e in follow["hostBatch"]], ["动作甲"])
+        self.assertEqual(follow["text"], "动作乙")
+
     def test_batch_deadline_and_long_draft_wait(self):
         from room import make_seat
 

@@ -50,12 +50,13 @@ def wake_mode(room, seat):
     return mode
 
 
-def auto_host(room, seat):
+def auto_host(room, seat, *, retain_offline=False):
     return (
         seat and seat.get("kind") == "ai" and seat.get("role") == "kp"
         and wake_mode(room, seat) == "host" and not _campaign_closed(room)
         and not _closed(room) and _limit(room, "ic") > 0
-        and accepts_jobs(seat) and combat_state(room).get("mode") != "combat"
+        and (accepts_jobs(seat) or (retain_offline and seat.get("status") == "offline"))
+        and combat_state(room).get("mode") != "combat"
     )
 
 
@@ -148,7 +149,8 @@ def _valid(room, work, seat):
     ):
         return False
     if "hostBatch" in work and (
-        wake_mode(room, seat) != "host" or seat["role"] != "kp" or not accepts_jobs(seat)
+        wake_mode(room, seat) != "host" or seat["role"] != "kp"
+        or (not accepts_jobs(seat) and seat.get("status") != "offline")
         or (combat_state(room).get("mode") == "combat" and not work.get("hasActions")
             and not work.get("intents"))
     ):
@@ -179,15 +181,15 @@ def _queue_host(room, state, sid, event, explicit):
     if chain["count"] >= _limit(room, "ic"):
         return None
     queue = state.setdefault("hosting", {}).setdefault(sid, [])
-    if len(queue) >= HOST_BACKLOG:
-        return None
-    # Reserve the human turn's public slot now. New human messages reset the
-    # chain, but must not allow other agents to consume this host's reply.
-    chain["count"] += 1
     size = len(json.dumps(event, ensure_ascii=False).encode())
     if (not queue or len(queue[-1]["events"]) >= HOST_BATCH_SIZE
             or queue[-1]["bytes"] + size > HOST_BATCH_BYTES or queue[-1]["sealed"]):
+        if len(queue) >= HOST_BACKLOG:
+            return None
         queue.append(dict(id=uuid.uuid4().hex, start=now, events=[], bytes=0, mention=False))
+    # Reserve a slot only after accepting the input. A full queue can still
+    # absorb a message that fits the last group.
+    chain["count"] += 1
     group = queue[-1]
     group["events"].append({k: event[k] for k in ("id", "channel", "seat", "version")})
     group["bytes"] += size
@@ -202,8 +204,11 @@ def _queue_host(room, state, sid, event, explicit):
 
 
 def _host_deadline(room, state, sid, queue):
-    if not auto_host(room, room["seats"].get(sid)):
+    seat = room["seats"].get(sid)
+    if not auto_host(room, seat, retain_offline=True):
         return 0
+    if not accepts_jobs(seat):
+        return float("inf")
     # A pending draft may outlive a generation deadline. The bounded queue
     # starts a fresh job TTL only after the prior work has actually finished.
     return float("inf") if _host_busy(state, sid) else queue[0]["due"]
@@ -211,10 +216,11 @@ def _host_deadline(room, state, sid, queue):
 
 def _release_hosts(room, state, now):
     for sid, queue in list(state.get("hosting", {}).items()):
-        if not auto_host(room, room["seats"].get(sid)):
+        due = _host_deadline(room, state, sid, queue)
+        if due == 0:
             del state["hosting"][sid]
             continue
-        if queue[0]["due"] <= now and not _host_busy(state, sid):
+        if due <= now:
             group = queue.pop(0)
             *previous, trigger = group["events"]
             state["jobs"][group["id"]] = {
@@ -394,6 +400,27 @@ def combat_changed(room):
     _clean(room)
 
 
+def _retry_host_batch(room, state, work, event_id):
+    # Discard the old response and any unapproved intents. Do not replay
+    # effects already applied by the host, or the moderated input itself.
+    if "hostBatch" not in work or work.get("hasActions") or work.get("handoff"):
+        return
+    sid = work["seat"]
+    if not auto_host(room, room["seats"].get(sid), retain_offline=True):
+        return
+    refs = [ref for ref in [*work["hostBatch"], work["event"]] if ref["id"] != event_id]
+    if not refs:
+        return
+    now = time.time()
+    # Retain the original reservation and position ahead of later input.
+    # A fresh ID invalidates late replies and any cached model response.
+    state.setdefault("hosting", {}).setdefault(sid, []).insert(0, {
+        "id": uuid.uuid4().hex, "events": refs, "epoch": work["epoch"],
+        "due": now, "start": now, "sealed": True, "bytes": 0,
+        "mention": work.get("wakeReason") == "mention" and work["event"]["id"] != event_id,
+    })
+
+
 def timeline_changed(room, event):
     import room as rooms
 
@@ -423,6 +450,8 @@ def timeline_changed(room, event):
                 )
             ):
                 del works[work_id]
+                if event_id is not None:
+                    _retry_host_batch(room, state, work, event_id)
                 if lane == "jobs":
                     cleared_seats.add(work["seat"])
     for seat_id in cleared_seats:
@@ -1097,6 +1126,10 @@ def reply(room, seat, job_id, text, emit_chat, commit_intent=None):
         }
         if "hostBatch" in job:
             draft["hostBatch"] = job["hostBatch"]
+            draft["event"] = dict(job["event"])
+            draft["wakeReason"] = job["wakeReason"]
+            if job.get("hasActions"):
+                draft["hasActions"] = True
         if finish_turn:
             draft["finishTurn"] = job["finishTurn"]
         if finish_archive:
