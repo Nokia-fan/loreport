@@ -1240,7 +1240,8 @@ def _instructions(prompt, *, retry_hint=None, has_images=False, has_image_tool=F
             )
             + "\n"
         )
-    hint = transport.library_instructions(prompt) + transport.review_instructions(prompt)
+    hint = (transport.host_instructions(prompt)
+            + transport.library_instructions(prompt) + transport.review_instructions(prompt))
     if retry_hint:
         hint += f"{retry_hint}\n"
     if channel.startswith("dm/"):

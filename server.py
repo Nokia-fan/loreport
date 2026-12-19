@@ -54,6 +54,7 @@ PUBLIC_FILES = frozenset(
         "helpers.css",
         "library.js",
         "mentions.js",
+        "host-wake.js",
         "card-review.js",
         "table-alerts.css",
         "library.css",
@@ -464,6 +465,28 @@ class App:
                 projected = rooms.public_event(event)
                 _bridge_event(projected, media_capable)
                 job = dict(job, event=projected, text=projected["text"])
+                if "hostBatch" in job:
+                    # Keep the persisted queue small. Revalidate every prior
+                    # speaker against the same room and revision as the trigger.
+                    prior = []
+                    for ref in job["hostBatch"]:
+                        row = con.execute(
+                            "SELECT id,body FROM events WHERE room=? AND id=?",
+                            (state["id"], ref["id"]),
+                        ).fetchone()
+                        if row is None:
+                            break
+                        item = rooms.event_from_row(row)
+                        if (item["channel"] != "ic" or item["kind"] != "human" or item["hidden"]
+                                or item["version"] != ref["version"] or item.get("audience") is not None
+                                or not rooms.visible(state, seat, item)):
+                            break
+                        prior.append({k: item[k] for k in (
+                            "id", "seat", "name", "identity", "portrayal", "channel", "kind", "text"
+                        )})
+                    if len(prior) != len(job["hostBatch"]):
+                        continue
+                    job["hostBatch"] = prior
             result.append(job)
         return result
 
@@ -651,6 +674,8 @@ class App:
                 if status not in ("online", "thinking", "idle", "offline"):
                     raise ValueError("状态无效")
                 seat["status"] = status
+                if status == "offline":
+                    scheduler.maintain(state)
                 result = {}
             elif op == "bridge.fail":
                 job_id = rooms.string(data.get("job"), "任务 ID", 120)

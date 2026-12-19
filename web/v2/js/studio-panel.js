@@ -1,3 +1,4 @@
+import { bindHostWake } from "/host-wake.js";
 import { createLibraryEntry } from "/library.js";
 /**
  * Loreport V2 — Studio Panel (Human & AI Seats, Modules/Templates,
@@ -417,6 +418,8 @@ export function createStudioPanel({
         { v: "manual", l: "仅手动唤醒 (manual)" },
       ].map((o) => el("option", { value: o.v, selected: (seat.wake || "mention") === o.v }, o.l))
     );
+    const hostHint = el("p", { class: "field-hint", hidden: true });
+    bindHostWake(view, seat, roleSel, wakeSel, hostHint);
     const draftCheck = el("input", {
       type: "checkbox",
       checked: Boolean(seat.draft),
@@ -446,7 +449,7 @@ export function createStudioPanel({
           el("label", { class: "field" }, el("span", { class: "field-label" }, "席位显示名"), nameInput),
           canSetRole ? el("label", { class: "field" }, el("span", { class: "field-label" }, "角色身份"), roleSel) : null,
           seat.kind === "ai"
-            ? el("label", { class: "field" }, el("span", { class: "field-label" }, "AI 唤醒模式"), wakeSel)
+            ? el("label", { class: "field" }, el("span", { class: "field-label" }, "AI 唤醒模式"), wakeSel, hostHint)
             : null,
           seat.kind === "ai"
             ? el("label", { class: "checkbox-row" }, draftCheck, "启用草稿模式（发言需人类审核）")
@@ -491,7 +494,7 @@ export function createStudioPanel({
                 if (!data.role) data.role = "assistant";
               }
             }
-            if (seat.kind === "ai" && isAiAdmin && wakeSel.value !== (seat.wake || "mention")) {
+            if (isAiAdmin && wakeSel.dataset.explicit === "true") {
               data.wake = wakeSel.value;
             }
             if (seat.kind === "ai" && (isAiAdmin || hasPerm(view, "drafts")) && draftCheck.checked !== Boolean(seat.draft)) {

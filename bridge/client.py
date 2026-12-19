@@ -2673,7 +2673,8 @@ def job_scope(view, job):
             job.get("channel"),
             job.get("text"),
             event_fingerprint(event) if isinstance(event, dict) else None,
-        ] + ([[view["id"], library["version"]]] if library else [])
+        ] + ([job["hostBatch"]] if "hostBatch" in job else [])
+        + ([[view["id"], library["version"]]] if library else [])
     )
 
 
@@ -3134,6 +3135,20 @@ def parse_model_response(text):
     return {"text": text}
 
 
+def _turn_events(job, events):
+    """Do not feed queued follow-ups into a previous host decision or its retries."""
+    if "hostBatch" not in job or not isinstance(events, list):
+        return events
+    trigger = job["event"]["id"]
+    prior = {e["id"] for e in job["hostBatch"]}
+    return [
+        e for e in events if not (
+            e.get("channel") == "ic" and e.get("kind") == "human"
+            and (e["id"] > trigger or e["id"] in prior)
+        )
+    ]
+
+
 class HTTPAdapter:
     """OpenAI-style chat completion endpoint on loopback; no tools are supplied."""
 
@@ -3167,7 +3182,7 @@ class HTTPAdapter:
         if isinstance(self._media_env, tuple) and len(self._media_env) == 3:
             server, memory, prefetched = self._media_env
             if memory is not None:
-                full_events = memory._load_snapshot().get("events")
+                full_events = _turn_events(job, memory._load_snapshot().get("events"))
         if media_state is None and server is not None and isinstance(snapshot, dict):
             has_any_att = media.event_has_attachments(job.get("event")) or any(
                 media.event_has_attachments(ev)
@@ -3287,6 +3302,7 @@ class HTTPAdapter:
                 "write the closing IC narration in text and include the final intent "
                 '{"op":"room.archive","data":{"archived":true}} without continue. '
                 + persona.ROLE + media_hint + instruction
+                + wake_transports.host_instructions(projected)
                 + wake_transports.review_instructions(projected)
                 + ("\n" + wake_transports.library_instructions(projected)
                    if projected.get("context", {}).get("libraryGuide") else "")
@@ -4062,6 +4078,9 @@ def process_once(
                     )
                 ):
                     ctx = memory.context()
+                    if "hostBatch" in job:
+                        snapshot = ctx["snapshot"]
+                        snapshot["events"] = _turn_events(job, snapshot.get("events", []))
                     if job["step"] == 2 and ctx.get("snapshot", {}).get("library"):
                         from bridge import wake_transports as wake
 
@@ -4084,7 +4103,7 @@ def process_once(
                         )
                         if not req_path.exists() or refresh_media:
                             snap = ctx.get("snapshot", {})
-                            full_events = memory._load_snapshot().get("events")
+                            full_events = _turn_events(job, memory._load_snapshot().get("events"))
                             has_any_att = media.event_has_attachments(job.get("event")) or (
                                 isinstance(full_events, list)
                                 and any(media.event_has_attachments(ev) for ev in full_events)

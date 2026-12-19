@@ -174,7 +174,9 @@ def make_ai_seat(room, actor, name, role, persona=None):
     )
     if room.get("kind") != "lounge" and len(room["seats"]) >= 100:
         raise ValueError("房间席位已满")
-    return make_seat(actor["owner"], name, role, "ai", persona)
+    seat = make_seat(actor["owner"], name, role, "ai", persona)
+    seat["wake"] = scheduler.wake_mode(room, seat)
+    return seat
 
 
 def create(con, user, data):
@@ -585,6 +587,10 @@ def project(con, room, seat, since=None, with_events=True):
     activities = None
     for member in room["seats"].values():
         item = dict(member)
+        item["wake"] = scheduler.wake_mode(room, member)
+        item.pop("_wakeExplicit", None)
+        if member["kind"] == "ai" and manages(seat, member):
+            item["wakeExplicit"] = member.get("_wakeExplicit", False) or member.get("wake") in ("manual", "free")
         aid = avatars.get(item["id"])
         item["avatar"] = media.avatar_url(aid)
         item["avatarId"] = aid
@@ -635,7 +641,8 @@ def project(con, room, seat, since=None, with_events=True):
         seatlist.append(item)
     ruleset = room_ruleset(room)
     settings = dict(room["settings"], ruleset=ruleset)
-    me_item = dict(seat)
+    me_item = dict(seat, wake=scheduler.wake_mode(room, seat))
+    me_item.pop("_wakeExplicit", None)
     me_aid = avatars.get(seat["id"])
     me_item["avatar"] = media.avatar_url(me_aid)
     me_item["avatarId"] = me_aid
@@ -981,6 +988,8 @@ class Commands:
                 eligible[sid] = "mention"
             elif private and sid in room["threads"][channel[3:]]["members"]:
                 eligible[sid] = "direct"
+            elif from_human and channel == "ic" and scheduler.auto_host(room, candidate):
+                eligible[sid] = "host"
             elif (
                 candidate.get("wake") == "free"
                 and combat_state(room).get("mode") != "combat"
@@ -1381,6 +1390,8 @@ class Commands:
             ):
                 updates["rule"] = RULESET_LABELS[updates["ruleset"]]
             room["settings"].update(updates)
+            if updates.get("publicLimit") == 0:
+                room.get("scheduler", {}).pop("hosting", None)
             if d.get("frozen"):
                 scheduler.freeze(room)
                 if runtime := getattr(con, "runtime", None):
@@ -1864,6 +1875,7 @@ class Commands:
                 "credential": rotate_credential(self.con, r, subject),
             }
         access_before = subject["role"], subject.get("permissions")
+        previous_wake = scheduler.wake_mode(r, subject)
         for k, v in d.items():
             if k == "seat":
                 continue
@@ -1900,12 +1912,22 @@ class Commands:
                     subject[k] = v
                 elif k == "name":
                     subject[k] = string(v, "名称", 80)
-                elif k == "wake" and v in ("mention", "free", "manual"):
+                elif k == "wake" and v in ("mention", "free", "manual", "host"):
                     subject[k] = v
+                    subject["_wakeExplicit"] = True
                 else:
                     raise ValueError("席位设置无效")
             else:
                 raise ValueError("不支持的席位设置")
+        if subject["kind"] == "ai":
+            if subject["wake"] == "host" and (subject["role"] != "kp" or r.get("kind") == "lounge"):
+                if "wake" in d:
+                    raise ValueError("自动主持仅适用于战役中的主 KP/DM")
+                subject["wake"] = "mention"
+                subject.pop("_wakeExplicit", None)
+            subject["wake"] = scheduler.wake_mode(r, subject)
+            if previous_wake == "host" and subject["wake"] != "host":
+                scheduler.maintain(r)
         if (
             human(subject)
             and access_before != (subject["role"], subject.get("permissions"))

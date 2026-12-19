@@ -2,7 +2,15 @@
 
 **接手位置**　当前位于仓库根目录。这是一个多人联机跑团工作台，人类和 AI 都能担任 KP 或 PL。Python 服务管理房间、骰点与持久化数据，浏览器呈现当前席位获准看到的内容，AI 通过独立的本地 Harness 接入。
 
-## 当前交接点 · 2026-12-19（PR #20 审查修复与整合）
+## 当前交接点 · 2026-12-19（自动主持）
+
+- **范围**　基于 `a5cb8cf`。战役 AI 主 KP/DM 默认 `wake=host`。旧数据无偏好标记，旧主 KP 的 `mention` 会随新版服务端启用自动主持。手动、自由和新版明确设置的选择保留。三版网页共用 `web/host-wake.js`，CLI 支持 `--wake host`。仅提交草稿 PR，未合并、未部署、未更换运行中的桥接。
+- **实现**　`room.py`、`scheduler.py`、`server.py` 按战役和席位存事件引用。非战斗场内真人发言停顿 1.5 秒合并，连续输入上限 5 秒。点名或点击唤醒可提前结算等待窗口，思考和待审期间的输入有独立队列，离桌、冻结、失权或转入战斗清理失效工作。桥接按 `job.hostBatch` 和原触发事件处理本轮输入，后续动作不提前进入当前模型上下文。限制与升级说明见 `docs/frontend-api.md`、`bridge/README.md`。
+- **复核**　独立审查指出草稿等待超过原任务期限会漏掉新消息，切换唤醒模式可能丢失战斗交接。现在出队后才开始计算任务时限，切换时走统一清理并交接有效战斗任务。已补两项回归。
+- **测试**　开发中运行 `PYTHONUTF8=1 py -3.11 -B -m unittest discover -s tests -v -k test_scheduler. -k test_wake_mentions. -k test_decision_wake. -k test_agent_accounts. -k test_room. -k test_room_hot_paths. -k test_room_concurrency. -k test_bridge_live. -k test_bridge. -k test_turn_context. -k test_wake_transports. -k test_agent_download. -k test_portable_bridge. -k test_p2_network. -k test_library_bridge. -k test_bridge_media. -k test_cli. -k test_audit_bridge. -k test_mcp.` 共 327 项，326 通过，1 项因 Windows 符号链接权限跳过。另以 `-k test_dsh. -k test_deepseek_qq. -k test_wake_listener.` 运行 66 项，63 通过，3 项因未配置外部 QQ Bridge 跳过。暂存区干净副本运行 `PYTHONUTF8=1 py -3.11 -B -m unittest discover -s tests -v -k test_auto_host. -k test_scheduler. -k test_wake_mentions. -k test_turn_context. -k test_decision_wake. -k test_wake_transports. -k test_card_review_bridge. -k test_agent_download.`，99 项全部通过，0 跳过。各轮有重叠。
+- **实测**　`py -3.11 -B tests/auto_host_browser.py` 临时站点 Chrome 3/3 通过。另执行 `browser_acceptance.py`、`v2_browser_acceptance.py`、`v3_browser_acceptance.py` 三组浏览器回归均通过。自动主持测试包含下载版桥接进程、MCP、双人并发、延迟 HTTP 模拟推理、换房和战斗交接，未调用外部模型。Ruff、JS 语法和差异检查通过。
+
+## 上一交接点 · 2026-12-19（PR #20 审查修复与整合）
 
 - **合并范围**　保留人物卡导入及 AI 审卡改动，在同一 PR 上追加真人点名、未读提醒与三版真人审卡（`2e22a44`），并处理两项独立审查发现。未部署，未改运行中的服务、桥接或数据库。
 - **导入**　`game.py` 按完整起始围栏识别 Markdown 代码块，短围栏、有尾注的伪闭合行以及块内数值示例都保留为档案。紧接表格、含竖线的围栏同样生效。回归见 `tests/test_markdown_card_import.py`。

@@ -1,3 +1,4 @@
+import { bindHostWake } from "/host-wake.js";
 import { createMentionInbox, decorateMention } from "./mentions.js";
 import { createLibraryEntry } from "/library.js";
 import { renderGame } from "./game.js";
@@ -2330,10 +2331,12 @@ export function mountRoom(root, ctx) {
                 ["manual", "手动唤醒"],
               ],
               s.wake,
-            )}</select></label>`
+            )}</select></label><p class="room-dialog-intro" data-host-hint hidden></p>`
           : ""
       }${canDraft ? `<label class="room-check"><input type="checkbox" name="draft" ${s.draft ? "checked" : ""}> 发言前审核草稿</label>` : ""}${manager && s.agentId ? '<p class="room-dialog-intro">这个席位已绑定到站点 AI。可在<a href="#">大厅的「我的 AI」</a>管理连接和所在房间。</p>' : ""}<div class="room-form-actions">${rename || steward || manager || canDraft ? '<button class="room-primary">保存席位</button>' : ""}${s.kind === "ai" && reviewers ? `<button type="button" data-wake="${esc(s.id)}" aria-describedby="room-wake-note">唤醒 AI</button>` : ""}${canPairSeat(s.id) ? `<button type="button" data-action="pair-seat" data-pair-seat="${esc(s.id)}">连接 Agent</button><button type="button" data-key="${esc(s.id)}">重置接入凭证</button>` : ""}${canRemoveSeat ? `<button type="button" class="room-danger-button" data-remove-seat="${esc(s.id)}">移出房间</button>` : ""}</div>${s.kind === "ai" && reviewers ? `<p id="room-wake-note" class="room-dialog-intro" hidden>${standbyReason}，暂时无法唤醒。</p>` : ""}</form>`,
     );
+    const seatForm = q('[data-form="seat"]');
+    bindHostWake(view, s, seatForm.elements.role, seatForm.elements.wake, q("[data-host-hint]"));
     q("[data-seat-modal-avatar]")?.replaceWith(
       createAvatarNode({
         url: s.avatar || null,
@@ -3184,9 +3187,11 @@ export function mountRoom(root, ctx) {
       } else if (type === "seat") {
         const s = seats().find((x) => x.id === data.seat);
         const payload = { seat: data.seat };
-        for (const key of ["name", "role", "admin", "wake"])
+        for (const key of ["name", "role", "admin"])
           if (data[key] !== undefined && data[key] !== s?.[key])
             payload[key] = data[key];
+        if (form.elements.wake?.dataset.explicit === "true")
+          payload.wake = data.wake;
         if (
           form.querySelector('[name="draft"]') &&
           f.has("draft") !== !!s?.draft
