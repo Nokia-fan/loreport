@@ -1,6 +1,6 @@
 """Bounded external turn views. The local wake transport keeps its own projection."""
 
-from . import client, media
+from . import client, media, story
 from . import wake_transports as wake
 
 DEFAULT_HISTORY = 12
@@ -80,10 +80,26 @@ def validate_memory(job, context, memory):
     if channel.startswith("terminal/"):
         raise ValueError("terminal turns cannot persist memory")
     trigger = {"channel": channel, **(job.get("event") or {})}
-    # A refreshed source supersedes the trigger if its visibility has changed.
+    batch = (
+        [
+            e
+            for e in job.get("hostBatch", [])
+            if channel == "ic"
+            and isinstance(e, dict)
+            and e.get("id") is not None
+            and e.get("channel") == "ic"
+            and e.get("kind") == "human"
+            and e.get("audience") is None
+            and not e.get("acl")
+            and not e.get("hidden")
+        ]
+        if isinstance(job.get("hostBatch"), list)
+        else []
+    )
+    # A refreshed source supersedes the trigger or batch if its visibility has changed.
     sources = {
         str(e["id"]): e
-        for e in [trigger, *snapshot.get("events", [])]
+        for e in [*batch, trigger, *snapshot.get("events", [])]
         if isinstance(e, dict) and e.get("id") is not None
     }
     allowed = {
@@ -92,6 +108,16 @@ def validate_memory(job, context, memory):
         if wake._safe_event(e, channel, audience)
         and (audience is None or e.get("channel") == channel)
     }
+    if audience is None and (bound := story.scope(snapshot, job)):
+        material = context.get("_story")
+        digest = (
+            material.get("digest")
+            if isinstance(material, dict) and material.get("scope") == bound
+            else None
+        )
+        story_ids = story.cited_ids(digest, job.get("action_receipts", []), bound=bound)
+        # If an event is in the current window, its visibility in `sources` is authoritative.
+        allowed.update(eid for eid in story_ids if eid not in sources)
     if not isinstance(memory, dict):
         raise ValueError("invalid memory proposal")
     for entries in memory.values():
@@ -194,7 +220,8 @@ def _notebook(
         if source.get("room", snapshot.get("id")) != snapshot.get("id"):
             # Only public memories from other rooms may cross campaign boundaries.
             if (
-                field != "public_memories"
+                snapshot.get("me", {}).get("role") == "kp"
+                or field != "public_memories"
                 or not source.get("room")
                 or entry.get("knowers") != "public"
                 or source.get("channel") not in ("ic", "ooc")
@@ -238,7 +265,7 @@ def _receipts(receipts, game, audience, detail, *, me=None, seat=None):
     selected = []
     budget = 65536 if detail else 16384
     for receipt in receipts:
-        if receipt.get("op") == "library.query":
+        if receipt.get("op") in client.LOOKUPS:
             continue
         row = wake._fields(receipt, ("index", "op", "ok", "error"))
         answer = receipt.get("result")
@@ -495,7 +522,6 @@ def project(turn, args, *, local_documents=False, include_media_paths=True):
             job["action_receipts"].extend(
                 wake._library_receipts(turn["job"]["action_receipts"], snapshot, library)
             )
-            job["action_receipts"].sort(key=wake._receipt_index)
     scene = wake._project_scene(
         snapshot.get("scenes"), me, budget=16000 if detail else 6000
     )
@@ -514,8 +540,13 @@ def project(turn, args, *, local_documents=False, include_media_paths=True):
         view["npcAliases"] = aliases
 
     recent = []
+    host = story.scope(snapshot, job)
+    if host and "history" not in args:
+        history = 100
     remaining = 96000 if history > DEFAULT_HISTORY else 24000
     for item in reversed(snapshot.get("events", [])):
+        if host and item.get("channel") not in ("ic", "system"):
+            continue
         if not wake._safe_event(item, channel, audience):
             continue
         if wake._is_trigger_copy(
@@ -534,6 +565,12 @@ def project(turn, args, *, local_documents=False, include_media_paths=True):
     if "events" in snapshot:
         view["events"] = list(reversed(recent))
     compact = {"snapshot": view} if "snapshot" in context else {}
+    if host:
+        material = story.attach(context, turn["job"], compact, job)
+        if history and material:
+            compact["story"] = material
+    if "action_receipts" in job:
+        job["action_receipts"].sort(key=wake._receipt_index)
     if "library" in view:
         compact["libraryGuide"] = (
             wake.FINAL_LIBRARY_GUIDE if job.get("step") == 2 else wake.LIBRARY_GUIDE

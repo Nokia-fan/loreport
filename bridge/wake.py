@@ -501,6 +501,7 @@ class Listener:
         self.on_publish = on_publish
         self.dispatch_done = threading.Event()
         self._marks = 0
+        self._continuity = wake_transports.CodexContinuity()
 
     def publish(self, status, *, attempts=0, reason=None):
         # Both hosts publish 'dispatching' before reading a job's model. An
@@ -864,7 +865,7 @@ class Listener:
         self.dispatch_done.clear()
         config = self.config
         if config["agent"] == "codex":
-            extra = {"_attempt": attempts}
+            extra = {"_attempt": attempts, "_continuity": self._continuity}
             if old_hint:
                 extra["_retry_hint"] = old_hint
             if turn.get("context", {}).get("_card_revision") or attempts > 1:
@@ -944,6 +945,7 @@ class Listener:
                 return
             try:
                 self.exchange.reply(turn, started.answer)
+                self._continuity.queued(turn)
             except BridgeStopped:
                 raise
             except (OSError, ValueError, client.BridgeError):

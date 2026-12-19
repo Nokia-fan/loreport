@@ -81,6 +81,8 @@ def probe(model):
                 time.sleep(0.17)
             raise TimeoutError((status(), len(replies()), list(seen.values())))
 
+        observed = set()
+
         def active_codex():
             if status() != "dispatching":
                 return False
@@ -93,6 +95,8 @@ def probe(model):
                         and "--output-schema" in args
                         and model in args
                     ):
+                        assert "--last" not in args and "--ephemeral" not in args
+                        observed.add("resume" if "resume" in args else "start")
                         return True
                 except (psutil.NoSuchProcess, psutil.AccessDenied):
                     pass
@@ -131,6 +135,9 @@ def probe(model):
             print("input", batch1, batch2, "sent before first reply", flush=True)
             wait_for(lambda: len(replies()) >= 1, 180)
             print("first published", round(time.monotonic() - start, 1), flush=True)
+            wait_for(lambda: (active_codex() and "resume" in observed) or len(replies()) >= 2, 180)
+            assert observed == {"start", "resume"}, observed
+            print("downloaded listener resumed the campaign thread", flush=True)
             wait_for(lambda: len(replies()) >= 2, 180)
             print("second published", round(time.monotonic() - start, 1), flush=True)
             time.sleep(5)

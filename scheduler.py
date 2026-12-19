@@ -2,6 +2,7 @@
 
 import copy
 import json
+import math
 import re
 import threading
 import time
@@ -234,6 +235,22 @@ def _release_hosts(room, state, now):
             del state["hosting"][sid]
 
 
+def _release_handoffs(room, handoffs):
+    if not handoffs:
+        return
+    active = getattr(_CLEANING, "rooms", None)
+    if active is None:
+        active = _CLEANING.rooms = set()
+    room_key = id(room)
+    if room_key not in active:
+        active.add(room_key)
+        try:
+            for work in handoffs:
+                _release_handoff(room, work)
+        finally:
+            active.discard(room_key)
+
+
 def _clean(room):
     state = _state(room)
     now, monotonic = time.time(), time.monotonic()
@@ -269,18 +286,7 @@ def _clean(room):
             del state["drafts"][draft_id]
             if draft.get("handoff"):
                 handoffs.append(draft)
-    if handoffs:
-        active = getattr(_CLEANING, "rooms", None)
-        if active is None:
-            active = _CLEANING.rooms = set()
-        room_key = id(room)
-        if room_key not in active:
-            active.add(room_key)
-            try:
-                for work in handoffs:
-                    _release_handoff(room, work)
-            finally:
-                active.discard(room_key)
+    _release_handoffs(room, handoffs)
     pending = state.get("mentions", {})
     if pending:
         busy = {
@@ -367,8 +373,14 @@ def next_expiry(room):
         return None
     now = time.time()
     monotonic = time.monotonic()
-    earliest = min((_host_deadline(room, state, sid, queue)
-                    for sid, queue in state.get("hosting", {}).items()), default=None)
+    earliest = min(
+        (
+            due
+            for sid, queue in state.get("hosting", {}).items()
+            if math.isfinite(due := _host_deadline(room, state, sid, queue))
+        ),
+        default=None,
+    )
     for job in state.get("jobs", {}).values():
         exp = job.get("expires")
         if isinstance(exp, (int, float)):
@@ -427,6 +439,11 @@ def timeline_changed(room, event):
     state = _state(room)
     event_id = event.get("id")
     is_hidden = bool(event.get("hidden"))
+    story_changed = (
+        event["channel"] in ("ic", "system") and event.get("audience") is None and not event.get("acl")
+    )
+    if story_changed:
+        room["storyRevision"] = event.get("revision", room.get("revision", 0) + 1)
     # A moderated trigger must not survive as a stale reference in a batch.
     for sid, queue in list(state.get("hosting", {}).items()):
         for group in queue:
@@ -435,27 +452,41 @@ def timeline_changed(room, event):
         if not queue:
             del state["hosting"][sid]
     cleared_seats = set()
+    handoffs = []
     for lane in ("jobs", "drafts", "mentions"):
         works = state.get(lane, {})
         for work_id, work in list(works.items()):
+            # A host can have recalled any earlier public line. Retire its
+            # cached prompt on corrections, even when the trigger is unchanged.
+            host = (story_changed and work["channel"] == "ic" and lane != "mentions"
+                    and room["seats"].get(work["seat"], {}).get("role") == "kp")
             if (
-                work["channel"] == event["channel"]
+                (host or work["channel"] == event["channel"])
                 and (seat := room["seats"].get(work["seat"]))
                 and rooms.visible(room, seat, event)
                 and (
-                    is_hidden
+                    host or is_hidden
                     or event_id is None
                     or (work.get("event") or {}).get("id") == event_id
                     or any(r["id"] == event_id for r in work.get("hostBatch", []))
                 )
             ):
                 del works[work_id]
+                if (host and not is_hidden and lane == "jobs" and "hostBatch" not in work
+                        and (work.get("event") or {}).get("id") != event_id
+                        and not work.get("hasActions") and not _pending_intent_count(work)):
+                    work["id"] = uuid.uuid4().hex
+                    works[work["id"]] = work
+                    continue
+                if work.get("handoff"):
+                    handoffs.append(work)
                 if event_id is not None:
                     _retry_host_batch(room, state, work, event_id)
                 if lane == "jobs":
                     cleared_seats.add(work["seat"])
     for seat_id in cleared_seats:
         _reset_thinking(room, seat_id)
+    _release_handoffs(room, handoffs)
 
 
 def cancel(room, seat_id):
@@ -561,7 +592,12 @@ def wake(room, seat_id, event, manual=False, *, reason=None):
     ):
         return None
     if manual and event.get("channel") == "ic" and auto_host(room, seat):
-        state = _state(room)
+        pre_queue = _state(room).get("hosting", {}).get(seat_id)
+        queued_id = pre_queue[0]["id"] if pre_queue else None
+        state = _clean(room)
+        if queued_id and queued_id in state["jobs"]:
+            state["jobs"][queued_id]["wakeReason"] = "manual"
+            return queued_id
         queue = state.get("hosting", {}).get(seat_id)
         if queue and not _host_busy(state, seat_id):
             # Clicking wake during the quiet window should expedite the same

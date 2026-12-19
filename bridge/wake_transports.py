@@ -55,6 +55,9 @@ def _codex_instructions(turn, *, has_images=False, media_failure_warning=None):
     channel = job["channel"]
     base = CODEX_INSTRUCTIONS + ROLE + "\n" + library_instructions(turn, codex=True)
     base += host_instructions(turn) + review_instructions(turn, codex=True)
+    if "storyGuide" in turn["context"]:
+        base += ("Follow context.storyGuide. Encode any story.query reply as a JSON string "
+                 "in the outer text field. Only this job awaits a reply.\n")
     if has_images:
         base += (
             "Chat images are attached via --image in exact chronological order matching "
@@ -1073,7 +1076,7 @@ def project_host_batch(source, snapshot, job):
 
 
 def _prompt(turn, *, omit_trigger=False, public_only=False, detail=False):
-    from . import media, turn_context
+    from . import media, story, turn_context
 
     job, context = turn.get("job"), turn.get("context", {})
     if not isinstance(job, dict) or not isinstance(context, dict):
@@ -1138,9 +1141,13 @@ def _prompt(turn, *, omit_trigger=False, public_only=False, detail=False):
             clean_job.setdefault("action_receipts", []).extend(
                 _library_receipts(receipts, snapshot, library)
             )
-            clean_job["action_receipts"].sort(key=_receipt_index)
     project_host_batch(job, snapshot, clean_job)
     prompt = {"job": _game_material(clean_job), "context": {"snapshot": view}}
+    digest = None
+    if not public_only:
+        digest = story.attach(context, job, prompt["context"], prompt["job"])
+        if "action_receipts" in prompt["job"]:
+            prompt["job"]["action_receipts"].sort(key=_receipt_index)
     if public_only and "hostBatch" in clean_job:
         prompt["context"]["hostGuide"] = HOST_GUIDE
     if "library" in view:
@@ -1207,6 +1214,8 @@ def _prompt(turn, *, omit_trigger=False, public_only=False, detail=False):
             )[:32]
             include(projected_media, "omitted", recent_omitted)
 
+    if digest:
+        include(prompt["context"], "story", digest)
     for field, value in background.items():
         if value:
             include(prompt["context"], field, value)
@@ -1218,6 +1227,9 @@ def _prompt(turn, *, omit_trigger=False, public_only=False, detail=False):
     trigger_text = clean_job.get("text")
     max_events = 32 if detail else RECENT_EVENTS
     max_event_bytes = 36000 if detail else RECENT_EVENTS_BYTES
+    if "historyVersion" in view:
+        max_events = 100
+        max_event_bytes = min(72000, max(0, remaining - min(12000, remaining // 3) - 256))
     if isinstance(events, list):
         public_events = {
             str(item["id"]): item
@@ -1905,16 +1917,20 @@ def _scope_reply(response, prompt):
     from . import client
 
     try:
-        lookup = client._library_reply(response)
+        lookup = client._lookup_reply(response)
     except client.BridgeError as exc:
         raise WakeTransportError(str(exc)) from exc
     if lookup:
-        if not prompt["context"]["snapshot"].get("library"):
-            raise WakeTransportError("本回合不可查阅战役资料库。")
         lookup["intents"] = [
             _fields(intent, ("op", "data"))
-            for intent in lookup["intents"] if intent["op"] == "library.query"
+            for intent in lookup["intents"] if intent["op"] in client.LOOKUPS
         ]
+        for intent in lookup["intents"]:
+            if intent["op"] == "story.query":
+                if "storyGuide" not in prompt["context"]:
+                    raise WakeTransportError("本回合不可查阅战役记忆。")
+            elif not prompt["context"]["snapshot"].get("library"):
+                raise WakeTransportError("本回合不可查阅战役资料库。")
         return lookup
 
     response = {k: v for k, v in response.items() if v is not None}
@@ -1961,6 +1977,8 @@ def _scope_reply(response, prompt):
 
     proposal = response.get("memory")
     if isinstance(proposal, dict):
+        from . import story
+
         channel = prompt["job"]["channel"]
         events = prompt["context"]["snapshot"].get("events", [])
         visible_ids = {
@@ -1971,6 +1989,16 @@ def _scope_reply(response, prompt):
         job_event = prompt["job"].get("event", {})
         if "id" in job_event:
             visible_ids.add(str(job_event["id"]))
+        if not private:
+            for item in prompt["job"].get("hostBatch", ()):
+                if isinstance(item, dict) and "id" in item:
+                    visible_ids.add(str(item["id"]))
+            visible_ids.update(
+                story.cited_ids(
+                    prompt["context"].get("story"),
+                    prompt["job"].get("action_receipts", ()),
+                )
+            )
         clean_memory = {}
         for kind, entries in proposal.items():
             if kind not in ("campaign", "persona") or not isinstance(entries, list):
@@ -2017,6 +2045,83 @@ def _is_codex_vision_error(stdout, stderr):
             b"invalid image",
         )
     )
+
+
+class CodexContinuity:
+    """One listener's last game thread. Never accept a thread ID from game data or disk."""
+
+    def __init__(self):
+        self.pending = None
+
+    def begin(self, turn, route, attempt):
+        from . import client, story
+
+        previous, self.pending = self.pending, None
+        context, job = turn["context"], turn["job"]
+        view = context["snapshot"]
+        bound = story.scope(view, job)
+        target = turn.get("target")
+        if not bound or type(view.get("accessRevision")) is not int:
+            return None, None
+        if target is not None and (
+            target.get("room") != bound["room"] or target.get("seat") != bound["seat"]
+        ):
+            raise WakeTransportError("战役主持席位已变更。")
+        key = client.archive_hash([
+            target, bound["room"], bound["seat"], bound["version"], view["accessRevision"],
+            view["me"].get("generation"), view["me"].get("persona"), view["me"].get("admin"),
+            view["me"].get("permissions"), view["me"].get("draft"),
+            (view.get("library") or {}).get("version"), context.get("_card_revision"),
+            context.get("master_card"), route,
+            [(context.get(book) or {}).get("notes") for book in ("persona", "campaign", "shared_persona")],
+        ])
+        receipt = context.get("_previousReceipt", {})
+        if (previous and attempt == 1 and previous["key"] == key and previous["queued"]
+                and previous["turn"] == receipt.get("key")):
+            if (receipt.get("result") == "continued"
+                    and previous["next"] == (job["id"], job.get("step", 0))):
+                return key, previous["thread"]
+            # A locally generated answer could have failed delivery, been
+            # rejected in review, or been superseded. Require its public echo.
+            if receipt.get("result") == "published" and previous["speech"] and any(
+                e.get("id") == receipt.get("eventId") and e.get("channel") == "ic" and e.get("seat") == bound["seat"]
+                and e.get("kind") == "ai" and not e.get("hidden")
+                and e.get("knowers") in (None, "public") and e["id"] > previous["after"]
+                and client.archive_hash(e["text"].strip()) == previous["speech"]
+                for e in view.get("events", [])
+            ):
+                return key, previous["thread"]
+        return key, None
+
+    def queued(self, turn):
+        if self.pending and self.pending["turn"] == turn["key"]:
+            self.pending["queued"] = True
+
+    def remember(self, key, thread, turn, reply):
+        from . import client
+
+        job = turn["job"]
+        events = turn["context"]["snapshot"].get("events", [])
+        followup = reply.get("continue") is True
+        speech = client.render_speech(reply["text"], reply.get("aside")).strip()
+        self.pending = {
+            "key": key, "thread": thread, "turn": turn["key"], "queued": False,
+            "next": (job["id"], job.get("step", 0) + 1) if followup else None,
+            "speech": None if followup else client.archive_hash(speech),
+            "after": max((e["id"] for e in events), default=0),
+        }
+
+
+def _game_thread(stdout, expected):
+    import uuid
+
+    ids = [event.get("thread_id") for line in stdout.splitlines()
+           if (event := json.loads(line)).get("type") == "thread.started"]
+    if (len(ids) != 1 or not isinstance(ids[0], str) or not re.fullmatch(
+            r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", ids[0]
+    ) or not uuid.UUID(ids[0]).int or (expected and ids[0] != expected)):
+        raise WakeTransportError("Codex 游戏会话编号无法核对。")
+    return ids[0]
 
 
 def _codex(config, turn, cancel):
@@ -2107,6 +2212,11 @@ def _codex(config, turn, cancel):
         provider_id = custom["id"] if custom else "openai"
         extra_env = (custom["env_key"],) if custom and custom.get("env_key") else ()
         codex_bin = _find_codex(config.get("executable"), workspace, cancel)
+        continuity = config.get("_continuity")
+        scope_key = thread = None
+        if isinstance(continuity, CodexContinuity):
+            route = [str(codex_bin), config.get("home"), custom, model]
+            scope_key, thread = continuity.begin(turn, route, attempt)
         command = [
             *_codex_argv(codex_bin),
             "--no-daemon",
@@ -2115,7 +2225,7 @@ def _codex(config, turn, cancel):
             "exec",
             "--ignore-user-config",
             "--ignore-rules",
-            "--ephemeral",
+            *([] if scope_key else ["--ephemeral"]),
             "--sandbox",
             "read-only",
             "--skip-git-repo-check",
@@ -2157,7 +2267,13 @@ def _codex(config, turn, cancel):
         if model is not None:
             command.extend(("--model", model))
 
+        read_private_documents = False
+
         def infer(instruction, documents, recalled_images=()):
+            nonlocal thread, read_private_documents
+            # The document quotation guard has only the current turn's texts.
+            # Do not let a later turn resume a thread containing those documents.
+            read_private_documents |= bool(documents)
             _check_cancel(cancel)
             instructions.write_text(base + instruction, encoding="utf-8")
             result.unlink(missing_ok=True)
@@ -2224,11 +2340,17 @@ def _codex(config, turn, cancel):
             if config.get("home"):
                 options["codex_home"] = config["home"]
             image_paths = [item["localPath"] for item in all_media]
+            ephemeral_docs = bool(scope_key and documents)
+            if ephemeral_docs:
+                exec_idx = command.index("exec") + 1
+                invocation = [*command[:exec_idx], "--ephemeral", *command[exec_idx:]]
+            else:
+                invocation = command + (["resume", thread] if thread else [])
             if image_paths:
                 # Pass --image=<path> and "-- -" so variadic --image never swallows stdin "-".
-                invoke_cmd = [*command, *(f"--image={p}" for p in image_paths), "--", "-"]
+                invoke_cmd = [*invocation, *(f"--image={p}" for p in image_paths), "--", "-"]
             else:
-                invoke_cmd = command + ["-"]
+                invoke_cmd = invocation + ["-"]
             status, stdout, stderr = _run_process(
                 invoke_cmd, workspace, cancel, prompt=request, timeout=CODEX_TIMEOUT, **options
             )
@@ -2246,7 +2368,10 @@ def _codex(config, turn, cancel):
                     )
                 raise WakeTransportError(_codex_error(status, stdout, stderr))
             _check_cancel(cancel)
-            return _read_reply(stdout, result)
+            reply = _read_reply(stdout, result)
+            if scope_key and not ephemeral_docs:
+                thread = _game_thread(stdout, thread)
+            return reply
 
         try:
             if image_fetcher is not None:
@@ -2268,11 +2393,15 @@ def _codex(config, turn, cancel):
             raise
         except (client.BridgeError, persona.CardError) as exc:
             raise WakeTransportError(str(exc)) from exc
-        return _scope_reply(answer, projected)
+        reply = _scope_reply(answer, projected)
+        if scope_key and thread and not read_private_documents:
+            _check_cancel(cancel)
+            continuity.remember(scope_key, thread, turn, reply)
+        return reply
 
 
 def dispatch(config, turn, cancel=None):
-    """Start a fresh Codex turn or send a metadata-only local webhook."""
+    """Run an isolated Codex turn or send a metadata-only local webhook."""
     validate_config(config)
     if (
         not isinstance(turn, dict)

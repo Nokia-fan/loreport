@@ -1152,6 +1152,11 @@ def _library_version(turn):
         return snapshot["id"], library["version"]
 
 
+def _history_version(turn):
+    if turn["job"].get("channel") == "ic":
+        return turn["context"]["snapshot"].get("historyVersion")
+
+
 def bind_session(config, directory, turn, *, card=None):
     """Never carry public history across seats or a thread across audiences."""
     job = turn["job"]
@@ -1165,6 +1170,8 @@ def bind_session(config, directory, turn, *, card=None):
         job["channel"] if private else "public",
         sorted(job["event"]["knowers"]) if private else None,
     ]
+    if history := _history_version(turn):
+        identity.append(history)
     if library_version := _library_version(turn):
         identity.append(library_version)
     revision = turn["context"].get("_card_revision")
@@ -1240,8 +1247,18 @@ def _instructions(prompt, *, retry_hint=None, has_images=False, has_image_tool=F
             )
             + "\n"
         )
-    hint = (transport.host_instructions(prompt)
-            + transport.library_instructions(prompt) + transport.review_instructions(prompt))
+    story_hint = (
+        "Follow context.storyGuide. You may use story.query as a private lookup intent "
+        "(do not mix with other actions, aside or memory).\n"
+        if "storyGuide" in prompt["context"]
+        else ""
+    )
+    hint = (
+        transport.host_instructions(prompt)
+        + story_hint
+        + transport.library_instructions(prompt)
+        + transport.review_instructions(prompt)
+    )
     if retry_hint:
         hint += f"{retry_hint}\n"
     if channel.startswith("dm/"):
@@ -1358,7 +1375,7 @@ def _answer(
         ).items()
         if v is not None
     }
-    if client._has_library_query(fields.get("intents")):
+    if client._has_lookup(fields.get("intents")):
         return transport._scope_reply(fields, prompt)
     if (
         not client._valid_optional_fields(fields)
@@ -1570,6 +1587,7 @@ def play(listener, turn, *, attempts=1, state=None, retry_hint=None):
             if (
                 latest is None or wake.scope(latest) != wake.scope(turn)
                 or _library_version(latest) != _library_version(turn)
+                or _history_version(latest) != _history_version(turn)
             ):
                 raise InterruptedError()
             last_check = now
@@ -1859,6 +1877,7 @@ def play(listener, turn, *, attempts=1, state=None, retry_hint=None):
                         if (
                             wake.scope(following) != wake.scope(turn)
                             or _library_version(following) != _library_version(turn)
+                            or _history_version(following) != _history_version(turn)
                             or following["job"]["id"] != turn["job"]["id"]
                             or following["job"]["channel"] != turn["job"]["channel"]
                             or following["job"].get("step")
