@@ -124,10 +124,25 @@ class CardReviewTests(unittest.TestCase):
             ]
             for projected in (json.loads(wake._prompt(turn)), turn_context.project(turn, {})):
                 result = projected["job"]["action_receipts"][-1]["result"]
-                self.assertEqual(result, dict(approve=False, processed=1, failed=99))
+                self.assertEqual(result, dict(approve=False, requested=100, processed=1, failed=99, skipped=0))
             server.action.return_value = {"staged": True}
             receipts = client.deliver_intents(server, turn["job"], memory, {}, decision["intents"])
             self.assertEqual(receipts[0]["result"], {"staged": True})
+
+    def test_skipped_applications_survive_both_receipt_projections(self):
+        data = {"ids": ["replace", "edit", "delete"], "approve": True}
+        outcome = client._review_outcome(data, {"processed": 1, "ids": ["replace"], "failed": []})
+        receipt = {"op": "game.review", "ok": True, "result": outcome}
+        self.assertFalse(client._review_complete(receipt))
+        turn = sample()
+        turn["job"]["action_receipts"] = [receipt]
+        for view in (json.loads(wake._prompt(turn)), turn_context.project(turn, {})):
+            self.assertIn("skipped=0", wake.review_instructions(view))
+            self.assertEqual(view["job"]["action_receipts"][0]["result"], dict(
+                approve=True, requested=3, processed=1, failed=0, skipped=2,
+            ))
+        success = client._review_outcome(data, {"processed": 3, "ids": data["ids"], "failed": []})
+        self.assertTrue(client._review_complete(dict(receipt, result=success)))
 
     def test_lost_reply_reuses_the_same_decision_and_idempotency_key(self):
         with tempfile.TemporaryDirectory() as tmp:

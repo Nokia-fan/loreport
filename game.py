@@ -842,9 +842,11 @@ def _parse_import(source):
             archive.setdefault(section or "导入档案", []).append(line)
             continue
         if fence or stripped.startswith(("```", "~~~")):
-            if not fence:
-                fence = stripped[:3]
-            elif stripped.startswith(fence):
+            if fence is None:
+                # Remember the whole opening run. Shorter fences can be
+                # literal examples inside a longer Markdown code block.
+                fence = re.match(r"`{3,}|~{3,}", stripped)[0]
+            elif stripped.startswith(fence) and not stripped.rstrip(fence[0]):
                 fence = None
             archive.setdefault(section or "导入档案", []).append(line)
             continue
@@ -856,6 +858,8 @@ def _parse_import(source):
                 table_end = index + 2
                 rows = []
                 while table_end < len(lines) and "|" in lines[table_end]:
+                    if lines[table_end].lstrip().startswith(("```", "~~~")):
+                        break
                     cells = _md_cells(lines[table_end])
                     if len(cells) == len(headers):
                         rows.append(cells)

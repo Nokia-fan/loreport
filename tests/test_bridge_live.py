@@ -160,6 +160,44 @@ class LiveBridgeTests(unittest.TestCase):
         self.assertEqual([e["text"] for e in state["events"] if e["seat"] == self.seat
                           and e["channel"] == "ic"], ["档案已变更，请重新提交"])
 
+    def test_final_review_step_does_not_claim_cancelled_edits_were_approved(self):
+        self.human("seat.update", {"seat": self.seat, "role": "kp"})
+        self.human("room.settings", {"cardApproval": True})
+        player = Player(self.browser.base)
+        rid = self.room_id
+        path = "/api/rooms/" + rid
+        player.api("/api/register", {"name": "水手", "password": "fixture-password"})
+        player.api("/api/join", {"invite": self.browser.api(path)["invite"]})
+        player.action(rid, "game.card_create", {"name": "旧卡"})
+        card = player.api("/api/characters", {
+            "name": "新卡", "status": "ready", "ruleset": player.api(path)["ruleset"], "core": {"HP": 15},
+        })["card"]
+        preview = player.api(path + "/card-import/preview", {"characterId": card["id"]})
+        replace = player.action(rid, "game.card_import", {
+            "characterId": card["id"], "replace": True,
+            "expectedExistingDigest": preview["existingCard"]["digest"],
+        })["requestId"]
+        edit = player.action(rid, "game.change", {
+            "change": {"kind": "core", "key": "HP", "value": 1},
+        })["requestId"]
+        self.wake()
+        adapter = FileAdapter(self.root / "exchange")
+        with patch.object(client, "MAX_STEPS", 1):
+            process_once(self.server, self.memory, adapter, self.owner["id"], self.policy)
+            turn = mcp_stdio.tool(adapter.root, "next_turn", {})
+            mcp_stdio.tool(adapter.root, "reply", {
+                "key": turn["key"], "text": "已全部通过",
+                "intents": [{"op": "game.review", "data": {"ids": [replace, edit], "approve": True}}],
+            })
+            process_once(self.server, self.memory, adapter, self.owner["id"], self.policy)
+        state = player.api(path)
+        statuses = {r["id"]: r["status"] for r in state["game"]["requests"]}
+        self.assertEqual(statuses, {replace: "approved", edit: "cancelled"})
+        self.assertEqual(state["game"]["cards"][0]["core"]["HP"], 15)
+        replies = [e["text"] for e in state["events"] if e["seat"] == self.seat and e["channel"] == "ic"]
+        self.assertEqual(len(replies), 1)
+        self.assertIn("未全部完成", replies[0])
+
     def test_library_probe_rechecks_role_job_and_version(self):
         route, version, fid = self.library_fixture()
         self.assertNotIn("library", self.server.state()["view"])

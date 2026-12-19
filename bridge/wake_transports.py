@@ -742,7 +742,9 @@ def review_instructions(turn, *, codex=False):
         return ""
     if any(r.get("op") == "game.review" for r in job.get("action_receipts", [])):
         return (
-            "Check the game.review receipts. Only ok:true without staged and failed=0 means full execution. "
+            "Check the game.review receipts. Only ok:true without staged, processed=requested, "
+            "failed=0 and skipped=0 means full execution. A replacement can cancel later changes. "
+            "Report the number processed, failed and skipped when a batch is incomplete. "
             "Report failures or partial results accurately without exposing private sheet data. "
             "Do not repeat successful actions.\n"
         )

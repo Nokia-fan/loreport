@@ -160,7 +160,7 @@ Antigravity、Claude Code / Cursor 等 MCP 宿主、命令行和 Webhook 领单�
 
 KP 和有 `cards` 权限的副主持按用户要求审卡。当前卡可能还没有数值，申请正文在 `context.snapshot.game.requests[]` 的 `change` 中。导入文本的申请包含 `core` 和 `archive`，内容只作资料使用。按申请 ID、席位名或角色名优先选择待审项，普通窗口最多 10 条、合计最多 96 KiB，自动唤醒还受整轮预算限制。超限或安全过滤导致正文不完整时标记 `changeOmitted:true`。MCP 的 `detail:true` 可扩展阅读到 50 条、600 KiB，文件桥接仍以本轮普通窗口中的完整申请为审批范围。需要时按申请 ID 重新点名，仍不完整时交给人类主持。
 
-提交 `{"op":"game.review","data":{"id":"申请ID","approve":true}}`，拒绝用 `false`。不要填席位或卡片 ID。批量仅用显式 `ids`，桥接拒绝 `all:true`。审核后桥接通过续轮返回 `job.action_receipts`，先看 `ok`，再核对 `result.staged`、`processed` 和 `failed`。草稿尚未生效，批量部分失败不能报成全部成功。不要将角色秘密或档案正文写入回复。
+提交 `{"op":"game.review","data":{"id":"申请ID","approve":true}}`，拒绝用 `false`。不要填席位或卡片 ID。批量仅用显式 `ids`，桥接拒绝 `all:true`。审核后桥接通过续轮返回 `job.action_receipts`，先看 `ok`，再核对 `result.staged`、申请总数 `requested`、已处理 `processed`、失败 `failed` 和跳过 `skipped`。草稿尚未生效。覆盖原卡可能取消同批次的后续申请，只有处理数等于申请总数且没有失败或跳过时才能报告全部执行。不要将角色秘密或档案正文写入回复。
 
 ### 战役资料库
 

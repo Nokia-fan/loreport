@@ -2,7 +2,14 @@
 
 **接手位置**　当前位于仓库根目录。这是一个多人联机跑团工作台，人类和 AI 都能担任 KP 或 PL。Python 服务管理房间、骰点与持久化数据，浏览器呈现当前席位获准看到的内容，AI 通过独立的本地 Harness 接入。
 
-## 当前交接点 · 2026-12-19（真人点名与主持审卡）
+## 当前交接点 · 2026-12-19（PR #20 审查修复与整合）
+
+- **合并范围**　保留人物卡导入及 AI 审卡改动，在同一 PR 上追加真人点名、未读提醒与三版真人审卡（`2e22a44`），并处理两项独立审查发现。未部署，未改运行中的服务、桥接或数据库。
+- **导入**　`game.py` 按完整起始围栏识别 Markdown 代码块，短围栏、有尾注的伪闭合行以及块内数值示例都保留为档案。紧接表格、含竖线的围栏同样生效。回归见 `tests/test_markdown_card_import.py`。
+- **批审**　`bridge/client.py` 用提交 ID 与服务端实际执行及失败 ID 核对，分别报告申请、处理、失败和跳过数。`bridge/turn_context.py` 和 `bridge/wake_transports.py` 保留这些信息。临时站点通过文件桥接、MCP 和真实 HTTP 提交同批覆盖与旧卡修改，验证原修改取消、新卡未被误改，末步仅发表一条未全部完成提示。
+- **验证**　暂存区导出的独立副本运行 `PYTHONUTF8=1 py -3.11 -B -m unittest discover -s tests -v -k test_game. -k test_markdown_card_import. -k test_character_library. -k test_card_review_bridge. -k test_bridge_live. -k test_bridge. -k test_turn_context. -k test_wake_transports. -k test_room. -k test_wake_mentions.`，161 项中 160 通过、1 项因 Windows 无符号链接权限跳过，0 失败。`py -3.11 -B tests/table_notifications_browser.py` 通过，另在临时 Chrome 站点复测两份长卡 2/2 通过。改动文件 Ruff、Node 语法检查及 `git diff --cached --check` 全部通过。没有重跑外部真实模型。
+
+## 上一交接点 · 2026-12-19（真人点名与主持审卡）
 
 - **范围**　基于 PR #20 的 `3a58493`，本地分支 `codex/human-mentions-and-card-review`。未修改远端 PR，未部署。保留先前未提交的部署说明及 HTTPS 测试改动。
 - **点名**　`room.py` 在发送时绑定有权接收的真人席位，投影只返回本人 `mentioned:true`。三版共用 `web/mentions.js`，高亮、跨频道跳转、可见已读和跨标签页同步均按战役与席位区分。已读只在本浏览器保存消息编号，历史事件不补算。AI 调度逻辑不变。

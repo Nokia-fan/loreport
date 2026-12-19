@@ -4249,7 +4249,7 @@ def process_once(
             result.pop("memory", None)
             result["continue"] = True
             if job["step"] >= MAX_STEPS - 1:
-                if not all(r["ok"] and not r.get("result", {}).get("failed") for r in reviews):
+                if not all(_review_complete(r) for r in reviews):
                     result["text"] = "角色卡审批未全部完成，请核对待审申请。"
                 elif any(r.get("result", {}).get("staged") for r in reviews):
                     result["text"] = "角色卡审批操作已加入草稿，等待确认。"
@@ -4371,6 +4371,30 @@ def review_data(data, snapshot):
     return data
 
 
+def _review_outcome(data, answer):
+    """Report skipped applications separately from explicit server failures."""
+    if "id" in data:
+        return dict(approve=data["approve"], id=data["id"], requested=1, processed=1, failed=0, skipped=0)
+    # Replacing a card can cancel later applications in this very batch.
+    # Never forward a potentially huge array of diagnostics to the model.
+    requested = set(data["ids"])
+    processed = requested.intersection(answer.get("ids", []))
+    failed = requested.intersection(item["id"] for item in answer.get("failed", []))
+    return dict(
+        approve=data["approve"], requested=len(requested), processed=len(processed),
+        failed=len(failed), skipped=len(requested - processed - failed),
+    )
+
+
+def _review_complete(receipt):
+    result = receipt.get("result", {})
+    return receipt["ok"] and (
+        result.get("staged") is True
+        or (result.get("requested") == result.get("processed") and result.get("requested", 0) > 0
+            and result.get("failed") == 0 and result.get("skipped") == 0)
+    )
+
+
 def deliver_intents(server, job, memory, result, intents):
     from bridge import wake_transports as wake
 
@@ -4455,14 +4479,7 @@ def deliver_intents(server, job, memory, result, intents):
             else:
                 receipt["ok"] = True
                 if op == "game.review" and not answer.get("staged"):
-                    # Keep batch failure counts even when a full list of IDs
-                    # and diagnostics would exceed the model receipt budget.
-                    answer = {
-                        "approve": data["approve"],
-                        "processed": answer.get("processed", 1),
-                        "failed": len(answer.get("failed", [])),
-                        **({"id": data["id"]} if "id" in data else {}),
-                    }
+                    answer = _review_outcome(data, answer)
                 receipt["result"] = (
                     answer
                     if len(json.dumps(answer, ensure_ascii=False)) <= 16384

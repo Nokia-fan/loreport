@@ -254,7 +254,7 @@ def _receipts(receipts, game, audience, detail, *, me=None, seat=None):
                 )
         elif row.get("op") == "game.review" and isinstance(answer, dict) and len(wake._encode(answer)) <= 2000:
             # Keep the disposition even if unrelated actions consumed the budget.
-            row["result"] = wake._fields(answer, ("id", "approve", "processed", "failed"))
+            row["result"] = wake._fields(answer, ("id", "approve", "requested", "processed", "failed", "skipped"))
         elif answer is not None:
             size = len(wake._encode(answer))
             if size <= budget:

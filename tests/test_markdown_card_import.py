@@ -135,6 +135,22 @@ Hit points|17/20
 """)
         self.assertEqual(core, {"HP": 17, "HP_MAX": 20})
 
+    def test_long_fences_preserve_embedded_examples(self):
+        for marker in ("~", "`"):
+            with self.subTest(marker=marker):
+                prefix = "|项目|数值|\n|---|---|\n|AC|14|\n"
+                example = (
+                    f"{marker * 4}markdown | 示例\n{marker * 3}\nHP: 55\n"
+                    f"{marker * 4}not-a-close\n.st STR20\n"
+                    "|项目|数值|\n|---|---|\n|敏捷|16|\n"
+                    f"{marker * 5}   "
+                )
+                text = prefix + example + "\nHP: 8/12"
+                for parsed in (game.parse_import(text), character_library.parse_source({"text": text})):
+                    self.assertEqual(parsed["core"], {"AC": 14, "HP": 8, "HP_MAX": 12})
+                    self.assertEqual(parsed["archive"]["导入档案"], (prefix + example).strip())
+                self.assertEqual(game.parse_import(marker * 4 + "\n~~~\nHP: 55")["core"], {})
+
     def test_limits(self):
         text = "资源|次数\n---|---\n" + "\n".join(f"能力{i}|1" for i in range(220))
         self.assertEqual(len(game.parse_import(text)["core"]), 200)
