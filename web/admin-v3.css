@@ -1,0 +1,155 @@
+@import url("/v3/theme.css");
+
+/* The same data views and dialogs as Classic, in the V3 lobby palette. */
+.admin-v3 {
+  --c-canvas: var(--paper);
+  --c-ink: var(--dark);
+  --c-muted: var(--ink-secondary);
+  --c-muted-soft: var(--ink-muted);
+  --c-primary: var(--pine);
+  --c-primary-active: var(--accent-strong);
+  --c-primary-ring: var(--shade);
+  --c-on-dark: var(--white);
+  --c-on-dark-soft: var(--shade);
+  --c-surface-strong: var(--border-strong);
+  --admin-surface: var(--white);
+  --admin-border: var(--hairline);
+  --admin-border-soft: var(--border-subtle);
+  --admin-dark: var(--pine);
+  --admin-dark-elev: #24534a;
+  --admin-dark-border: #ffffff45;
+  --admin-soft: var(--bg-surface-hover);
+  --admin-card: var(--lichen);
+  --serif: var(--face);
+  --sans: var(--font-sans);
+  font-family: var(--sans);
+  display: block;
+}
+.admin-v3 .admin-rail {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 3vw;
+  padding: 0 var(--page-inset);
+  color: var(--pine);
+  background: var(--white);
+  border: 0;
+  border-bottom: 1px solid var(--hairline);
+}
+.admin-v3 a { text-decoration: none; color: inherit; }
+.admin-v3 .admin-rail nav {
+  position: static;
+  display: flex;
+  flex-wrap: nowrap;
+  gap: clamp(12px, 2vw, 36px);
+}
+.admin-v3 .admin-rail button,
+.admin-v3 .admin-toolbar a,
+.admin-v3 [data-refresh],
+.admin-v3 .admin-metrics dt {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+.admin-v3 .admin-rail button {
+  padding: 3px 3px 0;
+  border: 0;
+  border-bottom: 3px solid transparent;
+  border-radius: 0;
+  min-height: var(--bar-h);
+  color: var(--ink-secondary);
+  font-size: 16px;
+  white-space: nowrap;
+}
+.admin-v3 .admin-rail button:hover,
+.admin-v3 .admin-rail button[aria-current="page"] {
+  background: transparent;
+  color: var(--pine);
+  border-bottom-color: var(--paint);
+  font-weight: 700;
+}
+.admin-v3 .admin-toolbar {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  gap: 24px;
+  font-weight: 600;
+}
+.admin-v3 .admin-toolbar a:hover { text-decoration: underline; }
+.admin-v3 .admin-identity { max-width: 18vw; }
+.admin-v3 .admin-identity span { color: var(--pine); font-weight: 600; }
+.admin-v3 main {
+  max-width: 1380px;
+  padding: clamp(28px, 3vw, 52px) var(--page-inset) 64px;
+}
+.admin-v3 .admin-site {
+  display: block;
+  padding-left: 10px;
+  border-left: 4px solid var(--paint);
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+  margin-bottom: 10px;
+}
+.admin-v3 h1 { font-size: clamp(34px, 4vw, 56px); }
+.admin-v3 .admin-button { border-radius: var(--radius-sm); font-weight: 600; }
+.admin-v3 [data-refresh] { border-radius: 24px; padding-inline: 20px; font-size: 15px; }
+.admin-v3 .admin-overview-status {
+  border-radius: var(--radius-lg);
+  background-image: radial-gradient(#ffffff16 1px, transparent 1px);
+  background-size: 16px 16px;
+}
+.admin-v3 .admin-overview-status .admin-button:hover:not(:disabled) { background: var(--dark); }
+.admin-v3 .admin-metrics {
+  background: none;
+  border: 0;
+  border-radius: 0;
+  gap: 14px;
+}
+.admin-v3 .admin-metrics > div,
+.admin-v3 .admin-surface,
+.admin-v3 .admin-dialog {
+  background: var(--white);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-lg);
+}
+.admin-v3 .admin-metrics dt { color: var(--pine); font-weight: 600; font-size: 14px; }
+.admin-v3 .admin-metrics dd { font-family: var(--font-sans); font-weight: 700; }
+.admin-v3 .admin-section-head h2 { font-size: 25px; }
+.admin-v3 .admin-table th { color: var(--pine); font-weight: 600; }
+.admin-v3 .admin-dialog::backdrop { background: var(--bg-overlay); }
+.admin-v3 :focus-visible { outline: 3px solid #d35327; outline-offset: 2px; }
+.admin-v3 main:focus-visible { outline-offset: -3px; }
+
+@media (max-width: 1120px) {
+  .admin-v3 .admin-rail { grid-template-columns: 1fr auto; gap: 0; padding-top: 6px; }
+  .admin-v3 .admin-rail nav { grid-area: 2 / 1 / 3 / -1; gap: 4vw; }
+  .admin-v3 .admin-rail button { min-height: 52px; }
+  .admin-v3 .admin-identity { max-width: 32vw; }
+}
+@media (max-width: 740px) {
+  .admin-v3 { --page-inset: 16px; }
+  .admin-v3 .admin-rail nav { gap: 0; justify-content: space-between; }
+  .admin-v3 .admin-rail button { font-size: 14px; flex: none; }
+  .admin-v3 .admin-toolbar { gap: 12px; }
+  .admin-v3 .admin-identity span { display: none; }
+  .admin-v3 .trademark img { width: 34px; }
+  .admin-v3 .wordmark { font-size: 21px; }
+  .admin-v3 .wordmark small { font-size: 7px; }
+  .admin-v3 .admin-metrics { gap: 10px; margin: 12px 0 20px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .admin-v3 .admin-metrics dt { font-size: 13px; gap: 5px; }
+  .admin-v3 .admin-page-heading { margin-bottom: 20px; }
+  .admin-v3 [data-refresh] { padding-inline: 12px; font-size: 14px; }
+}
+@media (max-width: 625px) {
+  .admin-v3 .admin-rail button { flex-direction: column; gap: 4px; padding: 7px 3px; font-size: 13px; }
+  .admin-v3 .admin-overview-status { grid-template-columns: 1fr 1fr; gap: 14px; }
+  .admin-v3 .admin-overview-status button { grid-area: 1 / 2; justify-self: end; padding-inline: 10px; }
+  .admin-v3 .admin-metrics > div { padding: 14px 10px; }
+}
+@media (max-width: 370px) {
+  .admin-v3 .wordmark { display: none; }
+  .admin-v3 .admin-metrics dt svg { display: none; }
+}

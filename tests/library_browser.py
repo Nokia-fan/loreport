@@ -37,9 +37,6 @@ def open_panel(page, route):
         page.get_by_role("navigation", name="桌上工具").get_by_role(
             "button", name="团务", exact=True
         ).click()
-    elif route == "v2/":
-        page.get_by_role("button", name="工具栏", exact=True).click()
-        page.get_by_test_id("right-tab-studio").click()
     else:
         page.locator('[data-panel="library"]').click()
     page.get_by_test_id("library-open").click()
@@ -161,5 +158,5 @@ if __name__ == "__main__":
             sync_playwright() as playwright,
             playwright.chromium.launch(channel="chrome") as browser,
         ):
-            for route, width in (("", 1280), ("v2/", 390), ("v3/", 360)):
+            for route, width in (("", 1280), ("v3/", 360)):
                 exercise(base, browser, route, width, folder, archive, args.screenshots)

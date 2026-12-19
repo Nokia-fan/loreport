@@ -1,5 +1,14 @@
-import { el, uid } from "/v2/js/dom.js";
-export { el, toast, uid, copyText } from "/v2/js/dom.js";
+import { el, uid } from "/v3/js/dom.js";
+export { el, toast, uid, copyText } from "/v3/js/dom.js";
+
+export function brand(href = "#") {
+  return el(
+    "a",
+    { class: "trademark", href, "aria-label": "幕间首页" },
+    el("img", { src: "/v3/media/token.svg", alt: "", width: 43, height: 43 }),
+    el("span", { class: "wordmark" }, "幕间", el("small", { lang: "en" }, "Loreport")),
+  );
+}
 
 const marks = {
   phone:

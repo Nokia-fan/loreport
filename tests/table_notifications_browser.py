@@ -173,26 +173,22 @@ def check(base, browser):
     assert view(player)["game"]["cards"][0]["core"]["DEX"] == 13
     print("V3 cancel and confirm batch review passed", flush=True)
 
-    # Both other frontends use the same private queue and event projection.
+    # Classic uses the same private queue and event projection.
     host.set_viewport_size({"width": 1620, "height": 930})
-    for variant in ("v2/", ""):
-        host.goto(base + variant + "#room/" + rid)
-        if variant:
-            host.get_by_test_id("right-tab-sheet").click()
-        else:
-            expect(host.locator("[data-game]")).to_be_visible()
-        act(player, "chat.send", channel="ooc", text="@主持人 请看申请")
-        expect(host.locator(".mention-inbox")).to_be_visible()
-        host.locator(".mention-inbox").click()
-        expect(host.locator(".is-mentioned:focus")).to_contain_text("请看申请")
-        req = act(player, "game.change", change={"kind": "archive", "key": "旧船", "value": "档案" * 90 + "尾注"})
-        item = row(host, req["requestId"])
-        expect(item.locator(".review-content")).to_contain_text("尾注")
-        item.get_by_label("打回意见").fill("请补船名")
-        item.get_by_role("button", name="打回", exact=True).click()
-        expect(item).to_have_count(0)
-        assert view(player)["game"]["requests"][-1]["feedback"] == "请补船名"
-        print(variant or "Classic", "mention and human review passed", flush=True)
+    host.goto(base + "#room/" + rid)
+    expect(host.locator("[data-game]")).to_be_visible()
+    act(player, "chat.send", channel="ooc", text="@主持人 请看申请")
+    expect(host.locator(".mention-inbox")).to_be_visible()
+    host.locator(".mention-inbox").click()
+    expect(host.locator(".is-mentioned:focus")).to_contain_text("请看申请")
+    req = act(player, "game.change", change={"kind": "archive", "key": "旧船", "value": "档案" * 90 + "尾注"})
+    item = row(host, req["requestId"])
+    expect(item.locator(".review-content")).to_contain_text("尾注")
+    item.get_by_label("打回意见").fill("请补船名")
+    item.get_by_role("button", name="打回", exact=True).click()
+    expect(item).to_have_count(0)
+    assert view(player)["game"]["requests"][-1]["feedback"] == "请补船名"
+    print("Classic", "mention and human review passed", flush=True)
     assert not errors, errors
 
 

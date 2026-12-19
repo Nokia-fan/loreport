@@ -1,5 +1,5 @@
 /**
- * Loreport V2 — Combat & Initiative Panel
+ * Loreport V3 — Combat & Initiative Panel
  * Rendered in CoC (DEX order), D&D, and Custom ruleset rooms.
  */
 

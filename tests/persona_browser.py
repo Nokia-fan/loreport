@@ -1,4 +1,4 @@
-"""Persona setup stays local in all three real Chrome lobby clients."""
+"""Persona setup stays local in both real Chrome lobby clients."""
 
 import json
 import re
@@ -22,8 +22,6 @@ def run(base, browser, route):
     page.on("pageerror", lambda error: errors.append(str(error)))
     register(page, base, "人格卡" + (route or "classic"))
     page.goto(base + route)
-    if route == "v2/":
-        page.get_by_test_id("lobby-tab-agents").click()
     if route == "v3/":
         page.get_by_role("link", name="我的 AI").click()
     page.get_by_label("AI 名称").fill("旅伴")
@@ -59,8 +57,6 @@ def run(base, browser, route):
     agent_id = context.request.get(base + "api/agents").json()["agents"][0]["id"]
     dialog.get_by_role("button", name="完成").click()
     page.reload()
-    if route == "v2/":
-        page.get_by_test_id("lobby-tab-agents").click()
     if route == "v3/":
         page.get_by_role("link", name="我的 AI").click()
     row = page.locator(f'[data-agent="{agent_id}"]')
@@ -137,8 +133,8 @@ if __name__ == "__main__":
     with local_server() as base, sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel="chrome", headless=True)
         try:
-            for route in ("", "v2/", "v3/"):
+            for route in ("", "v3/"):
                 run(base, browser, route)
         finally:
             browser.close()
-    print("Three lobby persona Chrome acceptance passed.")
+    print("Classic and V3 lobby persona Chrome acceptance passed.")

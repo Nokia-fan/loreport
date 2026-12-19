@@ -1,4 +1,4 @@
-import { getRulesetMeta, getSeatStatusMeta, hasPerm, ROLE_LABELS } from "/v2/js/contract.js";
+import { getRulesetMeta, getSeatStatusMeta, hasPerm, ROLE_LABELS } from "/v3/js/contract.js";
 import { inviteSiteInfo } from "/agents.js";
 import { createAvatarNode, updateAvatarNode } from "/media-ui.js";
 import { el, glyph, action, sheet, copyText, model, toast } from "./ui.js";

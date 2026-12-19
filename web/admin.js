@@ -387,7 +387,7 @@ function userActions(user, self) {
 
 export function mountAdmin(
   root,
-  { api, requestId, user, settings, onDenied, onUnavailable },
+  { api, requestId, user, settings, onDenied, onUnavailable, v3 },
 ) {
   const lifetime = new AbortController();
   const { signal } = lifetime;
@@ -401,24 +401,26 @@ export function mountAdmin(
   let validation;
   let mutating = false;
 
-  root.innerHTML = `<div class="admin-shell">
+  const toolbar = `<header class="admin-toolbar">
+        <a href="${v3 ? "/v3/" : "/"}">${v3 ? "" : "← "}返回大厅</a>
+        <span class="admin-identity">${html(user.name)} <span>站点管理员</span></span>
+      </header>`;
+  root.innerHTML = `<div class="admin-shell${v3 ? " admin-v3" : ""}">
     <a href="#admin-main" class="admin-skip">跳转到后台内容</a>
     <div class="admin-rail">
-      <div class="lobby-wordmark"><span class="lobby-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M12 2.5L14.2 9.8L21.5 12L14.2 14.2L12 21.5L9.8 14.2L2.5 12L9.8 9.8Z" fill="currentColor"/></svg></span><span data-site-name>${html(settings.siteName)}</span></div>
+      ${v3 ? '<div class="admin-brand"></div>' : `<div class="lobby-wordmark"><span class="lobby-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M12 2.5L14.2 9.8L21.5 12L14.2 14.2L12 21.5L9.8 14.2L2.5 12L9.8 9.8Z" fill="currentColor"/></svg></span><span data-site-name>${html(settings.siteName)}</span></div>`}
       <nav aria-label="管理后台">${Object.entries(sections)
         .map(
           ([key, [label]]) =>
             `<button type="button" data-section="${key}">${label}</button>`,
         )
         .join("")}</nav>
+      ${v3 ? toolbar : ""}
     </div>
     <div class="admin-viewport">
-      <header class="admin-toolbar">
-        <a href="/">← 返回大厅</a>
-        <span class="admin-identity">${html(user.name)} <span>站点管理员</span></span>
-      </header>
+      ${v3 ? "" : toolbar}
       <main id="admin-main" tabindex="-1">
-        <div class="admin-page-heading"><div><h1>站点管理</h1><p data-section-description></p></div>
+        <div class="admin-page-heading"><div>${v3 ? `<span class="admin-site" data-site-name>${html(settings.siteName)}</span>` : ""}<h1>站点管理</h1><p data-section-description></p></div>
           ${button("刷新", "data-refresh")}
         </div>
         <p class="admin-message" role="status" aria-atomic="true" data-status></p>
@@ -430,6 +432,15 @@ export function mountAdmin(
   </div>`;
 
   const find = (selector) => root.querySelector(selector);
+  if (v3) {
+    find(".admin-brand").append(v3.brand("/v3/"));
+    find(".admin-toolbar a").prepend(v3.glyph("back"));
+    find("[data-refresh]").prepend(v3.glyph("restart", 17));
+    const icons = { overview: "grid", users: "group", rooms: "die", settings: "tune", audit: "book" };
+    for (const tab of root.querySelectorAll(".admin-rail [data-section]")) {
+      tab.prepend(v3.glyph(icons[tab.dataset.section]));
+    }
+  }
   const content = find("[data-content]");
   const dialog = find(".admin-dialog");
   const status = find("[data-status]");
@@ -547,6 +558,12 @@ export function mountAdmin(
       }
       if (signal.aborted || current !== loadVersion) return;
       content.innerHTML = markup;
+      if (v3 && section === "overview") {
+        const icons = ["group", "key", "die", "clock"];
+        content.querySelectorAll(".admin-metrics dt").forEach((label, index) => {
+          label.prepend(v3.glyph(icons[index]));
+        });
+      }
       wireContent(details);
     } catch (error) {
       if (signal.aborted || current !== loadVersion) return;

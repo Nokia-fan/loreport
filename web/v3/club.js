@@ -1,6 +1,6 @@
-import { api } from "/v2/js/api.js";
-import { buildCreateRoomPayload, getRulesetMeta, ROLE_LABELS } from "/v2/js/contract.js";
-import { formatRelativeTime } from "/v2/js/dom.js";
+import { api } from "/v3/js/api.js";
+import { buildCreateRoomPayload, getRulesetMeta, ROLE_LABELS } from "/v3/js/contract.js";
+import { formatRelativeTime } from "/v3/js/dom.js";
 import { mountPersonalCards } from "/character-vault-ui.js";
 import { options, rulePicker } from "./welcome.js";
 import { manageAgents, bringAgent } from "./companions.js";

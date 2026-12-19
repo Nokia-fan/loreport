@@ -1,5 +1,5 @@
 /**
- * Loreport V2 — Ruleset-Adaptive Character Sheet Panel
+ * Loreport V3 — Ruleset-Adaptive Character Sheet Panel
  * - coc: HP / SAN / MP / LUCK vital gauges + skill half/fifth thresholds + investigator archive
  * - dnd: HP / Spell Slots vitals + D&D 6-ability modifiers + spells/gear archive (zero SAN/LUCK clutter)
  * - custom: all resource trackers + custom resource-key mapping
@@ -127,7 +127,7 @@ export function createSheetPanel({
   act,
   onQuickRollAttribute,
   roomId = "",
-  variant = "v2",
+  variant = "v3",
   onAuthInvalid = null,
   onRefreshView = null,
   actionId = null,

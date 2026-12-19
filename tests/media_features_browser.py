@@ -1,6 +1,6 @@
 """Comprehensive Playwright E2E acceptance for Issue #15:
 Chat image attachments & Lightbox, Player/AI/NPC avatars & KP portrayal snapshots,
-and per-campaign desktop backgrounds across Classic (/), V2 (/v2/), and V3 (/v3/).
+and per-campaign desktop backgrounds across Classic (/) and V3 (/v3/).
 """
 
 from __future__ import annotations
@@ -23,8 +23,7 @@ TESTS_DIR = Path(__file__).resolve().parent
 if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
 
-from browser_acceptance import local_server  # noqa: E402
-from v2_browser_acceptance import launch_browser  # noqa: E402
+from browser_acceptance import launch_browser, local_server  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -342,7 +341,7 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             attach(outsider, "outsider")
 
             # =================================================================
-            # 1. REGISTER USERS & PLAYER AVATAR UPLOAD / CHANGE / RESET (Classic/V2/V3)
+            # 1. REGISTER USERS & PLAYER AVATAR UPLOAD / CHANGE / RESET (Classic/V3)
             # =================================================================
             register_classic(alice, base, "kp_alice")
             register_classic(bob, base, "pl_bob")
@@ -367,11 +366,8 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             assert alice.get_by_test_id("lobby-my-avatar-node").locator("img").evaluate("img => img.complete && img.naturalWidth > 0")
             assert_no_overflow(alice, "Classic lobby with avatar", failures=layout_failures)
 
-            # V2 lobby: verify same avatar, then replace with avatar #2
-            alice.goto(f"{base}v2/", wait_until="networkidle")
-            expect(alice.get_by_test_id("lobby-user-avatar").locator("img")).to_have_attribute("src", av1_src, timeout=10000)
-            assert_no_overflow(alice, "V2 lobby with avatar", failures=layout_failures)
-            alice.get_by_test_id("user-avatar-chip").click()
+            # Replace the Classic avatar, then check persistence in V3.
+            alice.get_by_test_id("lobby-edit-avatar").click()
             av_dlg = alice.get_by_test_id("avatar-dialog")
             expect(av_dlg).to_be_visible()
             av_dlg.get_by_test_id("avatar-file-input").set_input_files(
@@ -379,7 +375,7 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             )
             av_dlg.get_by_test_id("avatar-save-btn").click()
             expect(av_dlg).to_be_hidden(timeout=10000)
-            av2_src = alice.get_by_test_id("lobby-user-avatar").locator("img").get_attribute("src")
+            av2_src = alice.get_by_test_id("lobby-my-avatar-node").locator("img").get_attribute("src")
             assert av2_src and av2_src != av1_src
 
             # V3 lobby: verify avatar #2, test reset to default (no confirm dialog!), then re-upload avatar #2
@@ -694,14 +690,14 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             alice.get_by_test_id("composer-portrayal-reset").click()
             send_classic(msg4)
 
-            # Now update NPC A's avatar to v2 and reload!
-            up_v2 = alice.request.post(
+            # Now update NPC A's avatar and reload!
+            updated_avatar = alice.request.post(
                 f"{base}api/rooms/{rid_a}/npcs/{npc_a_info['id']}/avatar",
                 data=npc_a_av2,
                 headers={"Content-Type": "image/png"},
             )
-            assert up_v2.ok, up_v2.text()
-            npc_a_av2_url = up_v2.json()["avatar"]
+            assert updated_avatar.ok, updated_avatar.text()
+            npc_a_av2_url = updated_avatar.json()["avatar"]
             assert npc_a_av2_url != npc_a_av1_url
 
             alice.reload(wait_until="domcontentloaded")
@@ -896,7 +892,7 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             allow_error_substrings.add(hid_card_av)
             assert bob.request.get(f"{base}{hid_card_av.lstrip('/')}").status == 404
 
-            # Return Room A to free mode (keeping unit_rev visible so Bob can view 现身打手 avatar in V2 sheet too)
+            # Return Room A to free mode (keeping unit_rev visible so Bob can view 现身打手 avatar in V3 sheet too)
             assert api_post(alice, f"{base}api/rooms/{rid_a}/action", {"id": f"cm-off-{uuid4().hex}", "op": "game.mode", "data": {"mode": "free"}}).ok
 
             # =================================================================
@@ -968,25 +964,25 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             expect(alice.locator("dialog.lp-dialog")).to_have_count(0)
 
             # =================================================================
-            # 5. V2 ROOM: MULTI-IMAGE CHAT, OOC IDLE CHAT THUMBNAILS,
+            # 5. V3 ROOM: MULTI-IMAGE CHAT, OOC THUMBNAILS,
             #    PER-CAMPAIGN BACKDROP ISOLATION (A vs B, OVERRIDE/SOLID/INHERIT,
             #    LOAD-ERROR FALLBACK), LIGHTBOX & SCREENSHOT 2
             # =================================================================
-            bob.goto(f"{base}v2/#room/{rid_a}", wait_until="domcontentloaded")
+            bob.goto(f"{base}v3/#room/{rid_a}", wait_until="domcontentloaded")
             expect(bob.get_by_test_id("main-timeline")).to_be_visible(timeout=10000)
 
-            # Verify V2 roster shows distinct avatars for AI 1 & AI 2
-            expect(bob.get_by_test_id(f"seat-avatar-{ai1_seat}").locator("img")).to_have_attribute("src", ai1_av_url, timeout=10000)
-            expect(bob.get_by_test_id(f"seat-avatar-{ai2_seat}").locator("img")).to_have_attribute("src", ai2_av_url, timeout=10000)
+            # Verify V3 roster shows distinct avatars for AI 1 & AI 2
+            expect(bob.get_by_test_id(f"v3-seat-avatar-{ai1_seat}").locator("img")).to_have_attribute("src", ai1_av_url, timeout=10000)
+            expect(bob.get_by_test_id(f"v3-seat-avatar-{ai2_seat}").locator("img")).to_have_attribute("src", ai2_av_url, timeout=10000)
 
             # Verify Bob automatically inherits Room A's shared backdrop
-            bob.wait_for_function("() => document.querySelector('.room-col-center')?.dataset?.hasBackdrop === '1'", timeout=10000)
+            bob.wait_for_function("() => document.querySelector('.journal-pane')?.dataset?.hasBackdrop === '1'", timeout=10000)
 
             # Bob sets personal override background in Room A
-            bob.get_by_test_id("room-backdrop-btn").click()
+            bob.get_by_test_id("v3-backdrop-btn").click()
             b_bg_dlg = bob.get_by_test_id("backdrop-dialog")
             expect(b_bg_dlg).to_be_visible(timeout=10000)
-            assert_no_overflow(bob, "V2 backdrop dialog", dialog_selector='dialog[data-testid="backdrop-dialog"]', failures=layout_failures)
+            assert_no_overflow(bob, "V3 backdrop dialog", dialog_selector='dialog[data-testid="backdrop-dialog"]', failures=layout_failures)
             b_bg_dlg.get_by_test_id("backdrop-personal-input").set_input_files(
                 {"name": "bob_a.png", "mimeType": "image/png", "buffer": bg_personal_a}
             )
@@ -998,12 +994,12 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             assert bob_bg_a_url
 
             # Bob visits Campaign B -> NO background inherited from A; sets a different personal background in B
-            bob.goto(f"{base}v2/#room/{rid_b}", wait_until="domcontentloaded")
+            bob.goto(f"{base}v3/#room/{rid_b}", wait_until="domcontentloaded")
             expect(bob.get_by_test_id("main-timeline")).to_be_visible(timeout=10000)
-            assert bob.evaluate("() => document.querySelector('.room-col-center')?.dataset?.hasBackdrop") == "0", (
+            assert bob.evaluate("() => document.querySelector('.journal-pane')?.dataset?.hasBackdrop") == "0", (
                 "Campaign A background leaked into Campaign B!"
             )
-            bob.get_by_test_id("room-backdrop-btn").click()
+            bob.get_by_test_id("v3-backdrop-btn").click()
             b_bg_dlg = bob.get_by_test_id("backdrop-dialog")
             expect(b_bg_dlg).to_be_visible(timeout=10000)
             b_bg_dlg.get_by_test_id("backdrop-personal-input").set_input_files(
@@ -1016,102 +1012,99 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             assert bob_bg_b_url and bob_bg_b_url != bob_bg_a_url
 
             # Return to Campaign A -> Campaign A still has bob_bg_a_url (independent!)
-            bob.goto(f"{base}v2/#room/{rid_a}", wait_until="domcontentloaded")
+            bob.goto(f"{base}v3/#room/{rid_a}", wait_until="domcontentloaded")
             expect(bob.get_by_test_id("main-timeline")).to_be_visible(timeout=10000)
             bob.wait_for_function(
-                f"() => document.querySelector('.room-col-center .lp-backdrop-img')?.getAttribute('src') === '{bob_bg_a_url}'",
+                f"() => document.querySelector('.journal-pane .lp-backdrop-img')?.getAttribute('src') === '{bob_bg_a_url}'",
                 timeout=10000,
             )
 
             # Test force-solid ("none") & restore follow ("inherit") in Campaign A
-            bob.get_by_test_id("room-backdrop-btn").click()
+            bob.get_by_test_id("v3-backdrop-btn").click()
             b_bg_dlg = bob.get_by_test_id("backdrop-dialog")
             b_bg_dlg.get_by_test_id("backdrop-personal-solid").click()
             expect(b_bg_dlg.get_by_test_id("backdrop-effective-status")).to_contain_text("纯色", timeout=10000)
             b_bg_dlg.get_by_role("button", name="完成", exact=True).click()
-            bob.wait_for_function("() => document.querySelector('.room-col-center')?.dataset?.hasBackdrop === '0'", timeout=10000)
+            bob.wait_for_function("() => document.querySelector('.journal-pane')?.dataset?.hasBackdrop === '0'", timeout=10000)
 
-            bob.get_by_test_id("room-backdrop-btn").click()
+            bob.get_by_test_id("v3-backdrop-btn").click()
             b_bg_dlg = bob.get_by_test_id("backdrop-dialog")
             b_bg_dlg.get_by_test_id("backdrop-personal-inherit").click()
             expect(b_bg_dlg.get_by_test_id("backdrop-effective-status")).to_contain_text("全团共享", timeout=10000)
             b_bg_dlg.get_by_role("button", name="完成", exact=True).click()
-            bob.wait_for_function("() => document.querySelector('.room-col-center')?.dataset?.hasBackdrop === '1'", timeout=10000)
+            bob.wait_for_function("() => document.querySelector('.journal-pane')?.dataset?.hasBackdrop === '1'", timeout=10000)
 
-            # Verify Bob sees the UI-sent DM image cleanly in V2 DM channel AND sees combat-revealed non-public NPC card avatar (200, non-broken!)
-            bob.locator(".channel-item").filter(has_text="密谈").click()
+            # Verify Bob sees the UI-sent DM image cleanly in V3 DM channel AND sees combat-revealed non-public NPC card avatar (200, non-broken!)
+            bob.get_by_label("私聊和终端").select_option(dm_ch)
             bob_dm_msg = bob.get_by_test_id("timeline-message").filter(has_text=dm_ui_text)
             expect(bob_dm_msg.locator("[data-testid='msg-attachment-item'] img")).to_have_count(1, timeout=10000)
             assert bob_dm_msg.locator("[data-testid='msg-attachment-item'] img").first.evaluate(
                 "img => img.complete && img.naturalWidth > 0"
             )
-            bob.get_by_test_id("channel-ic").click()
-            bob.get_by_test_id("right-tab-sheet").click()
+            bob.get_by_role("button", name="场内", exact=True).click()
+            bob.get_by_role("navigation", name="桌上工具").get_by_role("button", name="角色", exact=True).click()
             bob.get_by_test_id("sheet-card-select").select_option(rev_card_id)
             bob_rev_av = bob.get_by_test_id("sheet-npc-avatar").locator("img")
             expect(bob_rev_av).to_have_attribute("src", rev_card_av, timeout=10000)
             assert bob_rev_av.evaluate("img => img.complete && img.naturalWidth > 0"), "Combat-revealed NPC card avatar broken for PL!"
 
-            # Verify V2 right tool panel & scenes tactical map are opaque with zero backdrop layer
-            bob.get_by_test_id("right-tab-scenes").click()
-            expect(bob.locator(".scenes-panel, [data-testid='right-panel-body']")).to_be_visible(timeout=10000)
-            assert_pane_opaque_no_backdrop(bob, ".room-col-right", "V2 right tool/map column", layout_failures)
+            bob.get_by_role("navigation", name="桌上工具").get_by_role("button", name="记录", exact=True).click()
 
-            # V2 sends multi-image IC message -> verify strict order + Lightbox next/prev src switching!
+            # V3 sends multi-image IC message -> verify strict order + Lightbox next/prev src switching!
             bob.get_by_test_id("composer-image-input").set_input_files(
                 [
-                    {"name": "v2_clue_1.png", "mimeType": "image/png", "buffer": clue_img_1},
-                    {"name": "v2_clue_2.png", "mimeType": "image/png", "buffer": clue_img_2},
+                    {"name": "bob_clue_1.png", "mimeType": "image/png", "buffer": clue_img_1},
+                    {"name": "bob_clue_2.png", "mimeType": "image/png", "buffer": clue_img_2},
                 ]
             )
             expect(bob.get_by_test_id("composer-attach-item")).to_have_count(2, timeout=10000)
-            v2_multi_text = "V2 剧场附图：酒馆阁楼发现的双重线索"
-            bob.get_by_test_id("composer-input").fill(v2_multi_text)
+            bob_multi_text = "V3 剧场附图：酒馆阁楼发现的双重线索"
+            bob.get_by_test_id("composer-input").fill(bob_multi_text)
             bob.get_by_test_id("composer-send").click()
-            v2_msg_node = bob.get_by_test_id("timeline-message").filter(has_text=v2_multi_text)
-            expect(v2_msg_node.get_by_test_id("msg-attachment-item")).to_have_count(2, timeout=10000)
-            snap_v2_m = bob.request.get(f"{base}api/rooms/{rid_a}").json()
-            v2_ev = next(e for e in snap_v2_m["events"] if e.get("text") == v2_multi_text)
-            v2_atts = v2_ev["attachments"]
-            assert [a["name"] for a in v2_atts] == ["v2_clue_1.png", "v2_clue_2.png"]
-            v2_rendered_srcs = v2_msg_node.locator("[data-testid='msg-attachment-item'] img").evaluate_all(
+            bob_msg_node = bob.get_by_test_id("timeline-message").filter(has_text=bob_multi_text)
+            expect(bob_msg_node.get_by_test_id("msg-attachment-item")).to_have_count(2, timeout=10000)
+            bob_snapshot = bob.request.get(f"{base}api/rooms/{rid_a}").json()
+            bob_ev = next(e for e in bob_snapshot["events"] if e.get("text") == bob_multi_text)
+            bob_atts = bob_ev["attachments"]
+            assert [a["name"] for a in bob_atts] == ["bob_clue_1.png", "bob_clue_2.png"]
+            bob_rendered_srcs = bob_msg_node.locator("[data-testid='msg-attachment-item'] img").evaluate_all(
                 "imgs => imgs.map(i => i.getAttribute('src'))"
             )
-            assert v2_rendered_srcs == [v2_atts[0]["thumbUrl"], v2_atts[1]["thumbUrl"]]
+            assert bob_rendered_srcs == [bob_atts[0]["thumbUrl"], bob_atts[1]["thumbUrl"]]
 
-            # Switch to OOC and send pure-image message -> verify left idle-chat dock renders thumbnail!
-            bob.get_by_test_id("composer-mode-ooc").click()
+            # Switch to OOC and send pure-image message -> verify timeline renders thumbnail!
+            bob.get_by_role("button", name="场外", exact=True).click()
             bob.get_by_test_id("composer-image-input").set_input_files(
                 {"name": "ooc_meme.png", "mimeType": "image/png", "buffer": clue_img_3}
             )
             expect(bob.get_by_test_id("composer-attach-item")).to_have_count(1, timeout=10000)
             bob.get_by_test_id("composer-send").click()
-            expect(bob.get_by_test_id("idle-chat-feed").get_by_test_id("idle-msg-attachment-item")).to_have_count(1, timeout=10000)
+            expect(bob.get_by_test_id("main-timeline").get_by_test_id("msg-attachment-item")).to_have_count(1, timeout=10000)
 
-            # Switch back to IC for V2 dark-backdrop readability & Lightbox prev/next + leave-room cleanup
-            bob.get_by_test_id("composer-mode-ic").click()
-            expect(v2_msg_node).to_be_visible(timeout=10000)
-            assert_no_overflow(bob, "V2 room with multi-image and backdrop", failures=layout_failures)
+            # Switch back to IC for V3 dark-backdrop readability & Lightbox prev/next + leave-room cleanup
+            bob.get_by_role("button", name="场内", exact=True).click()
+            expect(bob_msg_node).to_be_visible(timeout=10000)
+            assert_no_overflow(bob, "V3 room with multi-image and backdrop", failures=layout_failures)
             snap(
                 bob,
-                "v2-room-dark-backdrop-chat.png",
-                "V2 room multi-image chat, OOC thumbnail, and dark backdrop",
+                "v3-room-dark-backdrop-chat.png",
+                "V3 room multi-image chat and dark backdrop",
             )
-            v2_msg_node.get_by_test_id("msg-attachment-item").first.click()
+            bob_msg_node.get_by_test_id("msg-attachment-item").first.click()
             lb2 = bob.get_by_test_id("image-lightbox")
             expect(lb2).to_be_visible(timeout=10000)
-            expect(lb2.locator("img")).to_have_attribute("src", v2_atts[0]["url"], timeout=10000)
+            expect(lb2.locator("img")).to_have_attribute("src", bob_atts[0]["url"], timeout=10000)
             assert lb2.locator("img").evaluate("img => img.complete && img.naturalWidth > 0")
             snap(
                 bob,
-                "v2-room-media-lightbox.png",
-                "V2 room multi-image lightbox original image viewer",
+                "v3-room-media-lightbox.png",
+                "V3 room multi-image lightbox original image viewer",
             )
             lb2.get_by_test_id("lightbox-next").click()
-            expect(lb2.locator("img")).to_have_attribute("src", v2_atts[1]["url"], timeout=10000)
+            expect(lb2.locator("img")).to_have_attribute("src", bob_atts[1]["url"], timeout=10000)
             expect(lb2).to_contain_text("2 / 2")
             lb2.get_by_test_id("lightbox-prev").click()
-            expect(lb2.locator("img")).to_have_attribute("src", v2_atts[0]["url"], timeout=10000)
+            expect(lb2.locator("img")).to_have_attribute("src", bob_atts[0]["url"], timeout=10000)
             lb2.get_by_test_id("lightbox-close").click()
             expect(lb2).to_be_hidden()
 
@@ -1127,10 +1120,10 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
                     route.continue_()
 
             charlie.route(f"**/api/rooms/{rid_a}/background/assets/*", fail_bg_route)
-            charlie.goto(f"{base}v2/#room/{rid_a}", wait_until="domcontentloaded")
+            charlie.goto(f"{base}v3/#room/{rid_a}", wait_until="domcontentloaded")
             expect(charlie.get_by_test_id("main-timeline")).to_be_visible(timeout=10000)
             charlie.wait_for_function(
-                "() => document.querySelector('.room-col-center')?.dataset?.hasBackdrop === '0' && document.querySelector('.room-col-center .lp-backdrop-layer')?.hidden === true",
+                "() => document.querySelector('.journal-pane')?.dataset?.hasBackdrop === '0' && document.querySelector('.journal-pane .lp-backdrop-layer')?.hidden === true",
                 timeout=10000,
             )
             charlie.unroute(f"**/api/rooms/{rid_a}/background/assets/*", fail_bg_route)
@@ -1147,8 +1140,8 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             expect(alice.get_by_test_id(f"v3-seat-avatar-{ai1_seat}").locator("img")).to_have_attribute("src", ai1_av_url, timeout=10000)
             expect(alice.get_by_test_id(f"v3-seat-avatar-{ai2_seat}").locator("img")).to_have_attribute("src", ai2_av_url, timeout=10000)
 
-            # Verify V3 receives messages & images sent from Classic & V2
-            expect(alice.get_by_test_id("timeline-message").filter(has_text=v2_multi_text)).to_be_visible(timeout=10000)
+            # Verify V3 receives messages & images sent from Classic and Bob
+            expect(alice.get_by_test_id("timeline-message").filter(has_text=bob_multi_text)).to_be_visible(timeout=10000)
             expect(alice.get_by_test_id("timeline-message").filter(has_text=msg2)).to_be_visible(timeout=10000)
 
             # Set a bright paper-ink salon personal backdrop in V3 to test light backdrop readability
@@ -1164,7 +1157,7 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             expect(v3_bg_dlg).to_be_hidden()
             alice.wait_for_function("() => document.querySelector('.journal-pane')?.dataset?.hasBackdrop === '1'", timeout=10000)
 
-            # Send a V3 image message while portraying NPC A (now with updated v2 avatar!)
+            # Send a V3 image message while portraying NPC A (now with updated avatar!)
             v3_sel = alice.get_by_test_id("composer-portrayal-select")
             v3_opt_a = v3_sel.locator("option", has_text="老酒保").first.get_attribute("value")
             v3_sel.select_option(v3_opt_a)
@@ -1177,7 +1170,7 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             alice.get_by_test_id("composer-send").click()
             v3_msg_el = alice.get_by_test_id("timeline-message").filter(has_text=v3_msg)
             expect(v3_msg_el.get_by_test_id("msg-attachment-item")).to_have_count(1, timeout=10000)
-            # Confirm old msg2 still has v1 avatar while new v3_msg has v2 avatar!
+            # Confirm old msg2 still has v1 avatar while new v3_msg has the new avatar!
             expect(alice.get_by_test_id("timeline-message").filter(has_text=msg2).get_by_test_id("msg-avatar").locator("img")).to_have_attribute("src", npc_a_av1_url)
             expect(v3_msg_el.get_by_test_id("msg-avatar").locator("img")).to_have_attribute("src", npc_a_av2_url)
 

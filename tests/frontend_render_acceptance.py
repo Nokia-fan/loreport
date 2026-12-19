@@ -435,37 +435,20 @@ def acceptance(base, browser):
     host.locator("[data-game]").get_by_role("button", name="优势 d20").click()
     expect(host.locator("[data-game] .game-list")).to_contain_text("D&D 优势检定")
 
-    # 8. Unified 3-way top-bar switcher (Classic -> V2 / V3) sets localStorage and preserves current room hash.
+    # 8. Unified top-bar switcher (Classic ↔ V3) sets localStorage and preserves current room hash.
     dnd_room_id = host.url.rsplit("/", 1)[-1]
     expect(host.locator(".room-header").get_by_test_id("ui-switcher")).to_be_visible()
     expect(host.get_by_test_id("ui-switch-classic")).to_have_attribute("aria-current", "page")
-    expect(host.get_by_test_id("ui-switch-v2")).to_be_visible()
+    expect(host.get_by_test_id("ui-switch-v2")).to_have_count(0)
     expect(host.get_by_test_id("ui-switch-v3")).to_be_visible()
 
-    v2_nav = []
     v3_nav = []
-
-    def intercept_v2(route):
-        v2_nav.append(route.request.url)
-        route.fulfill(status=200, content_type="text/html; charset=utf-8", body="<html><body>v2 stub</body></html>")
 
     def intercept_v3(route):
         v3_nav.append(route.request.url)
         route.fulfill(status=200, content_type="text/html; charset=utf-8", body="<html><body>v3 stub</body></html>")
 
-    host.route("**/v2/**", intercept_v2)
     host.route("**/v3/**", intercept_v3)
-    host.get_by_test_id("ui-switch-v2").click()
-    expect(host.locator("body")).to_contain_text("v2 stub")
-    assert v2_nav and "/v2/" in v2_nav[0], v2_nav
-    assert host.url.endswith(f"/v2/#room/{dnd_room_id}"), host.url
-    assert host.evaluate("() => localStorage.getItem('loreport_ui_version')") == "v2"
-
-    # Returning via ?ui=classic persists classic preference and stays on Classic.
-    host.goto(f"{base}?ui=classic#room/{dnd_room_id}")
-    expect(host.locator("[data-room-name]")).to_have_text("DND规则验收")
-    assert host.evaluate("() => localStorage.getItem('loreport_ui_version')") == "classic"
-
     host.get_by_test_id("ui-switch-v3").click()
     expect(host.locator("body")).to_contain_text("v3 stub")
     assert v3_nav and "/v3/" in v3_nav[0], v3_nav

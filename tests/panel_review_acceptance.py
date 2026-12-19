@@ -7,8 +7,7 @@ import unittest
 from PIL import Image
 from playwright.sync_api import expect, sync_playwright
 
-from browser_acceptance import local_server
-from v2_browser_acceptance import launch_browser
+from browser_acceptance import launch_browser, local_server
 
 
 class ReviewAcceptance(unittest.TestCase):
@@ -26,13 +25,13 @@ class ReviewAcceptance(unittest.TestCase):
         self.page = self.ctx.new_page()
         self.page.route("**/fixture", lambda route: route.fulfill(
             content_type="text/html",
-            body='<link rel="stylesheet" href="/v2/css/panels.css"><main style="width:500px"></main>',
+            body='<link rel="stylesheet" href="/v3/css/panels.css"><main style="width:500px"></main>',
         ))
         self.page.goto(self.base + "fixture")
 
     def mount_timeline(self):
         self.page.evaluate("""async () => {
-          const {createStageTimeline} = await import('/v2/js/timeline.js');
+          const {createStageTimeline} = await import('/v3/js/timeline.js');
           const me = {id:'host', name:'Host', kind:'human', role:'kp'};
           const peer = {id:'peer', name:'Peer', kind:'human', role:'pl'};
           window.view = {me, seats:[me,peer], kind:'campaign', settings:{listen:'intervene'},
@@ -63,8 +62,9 @@ class ReviewAcceptance(unittest.TestCase):
             "name": "logout-case", "password": "browser-fixture-password",
         })
         self.assertTrue(registered.ok)
-        self.page.goto(self.base + "v2/")
-        logout = self.page.get_by_test_id("lobby-logout")
+        self.page.goto(self.base + "v3/")
+        self.page.get_by_role("button", name="我的账号", exact=True).click()
+        logout = self.page.get_by_role("button", name="退出登录", exact=True)
         self.page.route("**/api/logout", lambda r: r.fulfill(
             status=503, content_type="application/json", body='{"error":"temporary failure"}',
         ), times=1)
@@ -72,9 +72,9 @@ class ReviewAcceptance(unittest.TestCase):
         expect(self.page.locator(".toast.error")).to_be_visible(timeout=2000)
         expect(logout).to_be_enabled()
         logout.click()
-        expect(self.page.get_by_test_id("auth-submit")).to_be_visible()
+        expect(self.page.get_by_role("button", name="登录 / 注册")).to_be_visible()
         self.page.reload()
-        expect(self.page.get_by_test_id("auth-submit")).to_be_visible()
+        expect(self.page.get_by_role("button", name="登录 / 注册")).to_be_visible()
         self.assertIsNone(self.ctx.request.get(self.base + "api/me").json()["user"])
 
     def test_inactive_private_draft_is_forgotten_when_access_is_lost(self):
@@ -103,20 +103,6 @@ class ReviewAcceptance(unittest.TestCase):
         self.page.evaluate("stage.setChannel('ic')")
         expect(composer).to_have_value("")
 
-    def test_late_idle_reply_preserves_new_typing(self):
-        self.page.evaluate("""async () => {
-          const {createIdleChatDock} = await import('/v2/js/idle-chat.js');
-          const dock = createIdleChatDock({act:() => new Promise(r=>{window.finish=r})});
-          document.querySelector('main').append(dock.el);
-          dock.update({kind:'campaign',seats:[],events:[]});
-        }""")
-        composer = self.page.get_by_test_id("idle-chat-input")
-        composer.fill("first")
-        self.page.get_by_test_id("idle-chat-send").click()
-        composer.fill("second")
-        self.page.evaluate("finish({})")
-        expect(composer).to_have_value("second")
-
     def mount_map(self):
         png = BytesIO()
         Image.new("RGB", (400, 400), "white").save(png, "PNG")
@@ -124,7 +110,7 @@ class ReviewAcceptance(unittest.TestCase):
             content_type="image/png", body=png.getvalue(),
         ))
         self.page.evaluate("""async () => {
-          const {createScenesPanel} = await import('/v2/js/scenes-panel.js');
+          const {createScenesPanel} = await import('/v3/js/scenes-panel.js');
           const me = {id:'p', role:'kp', kind:'human'};
           const tokens = [{id:'a',name:'A',x:200,y:300,seat:'p'}, {id:'b',name:'B',x:700,y:600,seat:'p'}];
           const map = {id:'m',name:'map',kind:'map',grid:'none',tokens,marks:[]};

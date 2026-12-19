@@ -1,10 +1,11 @@
-import { api } from "/v2/js/api.js";
-import { createUiSwitcher, handleUiQueryOverride, parseRoomIdFromLocation } from "/v2/js/contract.js";
-import { closeModal } from "/v2/js/dom.js";
+import { api } from "/v3/js/api.js";
+import { createUiSwitcher } from "/v3/js/contract.js";
+import { handleUiQueryOverride, parseRoomIdFromLocation } from "/ui-versions.js";
+import { closeModal } from "/v3/js/dom.js";
 import { guardVaultHashNavigation } from "/character-vault-ui.js";
 import { mediaClient, sanitizeMediaUrl } from "/media-shared.js";
 import { closeAllMediaDialogs, createAvatarNode, openAvatarDialog, updateAvatarNode } from "/media-ui.js";
-import { el, glyph, action, field, sheet, handleForm, toast } from "./ui.js";
+import { brand, el, glyph, action, field, sheet, handleForm, toast } from "./ui.js";
 import { playCase } from "./case.js";
 import { welcome } from "./welcome.js";
 
@@ -13,15 +14,6 @@ const bar = document.querySelector("#bar");
 const accounts = "BroadcastChannel" in window ? new BroadcastChannel("loreport-account") : null;
 let cleanup = null;
 let navigation = 0;
-
-function brand() {
-  return el(
-    "a",
-    { class: "trademark", href: "#", "aria-label": "幕间首页" },
-    el("img", { src: "./media/token.svg", alt: "", width: 43, height: 43 }),
-    el("span", { class: "wordmark" }, "幕间", el("small", { lang: "en" }, "Loreport")),
-  );
-}
 
 function signIn(settings, current, next = "") {
   const { dialog, heading, area } = sheet("登录幕间", "account-sheet");
@@ -249,7 +241,7 @@ function profile(user, { accountBtn, current } = {}) {
     el("div", { class: "profile-head" }, avatarNode, el("p", { class: "profile-name" }, user.name)),
     el("div", { class: "profile-avatar-actions" }, changeBtn, resetBtn),
   );
-  if (user.isAdmin) area.append(el("a", { class: "text-link", href: "/admin" }, "站点管理", glyph("go")));
+  if (user.isAdmin) area.append(el("a", { class: "text-link", href: "/admin?ui=v3" }, "站点管理", glyph("go")));
   area.append(action("退出登录", logOut, "outline", "enter"));
   dialog.showModal();
 }

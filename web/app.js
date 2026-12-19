@@ -1,3 +1,4 @@
+import { UI_VERSIONS, adminUiVersion, buildUiUrl, handleUiQueryOverride, setUiVersionPref } from "./ui-versions.js";
 import { mergeEvents } from "./lobby-events.js";
 import { mountLobbyAgents, withPairDeadline } from "./agents.js";
 import { guardVaultHashNavigation, mountPersonalCards } from "./character-vault-ui.js";
@@ -29,7 +30,6 @@ let adminView;
 let adminEpoch = 0;
 let adminPending = false;
 
-const UI_VERSION_KEY = "loreport_ui_version";
 const RULESET_META = {
   coc: {
     short: "CoC",
@@ -54,51 +54,17 @@ const RULESET_META = {
   },
 };
 
-function readUiPref() {
-  try {
-    const value = String(localStorage.getItem(UI_VERSION_KEY) || "")
-      .trim()
-      .toLowerCase();
-    return value === "classic" || value === "v2" || value === "v3"
-      ? value
-      : null;
-  } catch {
-    return null;
-  }
-}
-
-function writeUiPref(version) {
-  const normalized =
-    version === "v2" || version === "v3" ? version : "classic";
-  try {
-    localStorage.setItem(UI_VERSION_KEY, normalized);
-  } catch {
-    /* Storage may be unavailable in restricted contexts. */
-  }
-}
-
-function buildUiUrl(target, roomId = null) {
-  const hash = roomId
-    ? `#room/${encodeURIComponent(roomId)}`
-    : location.hash || "";
-  if (target === "v2") return `/v2/${hash}`;
-  if (target === "v3") return `/v3/${hash}`;
-  return `/?ui=classic${hash}`;
-}
-
 function switchUi(target, roomId = null) {
-  const normalized = target === "v2" || target === "v3" ? target : "classic";
-  writeUiPref(normalized);
-  if (normalized === "classic") return;
-  location.assign(buildUiUrl(normalized, roomId));
-}
-
-function switchToV2(roomId = null) {
-  switchUi("v2", roomId);
+  setUiVersionPref(target);
+  if (target === "v3") location.assign(buildUiUrl(target, roomId));
 }
 
 function renderUiSwitcherHtml() {
-  return `<nav class="ui-switcher" aria-label="界面切换" data-testid="ui-switcher"><a class="ui-switcher-item active" href="${escapeHTML(buildUiUrl("classic"))}" data-ui-version="classic" data-testid="ui-switch-classic" aria-current="page" title="经典界面">经典版</a><a class="ui-switcher-item" href="${escapeHTML(buildUiUrl("v2"))}" data-ui-version="v2" data-testid="ui-switch-v2" title="Studio V2 工坊">V2</a><a class="ui-switcher-item" href="${escapeHTML(buildUiUrl("v3"))}" data-ui-version="v3" data-testid="ui-switch-v3" title="幕间跑团桌 V3">V3</a></nav>`;
+  const links = UI_VERSIONS.map(({ id, label, testId, title }) => {
+    const active = id === "classic";
+    return `<a class="ui-switcher-item${active ? " active" : ""}" href="${escapeHTML(buildUiUrl(id))}" data-ui-version="${id}" data-testid="${testId}" ${active ? 'aria-current="page"' : ""} title="${title}">${label}</a>`;
+  });
+  return `<nav class="ui-switcher" aria-label="界面切换" data-testid="ui-switcher">${links.join("")}</nav>`;
 }
 
 function bindUiSwitcher(rootEl) {
@@ -118,34 +84,6 @@ function bindUiSwitcher(rootEl) {
       switchUi(link.dataset.uiVersion);
     });
   });
-}
-
-function checkUiRedirect() {
-  if (adminPath) return false;
-  const params = new URLSearchParams(location.search);
-  const override = String(params.get("ui") || "").trim().toLowerCase();
-  if (override === "classic") {
-    writeUiPref("classic");
-    params.delete("ui");
-    const nextSearch = params.toString();
-    history.replaceState(
-      null,
-      "",
-      `${location.pathname}${nextSearch ? `?${nextSearch}` : ""}${location.hash}`,
-    );
-    return false;
-  }
-  if (override === "v2" || override === "v3") {
-    writeUiPref(override);
-    location.replace(buildUiUrl(override));
-    return true;
-  }
-  const pref = readUiPref();
-  if (pref === "v2" || pref === "v3") {
-    location.replace(buildUiUrl(pref));
-    return true;
-  }
-  return false;
 }
 
 function inferRuleset(ruleValue) {
@@ -447,7 +385,7 @@ function renderLobby() {
   const name = escapeHTML(session.settings.siteName);
   const adminLink =
     session.user.isAdmin === true
-      ? '<a class="lobby-admin-link" href="/admin">站点管理 <span aria-hidden="true">↗</span></a>'
+      ? '<a class="lobby-admin-link" href="/admin?ui=classic">站点管理 <span aria-hidden="true">↗</span></a>'
       : "";
   app.innerHTML = `<div class="lobby-shell"><header class="lobby-header"><a class="lobby-wordmark" href="#" aria-label="站点首页">${brandMark}<span class="lobby-site-name">${name} <small>BYOH</small></span></a><div class="header-account"><button type="button" id="account-avatar-btn" class="account-name account-avatar-trigger" data-testid="lobby-my-avatar" title="点击修改我的头像"><span data-header-avatar-slot></span><span class="account-name-text">${escapeHTML(session.user.name)}</span></button>${renderUiSwitcherHtml()}${adminLink}<button id="logout" class="text-button">退出登录</button></div></header>
     <main class="lobby-main"><section class="lobby-intro"><div><p class="section-note">你的故事，从这里继续</p><h1>欢迎回来，${escapeHTML(session.user.name)}。</h1><p>召集同伴，打开一张桌子。接下来的故事，由你们来写。</p><div class="lobby-intro-actions"><button id="lounge" class="lounge-entry" type="button">去团友闲聊 <span aria-hidden="true">↗</span></button><a id="cards-entry" class="lounge-entry vault-entry" href="#cards" data-testid="lobby-cards-entry">我的角色卡 <span aria-hidden="true">↓</span></a><button id="edit-avatar-btn" class="lounge-entry avatar-entry" type="button" data-testid="lobby-edit-avatar"><span data-intro-avatar-slot></span><span>更换头像</span></button></div></div><div class="intro-stamp" aria-hidden="true"><div class="intro-stamp-mark">✳</div><span>${name}</span><small>STORIES BEGIN HERE<br>HUMAN + AI TABLETOP</small></div></section>
@@ -763,7 +701,6 @@ async function enterRoom(id) {
         location.hash = "";
       },
       switchUi: (target) => switchUi(target, id),
-      switchToV2: () => switchUi("v2", id),
       assetUrl: (path) => path,
     });
     // The cache belongs to this mount only. A full projection is authoritative,
@@ -894,19 +831,23 @@ function hideAdmin() {
   app.innerHTML = adminLoading;
 }
 
-let adminStyles;
-function loadAdminStyles() {
-  if (!adminStyles) {
-    adminStyles = new Promise((resolve, reject) => {
-      const link = document.createElement("link");
-      link.rel = "stylesheet";
-      link.href = "/admin.css";
+const adminStyles = new Map();
+function loadAdminStyles(path) {
+  if (!adminStyles.has(path)) {
+    const link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.href = path;
+    adminStyles.set(path, new Promise((resolve, reject) => {
       link.onload = resolve;
-      link.onerror = () => reject(new Error("后台样式载入失败。"));
-      document.head.append(link);
-    });
+      link.onerror = () => {
+        adminStyles.delete(path);
+        link.remove();
+        reject(new Error("后台样式载入失败。"));
+      };
+    }));
+    document.head.append(link);
   }
-  return adminStyles;
+  return adminStyles.get(path);
 }
 
 async function openAdmin() {
@@ -921,12 +862,19 @@ async function openAdmin() {
       location.replace("/");
       return;
     }
-    const [module] = await Promise.all([
+    const useV3 = adminUiVersion() === "v3";
+    const [module, v3] = await Promise.all([
       import("/admin.js"),
-      loadAdminStyles(),
+      useV3 ? import("/v3/ui.js") : null,
+      loadAdminStyles("/admin.css"),
+      useV3 && loadAdminStyles("/admin-v3.css"),
     ]);
     if (epoch !== adminEpoch) return;
+    if (useV3) document.documentElement.dataset.theme = "light";
+    else delete document.documentElement.dataset.theme;
+    document.querySelector('meta[name="theme-color"]').content = useV3 ? "#123c36" : "#181715";
     adminView = module.mountAdmin(app, {
+      v3,
       api,
       requestId: actionId,
       user: session.user,
@@ -1007,7 +955,7 @@ if (adminPath) {
     if (event.persisted) void route();
   });
 }
-if (!checkUiRedirect()) {
+if (adminPath || !handleUiQueryOverride("classic")) {
   try {
     if (!adminPath) await refreshSession();
     await route();

@@ -12,6 +12,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from server import make_server
 
 
+def launch_browser(p):
+    try:
+        return p.chromium.launch(headless=True)
+    except Exception:
+        return p.chromium.launch(channel="chrome", headless=True)
+
+
 @contextmanager
 def local_server():
     with TemporaryDirectory(prefix="byoh-browser-") as temporary:
@@ -111,7 +118,7 @@ def acceptance(base, browser, screenshots=None):
     expect(player.get_by_role("tab", name="登录")).to_be_visible()
     expect(player.locator(".auth-topbar").get_by_test_id("ui-switcher")).to_be_visible()
     expect(player.get_by_test_id("ui-switch-classic")).to_have_attribute("aria-current", "page")
-    expect(player.get_by_test_id("ui-switch-v2")).to_be_visible()
+    expect(player.get_by_test_id("ui-switch-v2")).to_have_count(0)
     expect(player.get_by_test_id("ui-switch-v3")).to_be_visible()
     expect(player.locator(".auth-bottom")).to_have_count(0)
     expect(player.locator("a[href^='/v3']:not([data-testid='ui-switch-v3'])")).to_have_count(0)
@@ -125,7 +132,7 @@ def acceptance(base, browser, screenshots=None):
     player.set_viewport_size({"width": 1440, "height": 950})
     expect(host.locator(".lobby-header").get_by_test_id("ui-switcher")).to_be_visible()
     expect(host.get_by_test_id("ui-switch-classic")).to_have_attribute("aria-current", "page")
-    expect(host.get_by_test_id("ui-switch-v2")).to_be_visible()
+    expect(host.get_by_test_id("ui-switch-v2")).to_have_count(0)
     expect(host.get_by_test_id("ui-switch-v3")).to_be_visible()
     expect(host.locator(".lobby-footer a[href^='/v3']")).to_have_count(0)
     host.get_by_label("房间名称").fill("雾港调查")
@@ -135,7 +142,7 @@ def acceptance(base, browser, screenshots=None):
     expect(host.locator("[data-room-ruleset]")).to_have_attribute("data-ruleset", "coc")
     expect(host.locator(".room-header").get_by_test_id("ui-switcher")).to_be_visible()
     expect(host.get_by_test_id("ui-switch-classic")).to_have_attribute("aria-current", "page")
-    expect(host.get_by_test_id("ui-switch-v2")).to_be_visible()
+    expect(host.get_by_test_id("ui-switch-v2")).to_have_count(0)
     expect(host.get_by_test_id("ui-switch-v3")).to_be_visible()
     # CoC ruleset strictly filters out D&D-only controls.
     expect(host.locator("[data-game] [data-ruleset-only='coc']")).to_be_visible()
@@ -229,7 +236,7 @@ def acceptance(base, browser, screenshots=None):
 
     host.locator("[data-members]").get_by_role("button", name="示例调查员").click()
     host.get_by_label("跑团职能").select_option("assistant")
-    host.get_by_label("聊天", exact=True).check()
+    host.get_by_label("聊天管理", exact=True).check()
     host.get_by_role("button", name="保存席位").click()
     expect(
         player.locator("[data-members]").get_by_role("button", name="示例调查员")

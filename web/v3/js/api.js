@@ -1,5 +1,5 @@
 /**
- * Loreport V2 — HTTP API Client, Idempotent Action Dispatch & Long-Poll Engine
+ * Loreport V3 — HTTP API Client, Idempotent Action Dispatch & Long-Poll Engine
  */
 
 import { uid } from "./dom.js";

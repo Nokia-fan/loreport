@@ -1,7 +1,7 @@
 /**
  * Loreport Shared Media Layer — Safe DOM UI Components
  *
- * Shared across Classic (/), Studio V2 (/v2/), Desk V3 (/v3/), and My AI (/agents.js).
+ * Shared across Classic (/), Desk V3 (/v3/), and My AI (/agents.js).
  * All user-controlled strings are set exclusively via textContent / DOM properties.
  */
 
@@ -71,7 +71,6 @@ function dom(tag, props = null, ...children) {
 export function detectUiVariant() {
   if (typeof document === "undefined") return "classic";
   if (document.body?.id === "desk") return "v3";
-  if (document.documentElement?.hasAttribute("data-theme")) return "v2";
   return "classic";
 }
 

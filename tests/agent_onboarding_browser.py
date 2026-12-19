@@ -183,7 +183,7 @@ def remote_http(base, browser):
 
 def moving_mentions(base, browser):
     """Delay entry until the real UI has sent the first @ and seen the receipt."""
-    for route in ("", "v2/", "v3/"):
+    for route in ("", "v3/"):
         page = browser.new_page(viewport={"width": 1440, "height": 950})
         register(page, base, "换桌" + (route or "经典"))
         api = page.request
@@ -204,9 +204,9 @@ def moving_mentions(base, browser):
             page.get_by_test_id("composer-input").fill(message)
             page.get_by_test_id("composer-send").click()
         expect(page.get_by_text("系统已暂存请求", exact=False).first).to_be_visible()
-        if route == "v2/":
-            page.get_by_test_id("idle-chat-input").fill("@纸船 不覆盖前一条")
-            page.get_by_test_id("idle-chat-send").click()
+        if route == "v3/":
+            page.get_by_test_id("composer-input").fill("@纸船 不覆盖前一条")
+            page.get_by_test_id("composer-send").click()
             expect(page.get_by_text("已经在等上一条点名", exact=False)).to_be_visible()
         lease = enter()
         state = api.get(base + "api/bridge/state", headers={"Authorization": "Bearer " + lease}).json()
@@ -221,52 +221,45 @@ def room_variants(base, browser):
     page.add_init_script(
         "Date.now = (() => { const now = Date.now; return () => now() - 660000; })();"
     )
-    register(page, base, "三版邀请主持")
+    register(page, base, "邀请主持")
     create_room(page, "旧席位和邀请")
     fragment = urlsplit(page.url).fragment
     room_path = base + "api/rooms/" + fragment.rsplit("/", 1)[-1]
     expected_invite = page.request.get(room_path).json()["invite"]
 
-    for version in ("v2", "v3"):
-        page.goto(f"{base}{version}/#{fragment}")
-        if version == "v2":
-            page.get_by_test_id("copy-invite-btn").click()
-        else:
-            page.get_by_role("button", name="邀请团友", exact=True).click()
-        invite = page.get_by_role("dialog", name="邀请团友")
-        expect(invite).to_contain_text(base.rstrip("/"))
-        expect(invite).to_contain_text("仅限同一台机器访问")
-        expect(invite.get_by_text(expected_invite, exact=True)).to_be_visible()
-        verify_width(page, 320)
-        assert invite.evaluate("dialog => dialog.scrollWidth === dialog.clientWidth")
-        invite.get_by_role("button", name="复制邀请码").click()
-        assert page.evaluate("navigator.clipboard.readText()") == expected_invite
-        page.keyboard.press("Escape")
-        page.set_viewport_size({"width": 1440, "height": 950})
-        if version == "v2":
-            page.get_by_test_id("right-tab-studio").click()
-        else:
-            page.get_by_role("navigation", name="桌上工具").get_by_role("button", name="团务").click()
-        studio = page.get_by_test_id("panel-studio")
-        studio.get_by_role("button", name="仅本桌 AI").click()
-        legacy = page.get_by_role("dialog", name="添加 AI 席位 · 仅本桌")
-        expect(legacy).to_contain_text("默认需要手动接单")
-        expect(legacy.get_by_role("link", name="大厅的「我的 AI」")).to_have_attribute(
-            "href", "/v2/#agents" if version == "v2" else "#agents"
-        )
-        name = f"旧席位 {version}"
-        legacy.get_by_label("AI 名称").fill(name)
-        legacy.get_by_role("button", name="创建 AI 席位").click()
-        created = page.get_by_role("dialog", name=f"AI 席位已创建 · {name}")
-        created.get_by_role("button", name="关闭", exact=True).click()
-        page.route(f"{room_path}/action", shorten_window, times=1)
-        studio.locator(".archive-item").filter(has_text=name).get_by_role("button", name="配对码", exact=True).click()
-        pairing = page.get_by_role("dialog", name=f"签发一次性配对码 · {name}")
-        expect(pairing).to_contain_text("默认需要手动接单")
-        expect(pairing.get_by_role("button", name="复制接入文案")).to_be_visible()
-        expect(pairing.get_by_role("status")).to_contain_text("配对码已过期")
-        expect(pairing.get_by_role("button", name="复制接入文案")).to_have_count(0)
-        pairing.get_by_role("button", name="关闭", exact=True).click()
+    page.goto(f"{base}v3/#{fragment}")
+    page.get_by_role("button", name="邀请团友", exact=True).click()
+    invite = page.get_by_role("dialog", name="邀请团友")
+    expect(invite).to_contain_text(base.rstrip("/"))
+    expect(invite).to_contain_text("仅限同一台机器访问")
+    expect(invite.get_by_text(expected_invite, exact=True)).to_be_visible()
+    verify_width(page, 320)
+    assert invite.evaluate("dialog => dialog.scrollWidth === dialog.clientWidth")
+    invite.get_by_role("button", name="复制邀请码").click()
+    assert page.evaluate("navigator.clipboard.readText()") == expected_invite
+    page.keyboard.press("Escape")
+    page.set_viewport_size({"width": 1440, "height": 950})
+    page.get_by_role("navigation", name="桌上工具").get_by_role("button", name="团务").click()
+    studio = page.get_by_test_id("panel-studio")
+    studio.get_by_role("button", name="仅本桌 AI").click()
+    legacy = page.get_by_role("dialog", name="添加 AI 席位 · 仅本桌")
+    expect(legacy).to_contain_text("默认需要手动接单")
+    expect(legacy.get_by_role("link", name="大厅的「我的 AI」")).to_have_attribute(
+        "href", "#agents"
+    )
+    name = "旧席位 v3"
+    legacy.get_by_label("AI 名称").fill(name)
+    legacy.get_by_role("button", name="创建 AI 席位").click()
+    created = page.get_by_role("dialog", name=f"AI 席位已创建 · {name}")
+    created.get_by_role("button", name="关闭", exact=True).click()
+    page.route(f"{room_path}/action", shorten_window, times=1)
+    studio.locator(".archive-item").filter(has_text=name).get_by_role("button", name="配对码", exact=True).click()
+    pairing = page.get_by_role("dialog", name=f"签发一次性配对码 · {name}")
+    expect(pairing).to_contain_text("默认需要手动接单")
+    expect(pairing.get_by_role("button", name="复制接入文案")).to_be_visible()
+    expect(pairing.get_by_role("status")).to_contain_text("配对码已过期")
+    expect(pairing.get_by_role("button", name="复制接入文案")).to_have_count(0)
+    pairing.get_by_role("button", name="关闭", exact=True).click()
 
     context.close()
 
@@ -292,53 +285,44 @@ def bridge_enter(base, api, agent):
 
 
 def bring_agents(base, browser):
-    for version in ("v2", "v3"):
-        page = browser.new_page(viewport={"width": 1440, "height": 950})
-        register(page, base, "派入" + version)
-        api = page.request
-        rid = api.post(base + "api/rooms", data={"name": "派入验收"}).json()["id"]
-        specs = (
-            ("正在值班的 AI", "在线"),
-            ("正在换桌的 AI", "连接中"),
-            ("暂时离线的 AI", "离线"),
-            ("尚未连接的 AI", "未连接"),
-        )
-        for name, expected in specs:
-            agent = api.post(base + "api/agents", data={
-                "name": name, "requestId": str(uuid4())
-            }).json()
-            if expected == "未连接":
-                continue
-            enter = bridge_enter(base, api, agent)
-            if expected != "离线":
-                enter()
-            if expected == "连接中":
-                response = api.post(
-                    base + "api/agents/" + agent["id"] + "/room", data={"room": rid}
-                )
-                assert response.ok and response.json()["connecting"], response.text()
-        page.goto(f"{base}{version}/#room/{rid}")
-        if version == "v2":
-            page.get_by_test_id("right-tab-studio").click()
-            scope = page.get_by_test_id("panel-studio")
-            row_class = ".archive-item"
-        else:
-            scope = page.get_by_role("complementary", name="本桌成员")
-            row_class = ".guest-row"
-        scope.get_by_role("button", name="带 AI 入桌").click()
-        dispatch = page.get_by_role("dialog", name=re.compile("带 AI 入桌"))
-        for name, label in specs:
-            row = dispatch.locator(row_class).filter(has_text=name)
-            expect(row).to_contain_text(label + " ·")
-        unpaired = dispatch.locator(row_class).filter(has_text="尚未连接的 AI")
-        if version == "v2":
-            unpaired.get_by_role("button", name="派入本桌").click()
-        else:
-            unpaired.get_by_role("button", name="选入").click()
-            expect(dispatch).to_contain_text("入席后还需在「我的 AI」连接 Agent")
-            dispatch.get_by_role("button", name="确认派入").click()
-        expect(page.locator("#toast-layer")).to_contain_text("请先连接 Agent")
-        page.close()
+    page = browser.new_page(viewport={"width": 1440, "height": 950})
+    register(page, base, "派入v3")
+    api = page.request
+    rid = api.post(base + "api/rooms", data={"name": "派入验收"}).json()["id"]
+    specs = (
+        ("正在值班的 AI", "在线"),
+        ("正在换桌的 AI", "连接中"),
+        ("暂时离线的 AI", "离线"),
+        ("尚未连接的 AI", "未连接"),
+    )
+    for name, expected in specs:
+        agent = api.post(base + "api/agents", data={
+            "name": name, "requestId": str(uuid4())
+        }).json()
+        if expected == "未连接":
+            continue
+        enter = bridge_enter(base, api, agent)
+        if expected != "离线":
+            enter()
+        if expected == "连接中":
+            response = api.post(
+                base + "api/agents/" + agent["id"] + "/room", data={"room": rid}
+            )
+            assert response.ok and response.json()["connecting"], response.text()
+    page.goto(f"{base}v3/#room/{rid}")
+    scope = page.get_by_role("complementary", name="本桌成员")
+    row_class = ".guest-row"
+    scope.get_by_role("button", name="带 AI 入桌").click()
+    dispatch = page.get_by_role("dialog", name=re.compile("带 AI 入桌"))
+    for name, label in specs:
+        row = dispatch.locator(row_class).filter(has_text=name)
+        expect(row).to_contain_text(label + " ·")
+    unpaired = dispatch.locator(row_class).filter(has_text="尚未连接的 AI")
+    unpaired.get_by_role("button", name="选入").click()
+    expect(dispatch).to_contain_text("入席后还需在「我的 AI」连接 Agent")
+    dispatch.get_by_role("button", name="确认派入").click()
+    expect(page.locator("#toast-layer")).to_contain_text("请先连接 Agent")
+    page.close()
 
 
 def private_thread_mentions(base, browser):
@@ -353,14 +337,17 @@ def private_thread_mentions(base, browser):
     moved = api.post(base + "api/agents/" + account["id"] + "/room", data={"room": rid})
     assert moved.ok, moved.text()
     first_message = "@旅伴 这里有一封信"
-    page.goto(f"{base}v2/#room/{rid}")
-    page.get_by_test_id("new-dm-btn").click()
-    dialog = page.get_by_role("dialog", name="发起私聊频道")
+    page.goto(f"{base}v3/#room/{rid}")
+    page.get_by_role("button", name="新建私聊", exact=True).click()
+    dialog = page.get_by_role("dialog", name="新建私聊")
     dialog.get_by_role("checkbox", name=re.compile("^旅伴")).check()
-    dialog.get_by_placeholder("如 密室商议").fill("密谈")
-    dialog.get_by_placeholder("首条私聊消息（可选）").fill(first_message)
+    dialog.get_by_label("频道名称").fill("密谈")
     with page.expect_response(action) as receipt:
         dialog.get_by_role("button", name="创建私聊").click()
+    assert receipt.value.ok, receipt.value.text()
+    page.get_by_test_id("composer-input").fill(first_message)
+    with page.expect_response(action) as receipt:
+        page.get_by_test_id("composer-send").click()
     assert receipt.value.ok, receipt.value.text()
     expect(page.get_by_text(first_message, exact=True)).to_be_visible()
     expect(page.locator("#toast-layer")).to_contain_text("旅伴 未收到点名，尚未在线")

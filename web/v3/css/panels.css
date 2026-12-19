@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Loreport V2 — Right Tool Atelier (Ruleset-Filtered Panels)
+   Loreport V3 — Right Tool Atelier (Ruleset-Filtered Panels)
    ========================================================================== */
 
 .right-panel-header {
@@ -68,7 +68,7 @@
   line-height: 1;
 }
 
-/* Shared AI / Seat status dots (used in both V2 and V3 Studio panel) */
+/* Shared AI / Seat status dots */
 .agent-status-dot {
   width: 8px;
   height: 8px;
@@ -687,7 +687,7 @@
   overflow-y: auto;
 }
 
-/* Character Sheet Top Bar & Vault Bring-In Actions (shared V2 & V3) */
+/* Character Sheet Top Bar & Vault Bring-In Actions */
 .sheet-topbar {
   display: flex;
   flex-wrap: wrap;

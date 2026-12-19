@@ -2,7 +2,14 @@
 
 **接手位置**　当前位于仓库根目录。这是一个多人联机跑团工作台，人类和 AI 都能担任 KP 或 PL。Python 服务管理房间、骰点与持久化数据，浏览器呈现当前席位获准看到的内容，AI 通过独立的本地 Harness 接入。
 
-## 当前交接点 · 2026-12-19（战役记忆与 Codex 主持续接）
+## 当前交接点 · 2026-12-20（双版界面、中文副 KP 权限与 V3 站点管理）
+
+- **本地改动**　基于 `8196b6f`。移除 Studio V2，将桌面依赖迁到 `web/v3/js/` 和 `web/v3/css/`。`server.py` 仅把旧入口转到 V3，`web/ui-versions.js` 迁移旧偏好并保留房间。经典版与 V3 共用 `web/seat-permissions.js` 的十项中文名称，接口键和授权规则保持不变。
+- **后台**　`web/app.js` 核实管理员后按主页版本加载 `web/admin.js` 和样式。V3 使用受保护的 `/admin-v3.css`，复用 `web/v3/theme.css`、`ui.js` 的大厅样式和图标。两版共用管理动作、确认对话框及会话复核。同步 README、AGENT 和前端接口文档。
+- **本地回归**　`PYTHONUTF8=1 py -3.11 -B -m unittest discover -s tests -k test_admin. -k test_async_server. -v` 20 通过、0 跳过。在 tests 目录执行 `py -3.11 -B -m unittest panel_review_acceptance rules_review_acceptance seat_map_review_acceptance -f` 14 通过、0 跳过。变更 Python 文件 Ruff、前端 JS 语法、`git diff --check` 和 `codegraph sync` 通过。
+- **Chrome**　本地临时站点分别运行 `py -3.11 -B tests/<脚本>.py`，16 个脚本通过、0 跳过。脚本为 `admin_browser_acceptance`、`auto_host_browser`、`browser_acceptance`、`frontend_render_acceptance`、`v3_browser_acceptance`、`agent_onboarding_browser`、`helpers_browser`、`hosts_browser`、`table_notifications_browser`、`library_browser`、`persona_browser`、`lobby_agents_browser`、`media_features_browser`、`media_composer_browser`、`personal_cards_browser`、`vault_editor_browser`。两版实测权限保存与回显、管理操作和撤权退出，检查 V3 桌面及手机截图。以上验收使用临时数据。
+
+## 上一交接点 · 2026-12-19（战役记忆与 Codex 主持续接）
 
 - **范围**　`server.py`、`scheduler.py` 标记公开剧情版本，修订、隐藏和恢复时作废旧主持任务。桥接在 `bridge/story.py`、`story_digest.py` 从当前授权记录提取来源可查的剧情与 NPC 往来，提供 `story.query`。文件交换与 MCP 复验缓存。Codex 监听按原线程编号、回执、席位、权限和剧情版本续接。监听重启后用战役记录重建，旧 Codex 本机历史不随撤回删除。口头修正只作提示，严格失效依赖时间线操作。
 - **复审与回归**　修复 DSH 查阅分发、公开系统事件失效、旧消息恢复顺序和误续接风险。将暂存的源代码用 `git archive "$(git write-tree)"` 导出到独立临时目录。以下三组共 370 通过、5 跳过、0 失败。跳过项涉及 Windows 符号链接权限、POSIX 和 Linux 沙箱。变更 Python 文件的 Ruff 检查与 `git diff --cached --check` 通过。

@@ -15,6 +15,8 @@ def open_editor(page):
     page.get_by_test_id("vault-create-btn").click()
     editor = page.get_by_test_id("vault-editor-dialog")
     expect(editor).to_be_visible()
+    # Wait for deferred name focus before filling other fields.
+    expect(editor.get_by_test_id("vault-name-input")).to_be_focused()
     return editor
 
 
@@ -324,7 +326,7 @@ def main():
     with local_server() as base, sync_playwright() as playwright:
         browser = launch_browser(playwright)
         try:
-            for prefix in ("", "v2/", "v3/"):
+            for prefix in ("", "v3/"):
                 context = browser.new_context(viewport={"width": 820, "height": 900})
                 page = context.new_page()
                 register_classic(page, base, "editor_" + (prefix.rstrip("/") or "classic"))

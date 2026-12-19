@@ -1,12 +1,11 @@
-"""Exercise real Classic and V2 rolls and the projected V2 HP gauge."""
+"""Exercise real Classic and V3 rolls and the projected V3 HP gauge."""
 
 import unittest
 from unittest.mock import patch
 
 from playwright.sync_api import expect, sync_playwright
 
-from browser_acceptance import local_server, register
-from v2_browser_acceptance import launch_browser
+from browser_acceptance import launch_browser, local_server, register
 
 
 class RulesReview(unittest.TestCase):
@@ -27,13 +26,15 @@ class RulesReview(unittest.TestCase):
                     with page.expect_response(lambda r: r.url == room_url + "/action") as reply:
                         page.get_by_role("button", name="1d20 检定", exact=True).click()
                     self.assertEqual(reply.value.json()["total"], 15)
-                page.goto(base + "v2/" + room_hash)
+                page.goto(base + "v3/" + room_hash)
                 page.get_by_label("额外调整值（可与属性叠加）").fill("5")
-                with self.subTest(ui="v2"), patch("game.secrets.randbelow", return_value=9):
+                with self.subTest(ui="v3"), patch("game.secrets.randbelow", return_value=9):
                     with page.expect_response(lambda r: r.url == room_url + "/action") as reply:
                         page.get_by_test_id("dice-roll-submit").click()
                     self.assertEqual(reply.value.json()["total"], 15)
-                page.get_by_test_id("right-tab-sheet").click()
+                page.get_by_role("navigation", name="桌上工具").get_by_role(
+                    "button", name="角色", exact=True
+                ).click()
                 page.get_by_test_id("sheet-create-self").click()
                 page.get_by_role("button", name="确认创建").click()
                 page.get_by_role("button", name=".st 录入").click()

@@ -375,7 +375,7 @@ if __name__ == "__main__":
         )
         try:
             exercise_lobby(base, browser)
-            for version in ("", "v2/", "v3/"):
+            for version in ("", "v3/"):
                 exercise_remote_http(base, browser, version)
         finally:
             browser.close()

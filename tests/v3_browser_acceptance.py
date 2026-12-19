@@ -9,9 +9,8 @@ from uuid import uuid4
 
 from playwright.sync_api import expect, sync_playwright
 
-from browser_acceptance import local_server
+from browser_acceptance import launch_browser, local_server
 from lobby_agents_browser import read_code
-from v2_browser_acceptance import launch_browser
 
 
 def button(scope, label):
@@ -299,7 +298,7 @@ def room_channels(page, phone):
 
 
 def switching(page, base, room_hash, title):
-    for version, label in (("v2", "/v2/"), ("classic", "/"), ("v3", "/v3/")):
+    for version, label in (("classic", "/"), ("v3", "/v3/")):
         link = page.get_by_test_id("ui-switch-" + version)
         assert link.get_attribute("href").endswith(room_hash)
         link.click()
@@ -315,10 +314,18 @@ def switching(page, base, room_hash, title):
         assert page.evaluate("localStorage.getItem('loreport_ui_version')") == version
         if version == "classic":
             expect(page.locator("[data-room-name]")).to_have_text(title)
-        elif version == "v2":
-            expect(page.get_by_test_id("room-shell")).to_be_visible()
         else:
             expect(page.get_by_role("heading", name=title)).to_be_visible()
+    page.evaluate("localStorage.setItem('loreport_ui_version', 'v2')")
+    for path in ("", "?ui=v2", "v2/", "v2/index.html?room=" + room_hash.split("/")[-1]):
+        if path:
+            page.evaluate("localStorage.setItem('loreport_ui_version', 'classic')")
+        page.goto(base + path + ("" if "room=" in path else room_hash))
+        expect(page.get_by_role("heading", name=title)).to_be_visible()
+        assert page.evaluate("location.pathname") == "/v3/"
+        assert page.evaluate("location.hash") == room_hash
+        if not path or path.startswith("?"):
+            assert page.evaluate("localStorage.getItem('loreport_ui_version')") == "v3"
     page.goto(base + "v3/?ui=v3&room=" + room_hash.split("/")[-1])
     expect(page.get_by_role("heading", name=title)).to_be_visible()
     assert page.evaluate("location.hash") == room_hash
@@ -442,7 +449,7 @@ def acceptance(base, browser, screenshots=None):
                 "aria-current", "page"
             )
             expect(tab.get_by_test_id("ui-switch-classic")).to_be_visible()
-            expect(tab.get_by_test_id("ui-switch-v2")).to_be_visible()
+            expect(tab.get_by_test_id("ui-switch-v2")).to_have_count(0)
             capture(tab, "welcome" if tab is page else "welcome-mobile")
             for mode, filename in (
                 ("D&D", "dragon"),

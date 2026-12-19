@@ -21,9 +21,8 @@ import unittest
 from PIL import Image
 from playwright.sync_api import expect, sync_playwright
 
-from browser_acceptance import local_server
+from browser_acceptance import launch_browser, local_server
 from test_room import Player, uid
-from v2_browser_acceptance import launch_browser
 
 def png_bytes(width: int, height: int, color=(200, 60, 60)) -> bytes:
     """Real PNG bytes from Pillow; used as the served map bitmap."""
@@ -81,25 +80,19 @@ class SeatMapAcceptance(unittest.TestCase):
         self.page = self.ctx.new_page()
         self.base = self.enterContext(local_server()).rstrip("/")
 
-    def login(self, name="p2-kp"):
-        self.page.goto(self.base + "/v2/", wait_until="networkidle")
-        self.page.get_by_test_id("auth-tab-register").click()
-        self.page.get_by_test_id("auth-name").fill(name)
-        self.page.get_by_test_id("auth-password").fill("Pass123456!")
-        self.page.get_by_test_id("auth-submit").click()
-        self.page.get_by_test_id("lobby-username").wait_for(timeout=10000)
-
-    def mount_fixture(self, body_html: str = "", viewport: int = 500):
-        """Serve a blank page carrying the real V2 stylesheet."""
+    def mount_fixture(self, viewport: int = 500):
+        """Serve a blank page carrying the real V3 stylesheet."""
         self.page.route(
             "**/fixture",
             lambda route: route.fulfill(
                 content_type="text/html",
                 body=(
-                    '<link rel="stylesheet" href="/v2/css/panels.css">'
-                    '<link rel="stylesheet" href="/v2/css/base.css">'
+                    '<link rel="stylesheet" href="/v3/css/tokens.css">'
+                    '<link rel="stylesheet" href="/v3/css/base.css">'
+                    '<link rel="stylesheet" href="/v3/css/panels.css">'
                     f'<main style="width:{viewport}px"></main>'
-                    f"{body_html}"
+                    '<div id="toast-layer" class="toast-layer" aria-live="polite"></div>'
+                    '<div id="modal-layer" class="modal-layer" hidden></div>'
                 ),
             ),
         )
@@ -107,10 +100,10 @@ class SeatMapAcceptance(unittest.TestCase):
 
     # ---- 1. seat.add retry ----------------------------------------------
     def test_add_ai_retry_after_lost_response_creates_one_seat(self):
-        self.login()
+        self.mount_fixture(viewport=1000)
         self.page.evaluate(
             """async () => {
-              const {createStudioPanel} = await import('/v2/js/studio-panel.js');
+              const {createStudioPanel} = await import('/v3/js/studio-panel.js');
               const me = {id:'s-me', name:'KP', role:'kp', kind:'human'};
               window.sent = [];
               window.calls = 0;
@@ -147,10 +140,10 @@ class SeatMapAcceptance(unittest.TestCase):
         self.assertEqual(sent[0]["data"], sent[1]["data"])
 
     def test_double_click_submits_once(self):
-        self.login()
+        self.mount_fixture(viewport=1000)
         self.page.evaluate(
             """async () => {
-              const {createStudioPanel} = await import('/v2/js/studio-panel.js');
+              const {createStudioPanel} = await import('/v3/js/studio-panel.js');
               const me = {id:'s-me', name:'KP', role:'kp', kind:'human'};
               window.sent = [];
               window.panel = createStudioPanel({roomId:'r1', user:{id:'u1'},
@@ -174,10 +167,10 @@ class SeatMapAcceptance(unittest.TestCase):
 
     # ---- 2. persona form -------------------------------------------------
     def test_add_ai_form_asks_public_identity_not_persona(self):
-        self.login()
+        self.mount_fixture(viewport=1000)
         self.page.evaluate(
             """async () => {
-              const {createStudioPanel} = await import('/v2/js/studio-panel.js');
+              const {createStudioPanel} = await import('/v3/js/studio-panel.js');
               const me = {id:'s-me', name:'KP', role:'kp', kind:'human'};
               window.sent = [];
               window.panel = createStudioPanel({roomId:'r1', user:{id:'u1'},
@@ -241,7 +234,7 @@ class SeatMapAcceptance(unittest.TestCase):
         )
         self.page.evaluate(
             """async ({tokens, marks, itemId}) => {
-              const {createScenesPanel} = await import('/v2/js/scenes-panel.js');
+              const {createScenesPanel} = await import('/v3/js/scenes-panel.js');
               const me = {id:'s-me', role:'kp', kind:'human'};
               const map = {id:itemId, name:'map', kind:'map', grid:'none',
                            has_image:true, tokens, marks};
@@ -388,10 +381,10 @@ class SeatMapAcceptance(unittest.TestCase):
 
     # ---- 4. follow room active scene ------------------------------------
     def test_follow_active_and_local_preview_with_resume(self):
-        self.login()
+        self.mount_fixture(viewport=1000)
         self.page.evaluate(
             """async () => {
-              const {createScenesPanel} = await import('/v2/js/scenes-panel.js');
+              const {createScenesPanel} = await import('/v3/js/scenes-panel.js');
               const me = {id:'s-me', role:'kp', kind:'human'};
               const mk = (id, name) => ({id, name, kind:'map', grid:'none',
                                          tokens:[], marks:[]});

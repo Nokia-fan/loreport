@@ -1,7 +1,8 @@
+import { ASSISTANT_PERMISSIONS } from "/seat-permissions.js";
 import { bindHostWake } from "/host-wake.js";
 import { createLibraryEntry } from "/library.js";
 /**
- * Loreport V2 — Studio Panel (Human & AI Seats, Modules/Templates,
+ * Loreport V3 — Studio Panel (Human & AI Seats, Modules/Templates,
  * Ruleset-Aware Room Settings with Dirty Protection, Audio Mixer & Local Volume,
  * Archive & Transcript Export)
  */
@@ -40,10 +41,6 @@ import {
   toast,
   uid,
 } from "./dom.js";
-
-const ASSISTANT_PERMS = [
-  "chat", "combat", "cards", "map", "scenes", "modules", "ledger", "secrets", "drafts", "npc",
-];
 
 /** Public body identifier length accepted by the server for `seat.add.persona`. */
 const BODY_IDENTITY_LIMIT = 120;
@@ -131,7 +128,7 @@ export function createStudioPanel({
   getActiveChannel,
   audioControl,
   onLeaveRoom,
-  variant = "v2",
+  variant = "v3",
   onAuthInvalid = null,
   onOpenBackdrop = null,
   onRefreshView = null,
@@ -431,10 +428,10 @@ export function createStudioPanel({
     const permGrid = el(
       "div",
       { style: { display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: "6px" } },
-      ASSISTANT_PERMS.map((p) => {
-        const cb = el("input", { type: "checkbox", checked: curPerms.has(p) || curPerms.has("*"), disabled: !canSetRole });
-        permChecks.set(p, cb);
-        return el("label", { class: "checkbox-row" }, cb, p);
+      Object.entries(ASSISTANT_PERMISSIONS).map(([key, label]) => {
+        const cb = el("input", { type: "checkbox", checked: curPerms.has(key) || curPerms.has("*"), disabled: !canSetRole });
+        permChecks.set(key, cb);
+        return el("label", { class: "checkbox-row" }, cb, label);
       })
     );
 

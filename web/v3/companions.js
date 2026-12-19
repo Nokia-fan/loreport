@@ -1,5 +1,5 @@
-import { api, requestJson } from "/v2/js/api.js";
-import { ROLE_LABELS } from "/v2/js/contract.js";
+import { api, requestJson } from "/v3/js/api.js";
+import { ROLE_LABELS } from "/v3/js/contract.js";
 import { agentConnectionLabel, mountLobbyAgents } from "/agents.js";
 import { mediaClient, sanitizeMediaUrl } from "/media-shared.js";
 import { createAvatarNode, openAvatarDialog, updateAvatarNode } from "/media-ui.js";

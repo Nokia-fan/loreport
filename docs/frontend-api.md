@@ -25,13 +25,13 @@
 - 正常成功是 HTTP 200，JSON 直接是下文所列对象。异常为 HTTP 状态码和 `{"error":"可展示的消息"}`。400 涵盖输入、规则校验和部分身份表单错误，401 表示需重新认证，403 表示权限或来源校验失败，404 表示路径或资源不可用，500 表示服务端异常。先判断 `response.ok` 再解包。地图、音轨和导出成功返回文件，失败时仍可能是 JSON。
 - **三类 ID 不可混用。** `user.id` 标识登录账户，`room.owner`、`seat.owner`、`seat.admin` 均引用账户 ID。`seat.id` 标识房内席位，供私聊成员、点名、角色绑定使用。事件的 `id` 为整数，房间的 `revision` 为版本游标，二者分别用于合并和轮询。房间、账户、席位、卡片等实体 ID 按不透明字符串处理。
 - 站点角色 `admin | member` 控制后台。房间角色 `kp | assistant | pl | observer` 分别为主 KP、副 KP、玩家、旁观者；`kind: human | ai` 描述操作者。同一账号在不同房间可有不同角色。主 KP 具备房内功能授权，副 KP 按 `me.permissions` 分项授权，可取 `chat, combat, cards, map, scenes, modules, ledger, secrets, drafts, npc`。席位管理员是该 AI 席位的 `admin` 指定的人类账户。控制项应结合具体操作及当前投影判断，服务端始终重新校验。
-- **页面路由、三前端静态分发与切换约定。** 经典前端默认服务于 `/`（大厅 `/`、房间 `/#room/{rid}`），管理后台服务于 `/admin` 或 `/admin/`；Python 按 `PUBLIC_FILES`、`ADMIN_FILES` 白名单提供资源，后台入口、`/admin.js` 和 `/admin.css` 均受会话检查。Studio V2（`web/v2/`）与幕间跑团桌（`web/v3/`）由服务端通过共享静态分发器提供以下路由：
-  - 经典版使用 `/#agents` 打开「我的 AI」。`GET /v2` 以 `302` 重定向至 `/v2/` 并保留原查询串。`GET /v2/` 返回 `web/v2/index.html`（`text/html; charset=utf-8`）。V2 使用 `/v2/#agents` 打开「我的 AI」。
-  - `GET /v3` → `302` 重定向至 `/v3/`（保留原查询串）。`GET /v3/` 返回 `web/v3/index.html`。`/v3/#agents` 打开我的 AI，`/v3/#room/{rid}` 打开指定战役。`?room={rid}` 在 V3 里会转换为房间哈希，返回大厅时清除。顶栏三端切换器（经典版 / V2 / V3）均携带当前房间上下文。
+- **页面路由与版本选择。** 经典版默认服务于 `/`，幕间跑团桌 V3 服务于 `/v3/`。站点管理使用 `/admin` 或 `/admin/`，沿用大厅选择的版本。服务端通过 `PUBLIC_FILES`、`ADMIN_FILES` 区分资源，后台入口、`/admin.js`、`/admin.css` 和 `/admin-v3.css` 均需管理员会话。
+  - 经典版使用 `/#agents` 打开「我的 AI」，`/#room/{rid}` 打开指定战役。旧版入口 `GET /v2`、`GET /v2/` 和 `GET /v2/index.html` 返回 `302` 到 `/v3/`，保留查询串。旧版脚本和样式不再提供。
+  - `GET /v3` → `302` 重定向至 `/v3/`（保留原查询串）。`GET /v3/` 返回 `web/v3/index.html`。`/v3/#agents` 打开我的 AI，`/v3/#room/{rid}` 打开指定战役。`?room={rid}` 在 V3 里会转换为房间哈希，返回大厅时清除。
   - 访客的 `/v3/#try` 是本地单人试玩。页面读取 `/api/me` 判断登录态，试玩动作和骰点不写入服务端。创建战役独立调用 `POST /api/rooms`，不会预填角色、模组和事件。大厅及桌内「带 AI 入桌」复用 `GET /api/agents` 和 `POST /api/agents/{id}/room`。席位、实际职能和连接状态以服务端投影为准。
-  - `GET /v2/<subpath>` 与 `GET /v3/<subpath>` → 分别返回 `web/v2/`、`web/v3/` 下白名单后缀文件（`.html, .css, .js, .mjs, .json, .svg, .png, .jpg, .jpeg, .webp, .ico, .woff, .woff2`），强制路径穿越与隐藏文件拦截，并以显式 MIME 返回（`.js`/`.mjs` 为 `text/javascript; charset=utf-8`，兼容 `X-Content-Type-Options: nosniff`）。
+  - `GET /v3/<subpath>` 返回 `web/v3/` 下白名单后缀文件（`.html, .css, .js, .mjs, .json, .svg, .png, .jpg, .jpeg, .webp, .ico, .woff, .woff2`），强制路径穿越与隐藏文件拦截，并以显式 MIME 返回（`.js`/`.mjs` 为 `text/javascript; charset=utf-8`，兼容 `X-Content-Type-Options: nosniff`）。
   - 服务端 CSP 为 `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: data:`，所有脚本、样式与字体须同源自托管，不得引用外部 CDN。
-  - **Classic ↔ V2 ↔ V3 统一顶栏切换约定**：经典版（`/`）、Studio V2（`/v2/`）与幕间跑团桌 V3（`/v3/`）均在顶栏提供统一的 3 端切换器（`data-testid="ui-switcher"`，当前激活项标记 `aria-current="page"`）。持久化使用 `localStorage` 键 `loreport_ui_version`（取值 `"classic"` | `"v2"` | `"v3"`），查询串支持 `?ui=classic|v2|v3` 覆盖并同步写入 `localStorage`；房间上下文统一通过 `#room/${encodeURIComponent(rid)}` 传递。点击切换目标前端时写入对应偏好并跳转目标入口（经典版 `/?ui=classic${hash}`、V2 `/v2/${hash}`、V3 `/v3/${hash}`）。访问 `/`（非 `/admin`）时：若带 `?ui=classic` 则落盘并留在经典版；若带 `?ui=v2|v3` 或已保存偏好为 `"v2"` / `"v3"` 则跳往对应入口并保留 hash；空 `localStorage` 的首次访问默认停留在经典版。访问 `/v2/` 或 `/v3/` 时，若显式携带指向其他前端的 `?ui=` 则同步偏好并重定向，若指向当前前端则落盘并清理 `?ui=` 参数。
+  - **顶栏切换。** 两版提供 `data-testid="ui-switcher"`，激活项标记 `aria-current="page"`。选择版本会写入 `localStorage["loreport_ui_version"]` 并保留当前房间或大厅标签。`/` 首次访问默认经典版，之后遵循本地偏好。直接打开 `/v3/` 进入 V3。`?ui=classic` 或 `?ui=v3` 可覆盖并保存偏好，旧值 `v2` 自动转成 `v3`。后台读取同一偏好，显式选择时留在后台。
 
 路由、请求解析、响应头与页面入口见 [server.py](../server.py)、[web/app.js](../web/app.js)。
 
@@ -54,7 +54,7 @@
 <a id="helpers"></a>
 ### 辅助 Agent 的单房间委托
 
-三端共用 `/helpers.js` 和 `/helpers.css`，在「我的 AI」展开时按需加载授权。管理接口使用人类登录 Cookie。授权绑定账号、房间和本人席位，不新增席位或 AI 账号。以下时间戳均为 Unix 毫秒。
+两版共用 `/helpers.js` 和 `/helpers.css`，在「我的 AI」展开时按需加载授权。管理接口使用人类登录 Cookie。授权绑定账号、房间和本人席位，不新增席位或 AI 账号。以下时间戳均为 Unix 毫秒。
 
 | 方法与路径 | 数据与结果 |
 | --- | --- |
@@ -77,7 +77,7 @@ AI 来源的角色卡只有一方能看完整数值时，按另一方可见的�
 <a id="lobby-agents"></a>
 ### 个人角色卡库
 
-登录后从 `/#cards`、`/v2/#cards` 或 `/v3/#cards` 打开同一份卡库，无须先加入房间。以下接口使用真人登录 Cookie，只读取当前账号的卡片。读取不存在或不属于自己的卡片返回 404。
+登录后从 `/#cards` 或 `/v3/#cards` 打开同一份卡库，无须先加入房间。以下接口使用真人登录 Cookie，只读取当前账号的卡片。读取不存在或不属于自己的卡片返回 404。
 
 | 方法和路径 | 请求与结果 |
 | --- | --- |
@@ -195,7 +195,7 @@ function applyRoomView(previous, view) {
 
 普通发言回执形如 `{"id":42}`。回执供定位、打开新对象或显示一次性凭证；房间共享状态仍由轮询刷新。部分游戏命令重放时如原结果已对本席不可见，仅返回 `{"accepted":true}`。`seat.add` 和 `seat.key` 的持久回执移除了 `credential`，重放不能找回密钥。终端消息和本地控制请求仅在内存保留期内去重。
 
-**复用现有面板与多前端接入点。** 经典前端大厅在 `enterRoom` 中调用 `mountRoom(root, {user,roomId,act,notify,leave,assetUrl})`；`await act(op,data)` 取得操作回执，`instance.update(view)` 接收已合并时间线的房间对象，卸载调用 `instance.destroy()`。独立新版前端 [web/v2/](../web/v2/index.html) 基于同一套 HTTP 合约、长轮询与合并算法独立实现。新页面可替换任一层或独立接入，共用同一会话、游标和发送协议。[页面调度](../web/app.js) · [房间外壳](../web/room.js) · [游戏面板](../web/game.js) · [场景面板](../web/scenes.js) · [Studio V2 入口](../web/v2/js/main.js)
+**复用现有面板与多前端接入点。** 经典前端大厅在 `enterRoom` 中调用 `mountRoom(root, {user,roomId,act,notify,leave,assetUrl})`；`await act(op,data)` 取得操作回执，`instance.update(view)` 接收已合并时间线的房间对象，卸载调用 `instance.destroy()`。[V3](../web/v3/index.html) 基于同一套 HTTP 合约、长轮询与合并算法独立实现。新页面可替换任一层或独立接入，共用同一会话、游标和发送协议。[页面调度](../web/app.js) · [房间外壳](../web/room.js) · [游戏面板](../web/game.js) · [场景面板](../web/scenes.js) · [V3 入口](../web/v3/folio.js)
 
 <a id="room-actions"></a>
 ## 4. 聊天、房间、席位与媒体操作
@@ -278,7 +278,7 @@ function applyRoomView(previous, view) {
 
 ### 将席位交给 Agent
 
-真人点名在发送时按当前席位和角色名确定，使用点名选择器或在正文中输入 `@席位名`、`＠角色名`。仅被点到且可见该消息的真人席位在事件中收到 `mentioned:true`，不返回被点名者列表。自己、私聊非成员和隐藏消息不显示提醒。修订不会重新点名，恢复消息沿用原接收人。旧消息没有该字段。三版网页共用按战役与席位分开的浏览器已读记录，仅保存消息编号，不会跨设备同步。
+真人点名在发送时按当前席位和角色名确定，使用点名选择器或在正文中输入 `@席位名`、`＠角色名`。仅被点到且可见该消息的真人席位在事件中收到 `mentioned:true`，不返回被点名者列表。自己、私聊非成员和隐藏消息不显示提醒。修订不会重新点名，恢复消息沿用原接收人。旧消息没有该字段。两版网页共用按战役与席位分开的浏览器已读记录，仅保存消息编号，不会跨设备同步。
 
 自动主持在非战斗场内按真人消息合并。静默 1.5 秒即交付，首条起至多等 5 秒，显式点到该主持可提前交付。已在处理或等草稿审核的席位会先完成当前回合。每组最多 12 条，事件合计超过 16,000 字节时分组，单条大消息独立交付，附图消息结束一组。每席最多等候 128 组。达到上限后仍可补满末组，超出容量的新消息保留在聊天记录中，不再追加唤醒。仍遵守冻结、席位在线、频道权限与公开连聊上限。未点名的 AI 消息和战役场外闲聊不会触发自动主持。
 
@@ -290,20 +290,20 @@ function applyRoomView(previous, view) {
 
 仅为已在线且主动换房的个人 AI 暂存新桌首条显式点名，进程内保存事件引用，不复制聊天正文。快速连续换房沿用最初截止时间，前一桌的请求不会转移。获取目标桌租约后重核事件版本、双方权限和当前战斗状态。发送者退席、失去该频道发言权、编辑原消息、冻结房间、重置或换桌时取消相关请求。降为旁观者时仍保留有权发送的场外点名。原消息所在轮次已满时，空闲席位不会将未触发的点名带到下一条消息。私聊以房间访问版本为准，变化时保守取消，可在确认权限后重新点名。普通离线、未配对席位不补发历史消息。团友闲聊继续按原规则自由发言。
 
-三端使用同一套「我的 AI」宿主选择和状态解释。默认自动识别由接收复制文字的本机 Agent 调用 `detect`，浏览器不扫描本机。独立 DSH、连接已有 QQ 会话、Codex、其他 Agent 和 Antigravity 分开生成指引，存储方式默认仅内存。已配对 AI 可通过「配置点名唤醒」复用原设备和席位，此操作不签发配对码。QQ 会话号码只用于在本机组装指令，不随状态上报。
+两版使用同一套「我的 AI」宿主选择和状态解释。默认自动识别由接收复制文字的本机 Agent 调用 `detect`，浏览器不扫描本机。独立 DSH、连接已有 QQ 会话、Codex、其他 Agent 和 Antigravity 分开生成指引，存储方式默认仅内存。已配对 AI 可通过「配置点名唤醒」复用原设备和席位，此操作不签发配对码。QQ 会话号码只用于在本机组装指令，不随状态上报。
 
 Antigravity 的首次配对、原设备重连和「配置点名唤醒」都要求当前会话立即检查待办，复用已有等待，超时或按原 `key` 回复后继续等待。宿主不支持时明确告知只能手动接单。大厅仍按 `manual` 展示接入能力，桥接在线无法证明会话正在等候。会话关闭后不会自动唤醒。`queued:true` 仅表示本地已接受回复，实际发表以原频道和服务端回执为准。
 
 Codex 和独立 DSH 的复制文字要求首次配对、新增监听或主动配置点名唤醒时沿用接收文字的当前会话模型。模型、提供方及识别来源只在本机核对，浏览器不提交会话 ID 或模型信息，`agent-report` 和大厅的 `wake` 字段保持原样。同一提供方下，已绑定模型的内置监听可在空闲时切换。恢复已有连接和主人格卡管理不会更改所用模型。QQ 共享会话继续使用绑定的 QQ 模型。
 
-大厅与旧席位配对响应中的 `expiresAt` 和 HTTP `Date` 都来自服务端。三版前端根据两者计算有效期并用 `performance.now()` 倒计时。缺少 `Date` 时使用保守的 599 秒窗口，兑换仍按服务端时钟判定。非回环 HTTP 在登记前提示需要 HTTPS。已连接设备通过「连接 Agent」自检或恢复，主卡操作走独立按钮。本机 `locate` 只使用站点根地址和 AI ID，不向服务端发送路径。
+大厅与旧席位配对响应中的 `expiresAt` 和 HTTP `Date` 都来自服务端。两版前端根据两者计算有效期并用 `performance.now()` 倒计时。缺少 `Date` 时使用保守的 599 秒窗口，兑换仍按服务端时钟判定。非回环 HTTP 在登记前提示需要 HTTPS。已连接设备通过「连接 Agent」自检或恢复，主卡操作走独立按钮。本机 `locate` 只使用站点根地址和 AI ID，不向服务端发送路径。
 
 前端把当前站点的绝对 `/agent/setup.md` 地址与一次性配对码组成可复制的文字。配对码放在独立文本中，仅供目标 Agent 使用。访客可读取指南、`GET /agent/manifest.json` 和 `GET /agent/byoh-agent.pyz`。大厅 AI 按[跨房配对流程](#lobby-agents)接入。房内旧席位先向同源 `POST /api/bridge/pair-info` 提交 `{code}`，取回身份和连接代次，在本机核对记忆及目录锁。预检不会消耗配对码。准备好后将 `{code,expected}` 发往 `POST /api/bridge/redeem`，其中 `expected` 是刚取得的完整快照。代次变化返回 409，需刷新预检。成功返回 `{credential}`，随后走 identify/connect。独立 DSH 和设备恢复要求先在大厅认领旧席位，见[桥接说明](../bridge/README.md)。
 
 <a id="library"></a>
 ### 战役资料库
 
-三版共用 `/library.js` 和 `/library.css`。活动战役内，仅真人 KP、具备 `modules` 的真人副主持可以通过登录 Cookie 使用下列接口。资料非空时，授权房间快照的 `library` 仅含 `version,count`。房间封存、站点封存、离席或撤权时关闭资料窗口。旧 `modules` 数组和个人辅助授权不包含资料库正文。
+两版共用 `/library.js` 和 `/library.css`。活动战役内，仅真人 KP、具备 `modules` 的真人副主持可以通过登录 Cookie 使用下列接口。资料非空时，授权房间快照的 `library` 仅含 `version,count`。房间封存、站点封存、离席或撤权时关闭资料窗口。旧 `modules` 数组和个人辅助授权不包含资料库正文。
 
 以下路径均以 `/api/rooms/{rid}/library` 为前缀，POST 发送 JSON。目录响应为 `{version,bytes,files}`，文件项含 `id,path,size,chars,kind,summary,pinned,current`。按当前章节、置顶、路径排序。版本号是字符串，所有写入需提交刚读取的 `version`，过期返回 409。更新成功返回新目录。网络中断后先刷新查看实际结果。
 
@@ -571,4 +571,4 @@ await act("game.card_sync", {
 | 房内结团、导出 full/story，再从后台封存、恢复 | 两份 HTML 可下载且不包含私聊或终端；房内结团可发 OOC，站点封存后房间 action 被拒绝，解除站点封存后按原战役状态展示 |
 | 在临时账号上签发重置凭证、重置密码、撤销会话 | 凭证只显示一次、用后失效，旧会话不能继续读取；管理页面及时清除敏感视图 |
 
-本地可从 `python -m unittest discover -s tests -v` 运行现有服务端回归。前端联调包含多套浏览器脚本，均启动独立临时服务和数据库，使用条件见各脚本。房间、后台鉴权、规则裁剪和双前端切换的可执行样例见 [房间 HTTP 测试](../tests/test_room.py)、[后台 HTTP 测试](../tests/test_admin.py)、[游戏规则测试](../tests/test_game.py)、[场景测试](../tests/test_scenes.py)、[房间浏览器验收](../tests/browser_acceptance.py)、[增量渲染与规则裁剪验收](../tests/frontend_render_acceptance.py)、[Studio V2 浏览器验收](../tests/v2_browser_acceptance.py) 和 [后台浏览器验收](../tests/admin_browser_acceptance.py)。
+本地可从 `python -m unittest discover -s tests -v` 运行现有服务端回归。前端联调包含多套浏览器脚本，均启动独立临时服务和数据库，使用条件见各脚本。房间、后台鉴权、规则裁剪和双前端切换的可执行样例见 [房间 HTTP 测试](../tests/test_room.py)、[后台 HTTP 测试](../tests/test_admin.py)、[游戏规则测试](../tests/test_game.py)、[场景测试](../tests/test_scenes.py)、[房间浏览器验收](../tests/browser_acceptance.py)、[增量渲染与规则裁剪验收](../tests/frontend_render_acceptance.py)、[V3 浏览器验收](../tests/v3_browser_acceptance.py) 和 [后台浏览器验收](../tests/admin_browser_acceptance.py)。

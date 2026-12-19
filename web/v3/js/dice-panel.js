@@ -1,5 +1,5 @@
 /**
- * Loreport V2 — Ruleset-Adaptive Dice & Checks Panel
+ * Loreport V3 — Ruleset-Adaptive Dice & Checks Panel
  * - coc: strictly CoC 1d100, bonus/penalty dice (-2..+2), SAN/LUCK presets, contest
  * - dnd: strictly D&D d20, advantage/disadvantage, modifier/score mode, DC, initiative
  * - custom: full multi-system switcher (generic / coc / dnd) + macros + contest

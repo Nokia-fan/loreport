@@ -1,4 +1,4 @@
-"""Three shared My AI panels against a local throwaway site."""
+"""Classic and V3 shared My AI panels against a local throwaway site."""
 
 import hashlib
 import re
@@ -21,11 +21,9 @@ def exercise(base, browser):
     rid = req.post(base + "api/rooms", data={"name": "雾港"}).json()["id"]
     ai = req.post(base + "api/agents", data={"name": "小雨", "requestId": str(uuid4())}).json()
     sid = req.post(base + "api/agents/" + ai["id"] + "/room", data={"room": rid}).json()["activeSeat"]
-    for route, width in (("", 1240), ("v2/", 390), ("v3/", 360)):
+    for route, width in (("", 1240), ("v3/", 360)):
         page.set_viewport_size({"width": width, "height": 850})
         page.goto(base + route)
-        if route == "v2/":
-            page.get_by_test_id("lobby-tab-agents").click()
         if route == "v3/":
             page.get_by_role("link", name="我的 AI").click()
         panel = page.locator(".helper-panel")

@@ -55,6 +55,8 @@ PUBLIC_FILES = frozenset(
         "library.js",
         "mentions.js",
         "host-wake.js",
+        "ui-versions.js",
+        "seat-permissions.js",
         "card-review.js",
         "table-alerts.css",
         "library.css",
@@ -80,6 +82,7 @@ ADMIN_FILES = {
     "/admin/": "index.html",
     "/admin.js": "admin.js",
     "/admin.css": "admin.css",
+    "/admin-v3.css": "admin-v3.css",
 }
 UI_MIME_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -1179,9 +1182,9 @@ class Handler:
         if not path.startswith("/api/"):
             if post:
                 raise LookupError()
-            if path in ("/v2", "/v3"):
+            if path in ("/v2", "/v2/", "/v2/index.html", "/v3"):
                 query = urlsplit(self.path).query
-                location = path + "/" + (
+                location = "/v3/" + (
                     "?" + query
                     if query and "\r" not in query and "\n" not in query
                     else ""
@@ -1189,7 +1192,7 @@ class Handler:
                 return self.send(
                     302, b"", "text/plain; charset=utf-8", {"Location": location}
                 )
-            if path.startswith(("/v2/", "/v3/")):
+            if path.startswith("/v3/"):
                 _, version, sub = path.split("/", 2)
                 file, mime = _resolve_ui_asset(version, sub)
                 return self.send(200, file.read_bytes(), mime)

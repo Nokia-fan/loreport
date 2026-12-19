@@ -1,6 +1,6 @@
 import { createMentionInbox, decorateMention } from "/mentions.js";
 /**
- * Loreport V2 — Main Narrative Timeline, Floating Jump-to-Bottom,
+ * Loreport V3 — Main Narrative Timeline, Floating Jump-to-Bottom,
  * Draft Approval Dock, and Persistent IME-Safe Composer
  */
 
@@ -45,7 +45,7 @@ export function createStageTimeline({
   onMentionCount,
   emptyState,
   compactComposer = false,
-  variant = "v2",
+  variant = "v3",
   onAuthInvalid = null,
   onRefreshView = null,
 }) {

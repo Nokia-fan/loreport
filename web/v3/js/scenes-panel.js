@@ -1,5 +1,5 @@
 /**
- * Loreport V2 — Scenes Panel (Interactive Tactical Map + Investigation Clue Board)
+ * Loreport V3 — Scenes Panel (Interactive Tactical Map + Investigation Clue Board)
  * - Persistent map surface keyed on scene.revision (no image flicker or dropped clicks)
  * - Visibility controls (all / GM-only / selected seats) across scenes, tokens, marks, nodes, edges
  * - Square & hex grid overlays, freehand drawing tool, token edit/delete, honest move approval

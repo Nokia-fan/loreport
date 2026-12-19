@@ -2,10 +2,9 @@
 
 from base64 import b64encode
 
+from browser_acceptance import launch_browser, local_server
 from media_features_browser import (
     api_post,
-    launch_browser,
-    local_server,
     make_avatar_png,
     register_classic,
 )
@@ -24,10 +23,8 @@ def composer(page, base, room, variant):
         text = page.get_by_test_id("composer-input")
         send = page.get_by_test_id("composer-send")
         def channel(name):
-            if variant == "v3":
-                labels = {"ic": "场内", "ooc": "场外"}
-                return page.get_by_role("button", name=labels[name], exact=True)
-            return page.get_by_test_id(f"composer-mode-{name}")
+            labels = {"ic": "场内", "ooc": "场外"}
+            return page.get_by_role("button", name=labels[name], exact=True)
     expect(text).to_be_visible()
     return text, send, channel
 
@@ -193,8 +190,8 @@ def run_cases(browser, base, variant, scenario):
 
 
 def main():
-    cases = [("classic", "readonly"), ("v2", "edit_text_only")]
-    for variant in ("classic", "v2", "v3"):
+    cases = [("classic", "readonly"), ("v3", "edit_text_only")]
+    for variant in ("classic", "v3"):
         cases.extend((variant, scenario) for scenario in ("retry", "edit", "validate", "combat", "discard"))
     failures = []
     with local_server() as base, sync_playwright() as playwright:

@@ -417,23 +417,23 @@ class AsyncRoomHTTP(unittest.TestCase):
         self.assertEqual(401, self.read(bridge_poll)[0])
         self.assert_parked(0)
 
-    def test_v2_static_routing_mime_types_and_traversal_protection(self):
+    def test_v3_static_routing_mime_types_and_traversal_protection(self):
         import server
 
         with tempfile.TemporaryDirectory() as web_tmp:
             web_root = Path(web_tmp)
             (web_root / "index.html").write_text("<!doctype html>classic", encoding="utf-8")
             (web_root / "secret.py").write_text("SECRET = 1", encoding="utf-8")
-            v2 = web_root / "v2"
-            (v2 / "js").mkdir(parents=True)
-            (v2 / "css").mkdir(parents=True)
-            (v2 / "index.html").write_text("<!doctype html><title>V2</title>", encoding="utf-8")
-            (v2 / "js" / "app.js").write_text("export const v = 2;\n", encoding="utf-8")
-            (v2 / "css" / "app.css").write_text("body{color:#fff}\n", encoding="utf-8")
-            (v2 / "icon.svg").write_text("<svg></svg>", encoding="utf-8")
-            (v2 / "manifest.json").write_text('{"name":"v2"}', encoding="utf-8")
-            (v2 / ".hidden.json").write_text("{}", encoding="utf-8")
-            (v2 / "forbidden.py").write_text("print(1)", encoding="utf-8")
+            v3 = web_root / "v3"
+            (v3 / "js").mkdir(parents=True)
+            (v3 / "css").mkdir(parents=True)
+            (v3 / "index.html").write_text("<!doctype html><title>V3</title>", encoding="utf-8")
+            (v3 / "js" / "app.js").write_text("export const v = 3;\n", encoding="utf-8")
+            (v3 / "css" / "app.css").write_text("body{color:#fff}\n", encoding="utf-8")
+            (v3 / "icon.svg").write_text("<svg></svg>", encoding="utf-8")
+            (v3 / "manifest.json").write_text('{"name":"v3"}', encoding="utf-8")
+            (v3 / ".hidden.json").write_text("{}", encoding="utf-8")
+            (v3 / "forbidden.py").write_text("print(1)", encoding="utf-8")
 
             with patch.object(server, "WEB", web_root):
                 conn = self.client()
@@ -442,23 +442,31 @@ class AsyncRoomHTTP(unittest.TestCase):
                 self.assertEqual(200, status)
                 self.assertIn(b"classic", body)
 
-                self.send(conn, "/v2")
+                self.send(conn, "/v3")
                 status, body, headers = self.read(conn)
                 self.assertEqual(302, status)
-                self.assertEqual("/v2/", headers["Location"])
+                self.assertEqual("/v3/", headers["Location"])
                 self.assertEqual(b"", body)
 
-                self.send(conn, "/v2?ui=v2")
+                self.send(conn, "/v3?ui=v3")
                 status, _, headers = self.read(conn)
                 self.assertEqual(302, status)
-                self.assertEqual("/v2/?ui=v2", headers["Location"])
+                self.assertEqual("/v3/?ui=v3", headers["Location"])
+
+                for legacy in ("/v2", "/v2/", "/v2/index.html"):
+                    with self.subTest(legacy=legacy):
+                        self.send(conn, legacy + "?ui=v2&room=demo")
+                        status, body, headers = self.read(conn)
+                        self.assertEqual(302, status)
+                        self.assertEqual("/v3/?ui=v2&room=demo", headers["Location"])
+                        self.assertEqual(b"", body)
 
                 for path, expected_mime, snippet in (
-                    ("/v2/", "text/html; charset=utf-8", b"<title>V2</title>"),
-                    ("/v2/js/app.js", "text/javascript; charset=utf-8", b"export const v = 2"),
-                    ("/v2/css/app.css", "text/css; charset=utf-8", b"body{color:#fff}"),
-                    ("/v2/icon.svg", "image/svg+xml", b"<svg></svg>"),
-                    ("/v2/manifest.json", "application/json; charset=utf-8", {"name": "v2"}),
+                    ("/v3/", "text/html; charset=utf-8", b"<title>V3</title>"),
+                    ("/v3/js/app.js", "text/javascript; charset=utf-8", b"export const v = 3"),
+                    ("/v3/css/app.css", "text/css; charset=utf-8", b"body{color:#fff}"),
+                    ("/v3/icon.svg", "image/svg+xml", b"<svg></svg>"),
+                    ("/v3/manifest.json", "application/json; charset=utf-8", {"name": "v3"}),
                 ):
                     with self.subTest(path=path):
                         self.send(conn, path)
@@ -472,18 +480,22 @@ class AsyncRoomHTTP(unittest.TestCase):
                             self.assertEqual(snippet, body)
 
                 for bad_path in (
-                    "/v2/../index.html",
+                    "/v2/js/main.js",
+                    "/v2/css/layout.css",
                     "/v2/%2e%2e/index.html",
-                    "/v2/js/../../secret.py",
-                    "/v2/.hidden.json",
-                    "/v2/forbidden.py",
-                    "/v2/js\\app.js",
-                    "/v2/missing.js",
+                    "/v3/../index.html",
+                    "/v3/%2e%2e/index.html",
+                    "/v3/js/../../secret.py",
+                    "/v3/.hidden.json",
+                    "/v3/forbidden.py",
+                    "/v3/js\\app.js",
+                    "/v3/missing.js",
                 ):
                     with self.subTest(bad_path=bad_path):
                         self.send(conn, bad_path)
                         status, _, _ = self.read(conn)
                         self.assertEqual(404, status)
 
-                self.send(conn, "/v2/", {})
-                self.assertEqual(404, self.read(conn)[0])
+                for path in ("/v2/", "/v3/"):
+                    self.send(conn, path, {})
+                    self.assertEqual(404, self.read(conn)[0])

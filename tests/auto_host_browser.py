@@ -18,8 +18,6 @@ def run(base, browser, version):
     assert result.ok, result.status
     seat = result.json()["seat"]
     page.goto(base + (version + "/" if version != "classic" else "") + "?ui=" + version + "#room/" + rid)
-    if version == "v2":
-        page.get_by_test_id("right-tab-studio").click()
     if version == "v3":
         page.get_by_role("navigation", name="桌上工具").get_by_role("button", name="团务").click()
 
@@ -62,6 +60,24 @@ def run(base, browser, version):
     expect(wake).to_have_value("host")
     wake.select_option("mention")
     save("mention", True)
+    labels = {
+        "chat": "聊天管理", "combat": "战斗管理", "cards": "角色卡管理", "map": "地图管理",
+        "scenes": "场景管理", "modules": "模组与资料库", "ledger": "查看变更记录",
+        "secrets": "私聊监听", "drafts": "草稿审核", "npc": "非玩家角色管理",
+    }
+    for parity in (0, 1):
+        role, wake = edit()
+        role.select_option("assistant")
+        selected = list(labels)[parity::2]
+        for key, label in labels.items():
+            checkbox = page.get_by_role("checkbox", name=label, exact=True)
+            expect(checkbox).to_be_visible()
+            if parity:
+                assert checkbox.is_checked() == (key not in selected)
+            checkbox.set_checked(key in selected)
+        save("mention")
+        updated = next(s for s in page.request.get(url).json()["seats"] if s["id"] == seat)
+        assert updated["role"] == "assistant" and sorted(updated["permissions"]) == sorted(selected)
     page.close()
     print(version, "passed")
 
@@ -69,6 +85,6 @@ def run(base, browser, version):
 if __name__ == "__main__":
     with local_server() as base, sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel="chrome")
-        for version in ("classic", "v2", "v3"):
+        for version in ("classic", "v3"):
             run(base, browser, version)
         browser.close()

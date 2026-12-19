@@ -1,5 +1,5 @@
 /**
- * Loreport V2 — Safe DOM Builders, Formatting, Toasts & Modal Manager
+ * Loreport V3 — Safe DOM Builders, Formatting, Toasts & Modal Manager
  * All text content uses textContent/createTextNode (never raw innerHTML for data).
  */
 

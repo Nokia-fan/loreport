@@ -1,4 +1,4 @@
-"""Three lobby clients against a temporary server and actual bridge reports."""
+"""Classic and V3 lobby clients against a temporary server and actual bridge reports."""
 
 import re
 from uuid import uuid4
@@ -93,10 +93,8 @@ def run(base, browser):
     assert response.ok, response.text()
     dialog.get_by_role("button", name="完成").click()
 
-    for route in ("", "v2/", "v3/"):
+    for route in ("", "v3/"):
         page.goto(base + route)
-        if route == "v2/":
-            page.get_by_test_id("lobby-tab-agents").click()
         if route == "v3/":
             page.get_by_role("link", name="我的 AI").click()
         row = page.locator(f'[data-agent="{agent_id}"]')
@@ -243,10 +241,8 @@ def run(base, browser):
         return job, reply.json()
 
     def check_result(label):
-        for route in ("", "v2/", "v3/"):
+        for route in ("", "v3/"):
             page.goto(base + route)
-            if route == "v2/":
-                page.get_by_test_id("lobby-tab-agents").click()
             if route == "v3/":
                 page.get_by_role("link", name="我的 AI").click()
             status = page.locator(f'[data-agent="{agent_id}"] [data-agent-details]')
@@ -299,8 +295,6 @@ def reconnect(base, browser, route, skew):
 
     def open_lobby():
         page.goto(base + route)
-        if route == "v2/":
-            page.get_by_test_id("lobby-tab-agents").click()
         if route == "v3/":
             page.get_by_role("link", name="我的 AI").click()
 
@@ -457,8 +451,8 @@ if __name__ == "__main__":
         browser = playwright.chromium.launch(channel="chrome", headless=True)
         try:
             run(base, browser)
-            for route, skew in (("", 1), ("v2/", -1), ("v3/", 1)):
+            for route, skew in (("", 1), ("v3/", -1)):
                 reconnect(base, browser, route, skew * 11 * 60 * 1000)
         finally:
             browser.close()
-    print("Three lobby hosts and bridge report Chrome acceptance passed.")
+    print("Classic and V3 lobby hosts and bridge report Chrome acceptance passed.")

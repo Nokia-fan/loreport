@@ -1,20 +1,5 @@
-/**
- * Loreport V2 — Shared Backend/UI Contract Configuration
- * Single place to keep ruleset definitions, UI switcher keys, room URL handoff,
- * and idle-chat contract synced with backend-core.
- */
-
-export const UI_VERSION_STORAGE_KEY = "loreport_ui_version";
-export const THEME_STORAGE_KEY = "loreport_v2_theme";
-export const CLASSIC_ENTRY_PATH = "/";
-export const V2_ENTRY_PATH = "/v2/";
-export const V3_ENTRY_PATH = "/v3/";
-
-export const UI_VERSIONS = Object.freeze([
-  Object.freeze({ id: "classic", label: "经典版", title: "经典界面", testId: "ui-switch-classic" }),
-  Object.freeze({ id: "v2", label: "V2", title: "Studio V2 工坊", testId: "ui-switch-v2" }),
-  Object.freeze({ id: "v3", label: "V3", title: "幕间跑团桌 V3", testId: "ui-switch-v3" }),
-]);
+/** V3 rule panels, version switcher and seat status. */
+import { UI_VERSIONS, buildUiUrl, setUiVersionPref } from "/ui-versions.js";
 
 export const RULESETS = Object.freeze({
   coc: {
@@ -118,98 +103,6 @@ export function buildCreateRoomPayload({ name, ruleset, rule }) {
   };
 }
 
-/**
- * Parse room id from current URL hash (`#room/<rid>`) or query (`?room=<rid>`).
- */
-export function parseRoomIdFromLocation(loc = window.location) {
-  const hash = String(loc.hash || "");
-  const m = hash.match(/^#\/?room\/([^/?#]+)/);
-  if (m) return decodeURIComponent(m[1]);
-  const params = new URLSearchParams(loc.search || "");
-  const qRoom = params.get("room");
-  return qRoom ? qRoom.trim() : null;
-}
-
-export function setRoomHash(roomId) {
-  const targetHash = roomId ? `#room/${encodeURIComponent(roomId)}` : "";
-  if (window.location.hash !== targetHash) {
-    if (targetHash) {
-      window.location.hash = targetHash;
-    } else {
-      history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
-    }
-  }
-}
-
-export function buildRoomHash(roomId = null, loc = window.location) {
-  const activeRid = roomId || parseRoomIdFromLocation(loc);
-  return activeRid ? `#room/${encodeURIComponent(activeRid)}` : "";
-}
-
-export function buildUiUrl(version, roomId = null, loc = window.location) {
-  const hash = buildRoomHash(roomId, loc);
-  if (version === "v2") return `${V2_ENTRY_PATH}${hash}`;
-  if (version === "v3") return `${V3_ENTRY_PATH}${hash}`;
-  return `${CLASSIC_ENTRY_PATH}?ui=classic${hash}`;
-}
-
-export function setUiVersionPref(version) {
-  const normalized = version === "v2" || version === "v3" ? version : "classic";
-  try {
-    window.localStorage.setItem(UI_VERSION_STORAGE_KEY, normalized);
-  } catch {
-    // Ignore storage errors
-  }
-}
-
-/**
- * Handle ?ui=classic|v2|v3 query override on /v2/ or /v3/ load.
- * Returns true if redirecting away to another UI frontend.
- */
-export function handleUiQueryOverride(currentVersion = "v2") {
-  const params = new URLSearchParams(window.location.search || "");
-  const ui = (params.get("ui") || "").trim().toLowerCase();
-  if (ui !== "classic" && ui !== "v2" && ui !== "v3") {
-    return false;
-  }
-  setUiVersionPref(ui);
-  if (ui !== currentVersion) {
-    window.location.replace(buildUiUrl(ui));
-    return true;
-  }
-  params.delete("ui");
-  const nextSearch = params.toString() ? `?${params.toString()}` : "";
-  history.replaceState(null, "", `${window.location.pathname}${nextSearch}${window.location.hash || ""}`);
-  return false;
-}
-
-/**
- * Handle ?ui=classic, ?ui=v2, or ?ui=v3 query override on /v2/ load.
- * Returns true if redirecting away from V2.
- */
-export function handleV2QueryOverride() {
-  return handleUiQueryOverride("v2");
-}
-
-/**
- * Switch seamlessly to Classic, Studio V2, or V3 while preserving the active room.
- */
-export function switchToUI(version, roomId = null) {
-  const target = version === "v2" || version === "v3" ? version : "classic";
-  setUiVersionPref(target);
-  window.location.assign(buildUiUrl(target, roomId));
-}
-
-/**
- * Switch seamlessly back to the Classic UI while preserving the active room.
- */
-export function switchToClassicUI(roomId = null) {
-  switchToUI("classic", roomId);
-}
-
-/**
- * Create the unified 3-way top-bar UI switcher (Classic / V2 / V3).
- */
 export function createUiSwitcher(currentVersion, { roomId = null } = {}) {
   const nav = document.createElement("nav");
   nav.className = "ui-switcher";
@@ -240,36 +133,13 @@ export function createUiSwitcher(currentVersion, { roomId = null } = {}) {
         return;
       }
       event.preventDefault();
-      if (isCurrent) {
-        setUiVersionPref(item.id);
-        return;
-      }
-      switchToUI(item.id, roomId);
+      setUiVersionPref(item.id);
+      if (isCurrent) return;
+      window.location.assign(link.href);
     });
     nav.appendChild(link);
   }
   return nav;
-}
-
-export function getStoredTheme() {
-  try {
-    const val = window.localStorage.getItem(THEME_STORAGE_KEY);
-    if (val === "light" || val === "dark") return val;
-  } catch {
-    // ignore
-  }
-  return "dark";
-}
-
-export function applyTheme(theme) {
-  const next = theme === "light" ? "light" : "dark";
-  document.documentElement.setAttribute("data-theme", next);
-  try {
-    window.localStorage.setItem(THEME_STORAGE_KEY, next);
-  } catch {
-    // ignore
-  }
-  return next;
 }
 
 /**
@@ -299,7 +169,7 @@ export function isSeatOnline(seat) {
 }
 
 /**
- * Canonical status presentation for AI and human seats across V2 and V3.
+ * Canonical status presentation for AI and human seats on the table.
  * Ensures draft / standby / handover / waiting / retrying / failed are never mislabeled as offline.
  */
 export function getSeatStatusMeta(seat) {

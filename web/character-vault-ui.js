@@ -2,7 +2,7 @@
  * Loreport Shared Personal Character Vault — UI Components (Lobby Manager & Room Import)
  *
  * Uses safe DOM construction (textContent only, never raw innerHTML for data) and native
- * <dialog> overlays so Classic (/), V2 (/v2/), and V3 (/v3/) share one consistent workflow.
+ * <dialog> overlays so Classic (/) and V3 (/v3/) share one consistent workflow.
  */
 
 import {

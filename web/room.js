@@ -1,3 +1,4 @@
+import { ASSISTANT_PERMISSIONS } from "/seat-permissions.js";
 import { bindHostWake } from "/host-wake.js";
 import { createMentionInbox, decorateMention } from "./mentions.js";
 import { createLibraryEntry } from "/library.js";
@@ -305,7 +306,7 @@ export function mountRoom(root, ctx) {
   const roomHash = ctx.roomId
     ? `#room/${encodeURIComponent(ctx.roomId)}`
     : location.hash || "";
-  root.innerHTML = `<div class="room-shell"><header class="room-header"><div><span class="room-eyebrow">LOREPORT / 跑团工作台</span><div class="room-title-row"><h1 data-room-name>房间</h1><span class="room-ruleset-badge" data-room-ruleset hidden></span></div></div><div class="room-header-actions"><button class="room-icon-button" type="button" data-action="full-chat" aria-pressed="false">聊天全屏</button><span class="room-live"><i></i> <span data-room-state>实时房间</span></span><button class="room-icon-button" data-action="archive" data-archive>结团封存</button><button class="room-icon-button" data-action="freeze" data-freeze>冻结 AI</button><button class="room-icon-button" data-action="invite">邀请</button><button class="room-icon-button" type="button" data-action="room-backdrop" data-backdrop data-testid="room-backdrop-btn">桌面背景</button><button class="room-icon-button" data-action="settings">房间设置</button><button class="room-icon-button room-danger-button" type="button" data-action="leave-room" data-leave-room hidden>退出房间</button><nav class="room-ui-switcher" aria-label="界面切换" data-testid="ui-switcher"><a class="room-ui-switcher-item active" href="/?ui=classic${esc(roomHash)}" data-action="switch-ui" data-ui-version="classic" data-testid="ui-switch-classic" aria-current="page" title="经典界面">经典</a><a class="room-ui-switcher-item" href="/v2/${esc(roomHash)}" data-action="switch-ui" data-ui-version="v2" data-testid="ui-switch-v2" title="Studio V2 工坊">V2</a><a class="room-ui-switcher-item" href="/v3/${esc(roomHash)}" data-action="switch-ui" data-ui-version="v3" data-testid="ui-switch-v3" title="幕间跑团桌 V3">V3</a></nav><button class="room-icon-button" data-action="leave">离开</button></div></header><div class="room-layout"><aside class="room-sidebar"><div data-navigation></div><div data-members></div><div data-audio></div></aside><main class="room-main"><div class="room-main-top"><div><span class="room-eyebrow">ROOM CHANNEL</span><h2 data-channel-title>场内叙事</h2><p data-channel-hint></p></div><button class="room-icon-button" data-action="thread">＋ 新建私聊</button></div><div class="room-thinking-banner" data-thinking-banner role="status" aria-live="polite" hidden><span class="room-thinking-dot" aria-hidden="true"></span><span data-thinking-text></span></div><div class="room-messages-wrap"><div class="room-messages" data-messages tabindex="0" aria-label="聊天消息流"></div><button class="room-jump-bottom" type="button" data-action="scroll-bottom" data-jump-bottom hidden aria-label="回到底部"><span class="room-jump-icon" aria-hidden="true">↓</span><span data-jump-label>回到底部</span><span class="room-jump-badge" data-jump-count hidden>0</span></button></div><div data-composer></div></main><div class="room-divider" role="separator" tabindex="0" aria-label="调整聊天和工具区宽度" aria-orientation="vertical" aria-valuemin="0" aria-valuemax="100" aria-valuenow="38"></div><aside class="room-workspace"><div class="room-workspace-head"><div><span class="room-eyebrow" data-workspace-eyebrow>TABLE TOOLS</span><h2 data-workspace-title>游戏桌面</h2></div><button class="room-icon-button" data-action="expand" title="展开工具区">↗</button></div><div class="room-tabs"><button data-panel="game">战斗与角色</button><button data-panel="scenes">地图与线索</button><button data-panel="library">模组与 NPC</button><button data-panel="review">草稿与记录<span class="room-tab-badge" data-draft-badge hidden></span></button></div><div class="room-workspace-content"><div data-game></div><div data-scenes hidden></div><div data-library hidden></div><div data-review hidden></div></div></aside></div><div data-modal></div></div>`;
+  root.innerHTML = `<div class="room-shell"><header class="room-header"><div><span class="room-eyebrow">LOREPORT / 跑团工作台</span><div class="room-title-row"><h1 data-room-name>房间</h1><span class="room-ruleset-badge" data-room-ruleset hidden></span></div></div><div class="room-header-actions"><button class="room-icon-button" type="button" data-action="full-chat" aria-pressed="false">聊天全屏</button><span class="room-live"><i></i> <span data-room-state>实时房间</span></span><button class="room-icon-button" data-action="archive" data-archive>结团封存</button><button class="room-icon-button" data-action="freeze" data-freeze>冻结 AI</button><button class="room-icon-button" data-action="invite">邀请</button><button class="room-icon-button" type="button" data-action="room-backdrop" data-backdrop data-testid="room-backdrop-btn">桌面背景</button><button class="room-icon-button" data-action="settings">房间设置</button><button class="room-icon-button room-danger-button" type="button" data-action="leave-room" data-leave-room hidden>退出房间</button><nav class="room-ui-switcher" aria-label="界面切换" data-testid="ui-switcher"><a class="room-ui-switcher-item active" href="/?ui=classic${esc(roomHash)}" data-action="switch-ui" data-ui-version="classic" data-testid="ui-switch-classic" aria-current="page" title="经典界面">经典</a><a class="room-ui-switcher-item" href="/v3/${esc(roomHash)}" data-action="switch-ui" data-ui-version="v3" data-testid="ui-switch-v3" title="幕间跑团桌 V3">V3</a></nav><button class="room-icon-button" data-action="leave">离开</button></div></header><div class="room-layout"><aside class="room-sidebar"><div data-navigation></div><div data-members></div><div data-audio></div></aside><main class="room-main"><div class="room-main-top"><div><span class="room-eyebrow">ROOM CHANNEL</span><h2 data-channel-title>场内叙事</h2><p data-channel-hint></p></div><button class="room-icon-button" data-action="thread">＋ 新建私聊</button></div><div class="room-thinking-banner" data-thinking-banner role="status" aria-live="polite" hidden><span class="room-thinking-dot" aria-hidden="true"></span><span data-thinking-text></span></div><div class="room-messages-wrap"><div class="room-messages" data-messages tabindex="0" aria-label="聊天消息流"></div><button class="room-jump-bottom" type="button" data-action="scroll-bottom" data-jump-bottom hidden aria-label="回到底部"><span class="room-jump-icon" aria-hidden="true">↓</span><span data-jump-label>回到底部</span><span class="room-jump-badge" data-jump-count hidden>0</span></button></div><div data-composer></div></main><div class="room-divider" role="separator" tabindex="0" aria-label="调整聊天和工具区宽度" aria-orientation="vertical" aria-valuemin="0" aria-valuemax="100" aria-valuenow="38"></div><aside class="room-workspace"><div class="room-workspace-head"><div><span class="room-eyebrow" data-workspace-eyebrow>TABLE TOOLS</span><h2 data-workspace-title>游戏桌面</h2></div><button class="room-icon-button" data-action="expand" title="展开工具区">↗</button></div><div class="room-tabs"><button data-panel="game">战斗与角色</button><button data-panel="scenes">地图与线索</button><button data-panel="library">模组与 NPC</button><button data-panel="review">草稿与记录<span class="room-tab-badge" data-draft-badge hidden></span></button></div><div class="room-workspace-content"><div data-game></div><div data-scenes hidden></div><div data-library hidden></div><div data-review hidden></div></div></aside></div><div data-modal></div></div>`;
   const q = (s) => root.querySelector(s);
   const shell = q(".room-shell");
   const layout = q(".room-layout");
@@ -2252,18 +2253,6 @@ export function mountRoom(root, ctx) {
     );
   };
   const seatModal = (s) => {
-    const permissions = {
-      chat: "聊天",
-      combat: "战斗",
-      cards: "角色卡",
-      map: "地图",
-      scenes: "场景",
-      modules: "模组",
-      ledger: "记账",
-      secrets: "秘密",
-      drafts: "草稿",
-      npc: "NPC",
-    };
     const current = Array.isArray(s.permissions) ? s.permissions : [];
     const steward =
       view.kind !== "lounge" &&
@@ -2305,7 +2294,7 @@ export function mountRoom(root, ctx) {
               ],
               s.role,
             )}</select></label><fieldset><legend>副主持权限</legend><div class="room-check-grid">${Object.entries(
-              permissions,
+              ASSISTANT_PERMISSIONS,
             )
               .map(
                 ([p, title]) =>
@@ -2500,32 +2489,8 @@ export function mountRoom(root, ctx) {
       } finally {
         if (target && target.isConnected) target.disabled = false;
       }
-    } else if (action === "switch-ui" || action === "switch-v2") {
-      const targetVersion =
-        action === "switch-v2"
-          ? "v2"
-          : String(target?.dataset?.uiVersion || "classic")
-              .trim()
-              .toLowerCase();
-      if (ctx.switchUi) {
-        ctx.switchUi(targetVersion);
-      } else if (targetVersion === "v2" && ctx.switchToV2) {
-        ctx.switchToV2();
-      } else {
-        const normalized =
-          targetVersion === "v2" || targetVersion === "v3"
-            ? targetVersion
-            : "classic";
-        try {
-          localStorage.setItem("loreport_ui_version", normalized);
-        } catch {}
-        if (normalized !== "classic") {
-          const hash =
-            location.hash ||
-            (ctx.roomId ? `#room/${encodeURIComponent(ctx.roomId)}` : "");
-          location.assign(`/${normalized}/${hash}`);
-        }
-      }
+    } else if (action === "switch-ui") {
+      ctx.switchUi(target.dataset.uiVersion);
     } else if (action === "scroll-bottom") scrollMessagesToBottom(true);
     else if (action === "full-chat")
       toggleChat(!shell.classList.contains("room-chat-only"));
