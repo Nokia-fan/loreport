@@ -567,6 +567,11 @@ class Memory:
         # The server returns incremental events since the last committed cursor.
         previous = self._load_snapshot()
         prior_events = previous.get("events", []) if isinstance(previous, dict) else []
+        if prior_events and isinstance(view, dict) and (
+            previous.get("id") != view.get("id")
+            or previous.get("me", {}).get("id") != view.get("me", {}).get("id")
+        ):
+            raise BridgeError("local snapshot belongs to another room or seat")
         if isinstance(view, dict):
             if self.shared and (view.get("events") or view.get("eventsComplete")):
                 self.shared.revalidate(
@@ -602,6 +607,9 @@ class Memory:
                     else:
                         events[key] = event
                 merged_events = list(events.values())
+                # A restored line keeps its original ID, not its reappearance time.
+                if all(type(e["id"]) is int for e in merged_events):
+                    merged_events.sort(key=lambda e: e["id"])
             else:
                 merged_events = prior_events
             view = dict(view, events=merged_events)
@@ -2675,6 +2683,7 @@ def job_scope(view, job):
             event_fingerprint(event) if isinstance(event, dict) else None,
         ] + ([job["hostBatch"]] if "hostBatch" in job else [])
         + ([[view["id"], library["version"]]] if library else [])
+        + ([view["historyVersion"]] if "historyVersion" in view and job.get("channel") == "ic" else [])
     )
 
 
@@ -2869,6 +2878,11 @@ class FileAdapter:
                 if media_state is not None:
                     context = dict(context, _media=media_state)
                 source_job = job
+                if "_story" in context and self.receipts:
+                    # Keep the bridge's disposition private. Only the wake listener
+                    # can match it to the exact response it successfully queued.
+                    previous = next(reversed(self.receipts))
+                    context = dict(context, _previousReceipt=dict(self.receipts[previous], key=previous))
             source = {"job": source_job, "context": context}
             try:
                 view = turn_context.project(source, {})
@@ -3013,22 +3027,25 @@ def _valid_optional_fields(parsed):
     return True
 
 
-def _has_library_query(intents):
+LOOKUPS = ("library.query", "story.query")
+
+
+def _has_lookup(intents):
     rows = intents if isinstance(intents, list) else [intents]
-    return any(isinstance(row, dict) and row.get("op") == "library.query" for row in rows)
+    return any(isinstance(row, dict) and row.get("op") in LOOKUPS for row in rows)
 
 
-def _library_reply(response):
+def _lookup_reply(response):
     """Recognize a lookup before any optional-field or speech fallback."""
     intents = response.get("intents") if isinstance(response, dict) else None
-    if not _has_library_query(intents):
+    if not _has_lookup(intents):
         return None
     if (
         not isinstance(intents, list) or len(intents) > 20
         or not valid_reply(response.get("text"))
         or any(
             not isinstance(row, dict) or not isinstance(row.get("op"), str)
-            or (row["op"] == "library.query" and not isinstance(row.get("data"), dict))
+            or (row["op"] in LOOKUPS and not isinstance(row.get("data"), dict))
             for row in intents
         )
     ):
@@ -3038,12 +3055,12 @@ def _library_reply(response):
 
 
 def _reject_unparsed_lookup(text):
-    if re.search(r'"intents"\s*:', text) and re.search(r'"op"\s*:\s*"library\.query"', text):
+    if re.search(r'"intents"\s*:', text) and re.search(r'"op"\s*:\s*"(?:library|story)\.query"', text):
         raise BridgeError("invalid library query response")
 
 
 def _model_reply(parsed, *, embedded=False):
-    if lookup := _library_reply(parsed):
+    if lookup := _lookup_reply(parsed):
         if embedded and not parsed.keys() <= MODEL_RESPONSE_KEYS:
             raise BridgeError("invalid embedded library query response")
         return lookup
@@ -3846,6 +3863,7 @@ def append_model_memory(memory, job, result, *, check_audience=False):
             )
             if (
                 memory.shared
+                and snapshot.get("me", {}).get("role") != "kp"
                 and kind == "persona"
                 and knowers == "public"
                 and isinstance(event.get("text"), str)
@@ -3938,7 +3956,7 @@ def process_once(
         adapter.access_revision = synced_access
         adapter.library_validation = (
             {"site": server.base, "proofs": state["libraryProofs"]}
-            if isinstance(server, Server) and view.get("library") and state.get("libraryProofs")
+            if isinstance(server, Server) and state.get("libraryProofs")
             else None
         )
         adapter.bind(manifest)
@@ -4077,7 +4095,12 @@ def process_once(
                         server, cursor, interval=heartbeat_interval
                     )
                 ):
+                    from bridge import story
+
                     ctx = memory.context()
+                    if not isinstance(adapter, FileAdapter):
+                        if material := story.prepare(memory._load_snapshot(), job):
+                            ctx["_story"] = material
                     if "hostBatch" in job:
                         snapshot = ctx["snapshot"]
                         snapshot["events"] = _turn_events(job, snapshot.get("events", []))
@@ -4102,6 +4125,8 @@ def process_once(
                             and _needs_media_refresh(adapter.root, key)
                         )
                         if not req_path.exists() or refresh_media:
+                            if material := story.prepare(memory._load_snapshot(), job):
+                                ctx["_story"] = material
                             snap = ctx.get("snapshot", {})
                             full_events = _turn_events(job, memory._load_snapshot().get("events"))
                             has_any_att = media.event_has_attachments(job.get("event")) or (
@@ -4141,7 +4166,7 @@ def process_once(
                             adapter._media_env = None
                     else:
                         result = adapter.respond(job, ctx)
-                result = _library_reply(result) or result
+                result = _lookup_reply(result) or result
                 if result is not None and "aside" in result:
                     result = dict(
                         result, text=render_speech(result.get("text"), result["aside"])
@@ -4246,7 +4271,7 @@ def process_once(
             memory.sync(latest_view, cursor)
             synced_access = latest_view.get("accessRevision")
         intents = result.get("intents", [])
-        querying = _has_library_query(intents)
+        querying = _has_lookup(intents)
         if not isinstance(intents, list) or len(intents) > 20:
             print("invalid intents rejected", file=sys.stderr)
             intents = []
@@ -4255,7 +4280,7 @@ def process_once(
             result.pop("memory", None)
             result["_bridge_rejected"] = list(result.get("_bridge_rejected", [])) + [
                 i for i, item in enumerate(intents)
-                if not isinstance(item, dict) or item.get("op") != "library.query"
+                if not isinstance(item, dict) or item.get("op") not in LOOKUPS
             ]
             result["continue"] = True
             if job["step"] >= MAX_STEPS - 1:
@@ -4343,7 +4368,7 @@ def valid_reply(value):
 def scope_reviews(response, projected):
     """Do not let a host substitute an ID it never received in full."""
     intents = response.get("intents")
-    if not isinstance(intents, list) or _has_library_query(intents):
+    if not isinstance(intents, list) or _has_lookup(intents):
         return response
     for intent in intents:
         if isinstance(intent, dict) and intent.get("op") == "game.review":
@@ -4420,7 +4445,7 @@ def deliver_intents(server, job, memory, result, intents):
     identifier = str(job["id"])
     step_key = ":step:" + str(job["step"]) if job["step"] else ""
     receipts = result.setdefault("_bridge_receipts", [])
-    queries = sum(row.get("op") == "library.query" for row in receipts)
+    queries = sum(row.get("op") in LOOKUPS for row in receipts)
     for index, intent in enumerate(intents[len(receipts) :], start=len(receipts)):
         op = intent.get("op") if isinstance(intent, dict) else None
         receipt = {
@@ -4434,7 +4459,19 @@ def deliver_intents(server, job, memory, result, intents):
             and result.get("continue") is not True
             and valid_reply(result.get("text"))
         )
-        if op == "library.query":
+        if op == "story.query":
+            from bridge import story
+
+            queries += 1
+            try:
+                if (queries > 3 or job["step"] >= MAX_STEPS - 1
+                        or index in result.get("_bridge_rejected", [])):
+                    raise ValueError
+                receipt["result"] = story.query(memory._load_snapshot(), job, intent.get("data"))
+                receipt["ok"] = True
+            except ValueError:
+                receipt["error"] = "story query rejected"
+        elif op == "library.query":
             queries += 1
             snapshot = memory._load_snapshot()
             if (

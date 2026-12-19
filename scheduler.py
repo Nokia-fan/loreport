@@ -427,6 +427,11 @@ def timeline_changed(room, event):
     state = _state(room)
     event_id = event.get("id")
     is_hidden = bool(event.get("hidden"))
+    story_changed = (
+        event["channel"] in ("ic", "system") and event.get("audience") is None and not event.get("acl")
+    )
+    if story_changed:
+        room["storyRevision"] = event.get("revision", room.get("revision", 0) + 1)
     # A moderated trigger must not survive as a stale reference in a batch.
     for sid, queue in list(state.get("hosting", {}).items()):
         for group in queue:
@@ -438,18 +443,28 @@ def timeline_changed(room, event):
     for lane in ("jobs", "drafts", "mentions"):
         works = state.get(lane, {})
         for work_id, work in list(works.items()):
+            # A host can have recalled any earlier public line. Retire its
+            # cached prompt on corrections, even when the trigger is unchanged.
+            host = (story_changed and work["channel"] == "ic" and lane != "mentions"
+                    and room["seats"].get(work["seat"], {}).get("role") == "kp")
             if (
-                work["channel"] == event["channel"]
+                (host or work["channel"] == event["channel"])
                 and (seat := room["seats"].get(work["seat"]))
                 and rooms.visible(room, seat, event)
                 and (
-                    is_hidden
+                    host or is_hidden
                     or event_id is None
                     or (work.get("event") or {}).get("id") == event_id
                     or any(r["id"] == event_id for r in work.get("hostBatch", []))
                 )
             ):
                 del works[work_id]
+                if (host and not is_hidden and lane == "jobs" and "hostBatch" not in work
+                        and (work.get("event") or {}).get("id") != event_id
+                        and not work.get("hasActions") and not _pending_intent_count(work)):
+                    work["id"] = uuid.uuid4().hex
+                    works[work["id"]] = work
+                    continue
                 if event_id is not None:
                     _retry_host_batch(room, state, work, event_id)
                 if lane == "jobs":

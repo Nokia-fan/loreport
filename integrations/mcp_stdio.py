@@ -46,8 +46,7 @@ TOOLS = [
                     "type": "integer",
                     "minimum": 0,
                     "maximum": turn_context.MAX_HISTORY,
-                    "default": turn_context.DEFAULT_HISTORY,
-                    "description": "Prior events, excluding the trigger. Use 0 only when caught up. This also omits notebooks unless detail is true.",
+                    "description": "Prior events, excluding the trigger. Omit for up to 100 events for live IC campaign hosts, 12 otherwise. Use 0 only when caught up. This also omits notebooks unless detail is true.",
                 },
                 "detail": {
                     "type": "boolean",
@@ -247,14 +246,18 @@ def _library_current(directory, source):
         row["result"] for row in job.get("action_receipts", [])
         if isinstance(row, dict) and row.get("op") == "library.query" and "result" in row
     ]
-    if "library" not in snapshot:
-        return not results
+    if "library" not in snapshot and "historyVersion" not in snapshot:
+        return not results and "_story" not in source.get("context", {})
     try:
-        from bridge import wake_transports
+        from bridge import story, wake_transports
+
+        if "historyVersion" in snapshot and not story.scope(snapshot, job):
+            return False
 
         library = wake_transports._library(snapshot, job["channel"])
         if (
-            not library or job["seat"] != snapshot["me"]["id"]
+            (not library and ("library" in snapshot or results))
+            or job["seat"] != snapshot["me"]["id"]
             or not all(wake_transports._library_result(r, snapshot, library) for r in results)
         ):
             return False
@@ -265,7 +268,7 @@ def _library_current(directory, source):
             "room": snapshot["id"],
             "seat": snapshot["me"]["id"],
             "job": job["id"],
-            "version": snapshot["library"]["version"],
+            "version": library["version"] if library else snapshot["historyVersion"],
             "accessRevision": snapshot["accessRevision"],
             "proof": validation["proofs"][job["id"]],
         }
@@ -308,7 +311,7 @@ def pending_turns(directory, *, require_live=False, key=None, skip=()):
     for turn in _local_pending(directory, require_live=require_live, key=key, skip=skip):
         if not _library_current(directory, turn):
             continue
-        if "library" in (turn["context"].get("snapshot") or {}):
+        if {"library", "historyVersion"}.intersection(turn["context"].get("snapshot") or {}):
             # The worker may have changed assignments during the round trip.
             if turn["key"] not in active(directory, require_live=require_live):
                 continue

@@ -2,7 +2,16 @@
 
 **接手位置**　当前位于仓库根目录。这是一个多人联机跑团工作台，人类和 AI 都能担任 KP 或 PL。Python 服务管理房间、骰点与持久化数据，浏览器呈现当前席位获准看到的内容，AI 通过独立的本地 Harness 接入。
 
-## 当前交接点 · 2026-12-19（自动主持复审与真实 Codex 验收）
+## 当前交接点 · 2026-12-19（战役记忆与 Codex 主持续接）
+
+- **范围**　`server.py`、`scheduler.py` 标记公开剧情版本，修订、隐藏和恢复时作废旧主持任务。桥接在 `bridge/story.py`、`story_digest.py` 从当前授权记录提取来源可查的剧情与 NPC 往来，提供 `story.query`。文件交换与 MCP 复验缓存。Codex 监听按原线程编号、回执、席位、权限和剧情版本续接。监听重启后用战役记录重建，旧 Codex 本机历史不随撤回删除。口头修正只作提示，严格失效依赖时间线操作。
+- **复审与回归**　修复 DSH 查阅分发、公开系统事件失效、旧消息恢复顺序和误续接风险。将暂存的源代码用 `git archive "$(git write-tree)"` 导出到独立临时目录。以下三组共 370 通过、5 跳过、0 失败。跳过项涉及 Windows 符号链接权限、POSIX 和 Linux 沙箱。变更 Python 文件的 Ruff 检查与 `git diff --cached --check` 通过。
+  - `PYTHONUTF8=1 py -3.11 -B -m unittest discover -s tests -v -k test_story -k test_auto_host. -k test_bridge_live. -k test_wake_transports. -k test_turn_context. -k test_agent_download. -k test_scheduler. -k test_mcp.`，115 通过，0 跳过。
+  - `PYTHONUTF8=1 py -3.11 -B -m unittest discover -s tests -v -k test_dsh. -k test_wake_listener. -k test_harness_memory. -k test_decision_wake. -k test_portable_bridge. -k test_wake_mentions. -k test_library_bridge.`，96 通过，0 跳过。
+  - `PYTHONUTF8=1 py -3.11 -B -m unittest discover -s tests -v -k test_bridge. -k test_audit_bridge. -k test_bridge_media. -k test_bridge_sandbox. -k test_card_review_bridge. -k test_campaign_library. -k test_codex_routes. -k test_session_model. -k test_persona. -k test_dsh_persona. -k test_persona_files. -k test_agent_setup.`，159 通过，5 跳过。
+- **真实模型**　临时本地服务器和合成数据。运行 `py -3.11 -B tests/kp_story_probe.py --model gpt-6.3-astra`，从 110 条前文以外检索编号并核对同一原生会话，撤回、修订和切战役后分别建立新会话。运行 `py -3.11 -B tests/kp_host_probe.py --model gpt-6.3-astra`，下载版监听实测续接，三人两批共六条输入，按顺序回复两次，无漏项和重复。两项通过，0 跳过。服务端和常驻桥接均需要更新，未部署公网。
+
+## 上一交接点 · 2026-12-19（自动主持复审与真实 Codex 验收）
 
 - **复审**　以 PR #21 初版 `4ff7dbf` 为起点，独立复现并修复三处丢消息风险。临时离线不再删除同席待审草稿、队列或尚未超时的在途任务。修订或隐藏一条输入后，未受影响且尚未执行动作的同组发言使用新任务键优先重排，旧回复失效。等待队列达到 128 组时，仍可接收能放进最后一组的消息。复审复测通过，见 `scheduler.py`、`tests/test_auto_host.py`。
 - **真实模型**　按用户授权在本机临时站点使用下载桥接和真实 Codex。初版及修复版分别验证一次，修复版运行 `py -3.11 -B tests/kp_host_probe.py --model gpt-6.3-astra`。三名临时玩家发送两批各三条场内消息，确认首轮模型进程活跃后发第二批，另有两次同 ID 重试和一条场外干扰。两轮均只产生两个任务、两条回复，六个随机票号按序各出现一次，未带场外标记。未使用真实战役或公网数据。

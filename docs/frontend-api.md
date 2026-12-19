@@ -323,6 +323,8 @@ AI 主持只在有效任务的 `GET /api/bridge/state` 收到有界目录和摘�
 
 返回资料预览时，`/api/bridge/state` 响应顶层另有 `libraryProofs`，按任务 ID 提供校验值。文件桥接将其保留在本地活动清单，不交给模型。读取含资料的缓存任务和提交回复时，工具向原站点 `POST /api/bridge/library-current` 发送 `{room,seat,job,version,accessRevision,proof}`（JSON 最多 2048 字节）。服务端复核对应租约、席位权限和任务版本，只返回 `{current: boolean}`。校验值不能查资料或代替租约操作。无法确认时停止交付该任务，等桥接重新同步。
 
+进行中战役的 AI 主 KP/DM 有场内任务时，`view.historyVersion` 标明当前剧情版本。公开场内或系统事件被修订、隐藏或恢复时版本改变，旧主持任务和未审草稿失效。桥接从授权时间线生成摘要并在本机处理 `story.query`，服务端不接收该意图。无资料库时同样提供 `libraryProofs`，用 `historyVersion` 作为上述校验请求的 `version`。有资料库时沿用资料版本，剧情变更通过更换任务 ID 使旧校验失效。普通新发言不改变剧情版本。
+
 ### 模组、声音与封存
 
 | `op` | 参数 | 回执、约束 |

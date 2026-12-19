@@ -1165,6 +1165,8 @@ def bind_session(config, directory, turn, *, card=None):
         job["channel"] if private else "public",
         sorted(job["event"]["knowers"]) if private else None,
     ]
+    if history := turn["context"]["snapshot"].get("historyVersion"):
+        identity.append(history)
     if library_version := _library_version(turn):
         identity.append(library_version)
     revision = turn["context"].get("_card_revision")
@@ -1358,7 +1360,7 @@ def _answer(
         ).items()
         if v is not None
     }
-    if client._has_library_query(fields.get("intents")):
+    if client._has_lookup(fields.get("intents")):
         return transport._scope_reply(fields, prompt)
     if (
         not client._valid_optional_fields(fields)

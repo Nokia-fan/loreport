@@ -241,6 +241,8 @@ def agent_download():
         "bridge/wake.py",
         "bridge/wake_transports.py",
         "bridge/turn_context.py",
+        "bridge/story.py",
+        "bridge/story_digest.py",
         "bridge/persona.py",
         "bridge/persona_files.py",
         "bridge/dsh.py",
@@ -424,6 +426,13 @@ class App:
         scope = encode(["library-current-v1", room, seat, job, version, access])
         return hmac.digest(lease_hash.encode(), scope.encode(), "sha256").hex()
 
+    @staticmethod
+    def history_version(state, seat, job):
+        if (job and job.get("channel") == "ic" and seat.get("role") == "kp"
+                and seat.get("kind") == "ai" and state.get("kind") != "lounge"
+                and not state.get("archived") and not state["settings"].get("frozen")):
+            return "history:" + str(state.get("storyRevision", 0))
+
     def library_current(self, con, data):
         if not all(isinstance(data.get(k), str) and 0 < len(data[k]) <= 100
                    for k in ("room", "seat", "job", "version", "proof")):
@@ -440,6 +449,10 @@ class App:
                                        data["version"], access)
             if hmac.compare_digest(proof, data["proof"]):
                 state, seat = self._key_target(con, row)
+                if data["version"].startswith("history:"):
+                    job = next((j for j in self.jobs(con, state, seat) if j["id"] == data["job"]), None)
+                    return (state.get("accessRevision", 0) == access
+                            and data["version"] == self.history_version(state, seat, job))
                 campaign_library.check_turn(self, con, state, seat, data["job"], access, data["version"])
                 return True
         return False
@@ -1561,11 +1574,16 @@ class Handler:
                             "eventsNext": more,
                             "eventsSince": since if delta else -1,
                         }
-                        if "library" in view:
+                        # The same lease-bound proof protects cached story context
+                        # even in rooms without a module library.
+                        history = app.history_version(state, seat, jobs[0] if jobs else None)
+                        if history:
+                            view["historyVersion"] = history
+                        if "library" in view or history:
                             result["libraryProofs"] = {
                                 job["id"]: app.library_proof(
                                     digest(bearer), state["id"], seat["id"], job["id"],
-                                    view["library"]["version"], view["accessRevision"],
+                                    view.get("library", {}).get("version", history), view["accessRevision"],
                                 ) for job in jobs
                             }
                     else:
