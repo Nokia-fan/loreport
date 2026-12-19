@@ -475,6 +475,7 @@ def project(turn, args, *, local_documents=False, include_media_paths=True):
         ]
     me = snapshot.get("me") if isinstance(snapshot.get("me"), dict) else None
     my_seat = job.get("seat") or (me.get("id") if me else None)
+    wake.project_host_batch(turn["job"], snapshot, job)
     if "game" in snapshot:
         view["game"] = _game(
             snapshot["game"], my_seat, detail, audience, me=me, focus=wake._review_focus(snapshot, job)
@@ -546,6 +547,8 @@ def project(turn, args, *, local_documents=False, include_media_paths=True):
         external_card(compact)
     result = wake._fields(turn, ("key", "target"))
     result.update(job=job, context=compact)
+    if "hostBatch" in job:
+        compact["hostGuide"] = wake.HOST_GUIDE
     if guide := wake.review_instructions(result):
         compact["reviewGuide"] = guide
     summary = media.public_delivery_summary(

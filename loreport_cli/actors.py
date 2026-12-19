@@ -172,7 +172,7 @@ def register(add):
                 p.add_argument("--admin")
                 p.add_argument("--permissions", nargs="*")
                 p.add_argument("--draft", action=argparse.BooleanOptionalAction)
-                p.add_argument("--wake", choices=("manual","mention","free"))
+                p.add_argument("--wake", choices=("manual","mention","free","host"))
     for cmd in ("list","create","pair","assign","unassign","disconnect"):
         p = add("agent " + cmd, agents, "大厅 AI " + cmd)
         if cmd == "create":

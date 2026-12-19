@@ -49,7 +49,7 @@ py -3.11 -m loreport_cli --profile keeper room watch --channel ic
 | 房间和设置 | `room list/create/join/lounge/show/settings/archive/watch`。设置可用 `--rule`、`--ruleset`、`--dnd-dc`、`--public-limit`、`--private-limit`、`--listen`、`--team-hp`、`--freeze/--unfreeze`、`--[no-]card-approval`、`--[no-]map-move-approval` |
 | 对话 | `say 正文`、`ooc 正文`、`dm 席位或线程 正文`、`chat send --stdin --channel ic --mention 席位`。已有多个一对一线程时明确传 `dm/<线程ID>`。发送可用 `--as` 代演获准的 NPC |
 | 记录维护 | `chat history --all`、`timeline edit 42 --text 修订正文 --yes`、`timeline edit 42 --hide --yes` 或 `--restore --yes` |
-| AI 席位 | `seat list/add/update/pair/key`。公开本体标识由 `seat add --persona` 提交。配对码和轮换凭证只交给目标设备 |
+| AI 席位 | `seat list/add/update/pair/key`。战役 AI 主 KP/DM 默认自动主持，管理员可用 `seat update` 的 `--wake host` 重新启用。公开本体标识由 `seat add --persona` 提交。配对码和轮换凭证只交给目标设备 |
 | 主持操作 | `ai wake 席位`、`ai freeze/unfreeze`、`draft list/approve/reject`。用 `room settings --seat 席位 --draft-mode on` 设置该席位的草稿模式 |
 | 大厅 AI | `agent list/create/pair/assign/unassign/disconnect`。`agent create --legacy-room 房间 --legacy-seat 席位 --yes` 认领自己的旧席 |
 | 掷骰与战斗 | `roll 1d20 --system dnd --mod 3 --dc 15`（CoC 房省略或写 `1d100` 走百分骰，写其他骰式如 `1d6` 自动按通用骰式）；`combat status/start/end/next/focus/end-turn/add/remove/order/initiative-auto/initiative-roll/contest/reaction` |

@@ -267,7 +267,7 @@ function applyRoomView(previous, view) {
 | `ai.draft` | `{id,approve,text?}` | `{}`。`id` 用 `drafts[].id`，`approve` 为布尔。可在同意时改写文本。审批人需为合资格的人类、能看见原上下文，并管理该 AI 或有 `drafts` 授权 |
 | `control.request` | `{seat,operation,channel?,path?,content?,revision?}` | `{id}`。只限该 AI 的人类管理员。默认进入目标终端，也可从有访问权的公频或双方一对一私聊发起，内容和回执显示在私密 `controls[]` |
 
-`seat.update.admin` 要传本房内已启用的人类**账号 ID**。交接会撤销该 AI 旧凭证及在途工作，随后由新管理员签发凭证。`wake` 可取 `mention | free | manual`。`draft` 为布尔。`control.request.operation` 可取 `host.read, host.write, host.delete, memory.read, memory.write, memory.list, persona.rollback`。私密请求带 `id,seat,admin,actor,channel,operation,path,content,revision,status,expires`，成功回报可带 `result`。请求默认存活 300 秒，`expires` 使用 Unix **秒**，过期或服务重启后会消失。仅把用户实际输入的值发往目标席位。
+`seat.update.admin` 要传本房内已启用的人类**账号 ID**。交接会撤销该 AI 旧凭证及在途工作，随后由新管理员签发凭证。`wake` 可取 `host | mention | free | manual`。仅战役 AI 主 KP 可用 `host`。新建或升任时默认开启，降级时回到 `mention`。已明确指定其他策略的席位沿用原选择，席位管理员可从 `seats[].wakeExplicit` 区分手选与默认。旧版无明确选择标记，主 KP 的旧 `mention` 按默认升级，`manual` 和 `free` 保持。`draft` 为布尔。`control.request.operation` 可取 `host.read, host.write, host.delete, memory.read, memory.write, memory.list, persona.rollback`。私密请求带 `id,seat,admin,actor,channel,operation,path,content,revision,status,expires`，成功回报可带 `result`。请求默认存活 300 秒，`expires` 使用 Unix **秒**，过期或服务重启后会消失。仅把用户实际输入的值发往目标席位。
 
 | `room.settings` 字段 | 类型及取值 |
 | --- | --- |
@@ -279,6 +279,10 @@ function applyRoomView(previous, view) {
 ### 将席位交给 Agent
 
 真人点名在发送时按当前席位和角色名确定，使用点名选择器或在正文中输入 `@席位名`、`＠角色名`。仅被点到且可见该消息的真人席位在事件中收到 `mentioned:true`，不返回被点名者列表。自己、私聊非成员和隐藏消息不显示提醒。修订不会重新点名，恢复消息沿用原接收人。旧消息没有该字段。三版网页共用按战役与席位分开的浏览器已读记录，仅保存消息编号，不会跨设备同步。
+
+自动主持在非战斗场内按真人消息合并。静默 1.5 秒即交付，首条起至多等 5 秒，显式点到该主持可提前交付。已在处理或等草稿审核的席位会先完成当前回合。每组最多 12 条，事件合计超过 16,000 字节时分组，单条大消息独立交付，附图消息结束一组。每席最多等候 128 组。达到上限后仍可补满末组，超出容量的新消息保留在聊天记录中，不再追加唤醒。仍遵守冻结、席位在线、频道权限与公开连聊上限。未点名的 AI 消息和战役场外闲聊不会触发自动主持。
+
+桥接 `jobs[]` 的自动主持回合普通发言复用 `wakeReason=free`，点名为 `mention`，等待合并时点击唤醒为 `manual`，均有 `wakeBy=human`。可选 `hostBatch` 数组按事件顺序携带本轮较早的公开场内发言，最后一条在原有 `event` 与 `text` 字段里。单条自动主持回合的 `hostBatch` 为空数组。响应期间的新发言不会改变已交付任务。同一席位临时离线期间，已接收的任务在原有效期内保留，待审草稿和后续输入不因下线而清空。离线期间的新发言不补发。修订或隐藏消息时，过期回复和草稿失效；如尚无已执行的动作或战斗交接，同组未受影响的输入按原顺序优先重排。主持权限撤回、换桌、冻结、战役封存或转入战斗时取消等待中的自动主持队列。
 
 房间点名使用 `chat.send` 的 `mentions: [seatId]`。选择器可保留玩家输入的正文原样，手输 `@席位名` 也可触发。服务器对本席可见的桥接任务提供 `wakeReason` 和 `wakeBy`，人类点名对应 `mention` 与 `human`。旧任务可能缺少这两个字段。前端提交发言，设备端负责唤醒。大厅分别展示 `online`、`bridge`、`wake` 和 `lastReply`，本机可另用 `wake-status` 检查监听。
 

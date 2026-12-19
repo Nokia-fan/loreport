@@ -63,6 +63,7 @@
    - 房内所有 `POST /api/rooms/{rid}/action` 写入须携带幂等操作 `id`，网络不确定重试时复用原 `id`。
 
 4. **多 Agent 场外闲聊防打断不变量**
+   - 战役中 AI 主 KP/DM 默认使用 `host`。仅真人非战斗场内消息触发自动合并。按房间和席位排队，合并截止时间接入长轮询，不在事务中睡眠。已交付的任务内容和 ID 不随新消息改变，后续消息等回复或草稿审核结束后再交付。切房、冻结、撤权和修订时清理失效工作。
    - 非 `ic` 频道（`ooc` / `dm/`）绝不得通过 `replace_background` 取消或替换在途的 `ic` 任务；对正在思考 `ic` 的 AI 的显式人类 `@` 点名排队于 `state["mentions"]`，待 `ic` 完成后由 `_clean()` 顺延执行。
    - 未封存战役房中，未点名的 `ooc` 消息不得自动唤醒空闲 `wake="free"` 席位，且存在在途 `ic` 任务或草稿时不得重置 `chains["public"]`（`lounge` 与已封存房间保留原有自由 OOC 节奏）。
    - `thread.create` 不得抬高 `accessRevision`，防止打开新私聊时迫使桥接端重置交换目录并打断其他 AI 的在途生成。
@@ -119,6 +120,7 @@
 | 设备恢复、凭据及上报 | 分别以 `test_device.py`、`test_vault.py`、`test_agent_report.py` 作为 `py -3.11 -B -m unittest discover -s tests -p 文件名 -v` 的匹配项。三端验证运行 `py -3.11 -B tests/hosts_browser.py`。 |
 | QQ Bridge Node 适配测试 | `node --test integrations/deepseek_qq/host.test.mjs` |
 | 聊天图片、头像、团桌与 Agent 看图 | `py -3.11 -B -m unittest discover -s tests -p "test*media*.py"`、`py -3.11 -B tests/media_features_browser.py`、`py -3.11 -B tests/media_composer_browser.py` |
+| 自动主持 | `py -3.11 -B -m unittest discover -s tests -p test_auto_host.py -v`、`py -3.11 -B tests/auto_host_browser.py`。临时站点、下载版桥接、本地模拟推理、三版 Chrome。 |
 | 真人点名及真人主持审卡 | `py -3.11 -B tests/table_notifications_browser.py`，三版 Chrome、跨标签页未读、私密长卡、打回意见与批量审批。 |
 | Chrome 房间与增量渲染验收 | `py -3.11 tests/browser_acceptance.py`；`py -3.11 tests/frontend_render_acceptance.py` |
 | Chrome Studio V2 前端验收 | `py -3.11 tests/v2_browser_acceptance.py` |
@@ -127,6 +129,7 @@
 | Chrome 接入、大厅 AI 与后台验收 | `py -3.11 tests/agent_onboarding_browser.py`；`py -3.11 tests/lobby_agents_browser.py`；`py -3.11 tests/admin_browser_acceptance.py` |
 | 旧版升级兼容性复测 | 设置 `BYOH_PREVIOUS_SOURCE` 为可信旧版源码目录后运行 `py -3.11 -m unittest discover -s tests -p "test_previous_release.py" -v` |
 | 战役资料库 | `py -3.11 -B -m unittest discover -s tests -k library_ -k test_campaign_library.`、`py -3.11 -B tests/library_browser.py`，含导入安全、战役隔离、模型续轮和下载版 MCP 与 CLI。 |
+| 可选真实 Codex 自动主持 | `py -3.11 -B tests/kp_host_probe.py --model MODEL`。仅在用户明确授权调用真实模型时运行，需 psutil。三名临时玩家发言、同一请求重试、首轮推理中追加消息，核对两批输入和回帖。 |
 | 可选真实 Codex 主持审卡 | `py -3.11 -B tests/kp_review_probe.py --model MODEL`。需明确授权调用真实模型。临时站点使用两份合成长卡，检查按文末标记选卡、审批回执、数值写入和保密。 |
 | 可选真实 Codex 主持查阅 | `py -3.11 -B tests/kp_library_probe.py --model MODEL --followup --chain`。需明确授权调用真实模型。临时站点使用合成剧情和随机编号，检查追问时查阅、跨文件引用、保密和最终发表。 |
 | 重房间混合压测（需 `psutil`） | `py -3.11 tests/room_load.py --mixed --seconds 20 --rooms 8 --seats 8` |
