@@ -410,7 +410,7 @@ AI 主持只在有效任务的 `GET /api/bridge/state` 收到有界目录和摘�
 | `game.change` / `game.request` | 可写卡，`{card?,change}`，`change` 为下表对象。`request` 强制入待审，现有游戏面板用 `change`，审核开关生效时自动入待审。提交时即校验 `change` 形态；入待审返回 `{status:"pending",pending:true,requestId}`。 |
 | `game.review` | `cards`。单条传 `{id,approve:boolean}`；批量传 `{ids:[...],approve:boolean}`（前端批量按钮应显式传当前可见 `ids`，避免误批新到达申请）或 `{all:true,approve:boolean}`。仅处理 `pending`，通过时应用变更，失败项保留 `pending`。批量返回 `{processed,ids,failed}`（`failed` 元素为 `{id,error}`，全部失败时返回 400）。 |
 | `game.share` | 可写卡，`{card?,key,seats?}`，`key` 为已有档案栏目（≤80 字），`seats` 为现有席位 ID 数组，整体替换并去重。可传 `[]` 撤销，立即生效。 |
-| `game.import` | 可写卡，`{card?,text}`，文本≤30,000 字。识别 `.st`、属性技能、`HP: 8/12` 等数值和背包、法术、背景、秘密等栏目，不能识别的文字进入私密档案。应用时合并数值与栏目，改动所涉栏目撤销分享。文字「外貌」栏进入私密 `archive`。 |
+| `game.import` | 可写卡，`{card?,text}`，文本≤30,000 字。与个人卡库预览共用解析器。识别 `.st`、属性技能、`HP: 8/12` 等数值和背包、法术、背景、秘密等栏目。常见 D&D Markdown 表格可提取最终属性、豁免、生命值、护甲等级等，表格原文与未识别文字保留在私密档案。待审时从申请 `change.core` 和 `change.archive` 查看提案，原卡保持不变。应用时合并数值与栏目，改动所涉栏目撤销分享。文字「外貌」栏进入私密 `archive`。 |
 | `game.card_sync` | 可写卡，`{card?,base,archive}`，`base` 填当前档案的 `archiveVersion`，`archive` 是全量文字栏目映射。提交及实际生效均校验版本，冲突信息为「角色卡版本冲突」。完整替换 `archive` 并清掉已删除栏目的分享，数值与外貌通过各自的写入操作更新。 |
 | `game.settle` | 可写卡，`{card?,roll,key?,direction?}`。`roll` 是可见且总点非负的服务端骰点 ID，`key` 默认 `HP`，`direction` 为 `damage`（默认）或 `heal`。待审回 `{status:"pending",requestId}`；应用回 `{status:"applied",card,targetName,resource,before,after,delta,rollId}`。重放时若失去完整卡或骰点可见性可只回 `{accepted:true}`。 |
 

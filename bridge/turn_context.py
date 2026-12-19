@@ -252,6 +252,9 @@ def _receipts(receipts, game, audience, detail, *, me=None, seat=None):
                 row["result"] = wake._fields(
                     answer, ("id", "total", "result", "expression")
                 )
+        elif row.get("op") == "game.review" and isinstance(answer, dict) and len(wake._encode(answer)) <= 2000:
+            # Keep the disposition even if unrelated actions consumed the budget.
+            row["result"] = wake._fields(answer, ("id", "approve", "processed", "failed"))
         elif answer is not None:
             size = len(wake._encode(answer))
             if size <= budget:
@@ -263,7 +266,7 @@ def _receipts(receipts, game, audience, detail, *, me=None, seat=None):
     return selected
 
 
-def _game(game, seat, detail, audience, *, me=None):
+def _game(game, seat, detail, audience, *, me=None, focus=()):
     combat_gm = wake._has_perm(me, "combat")
     result = wake._fields(
         game, ("mode", "round", "current", "ended", "collecting", "reaction", "proxy")
@@ -306,21 +309,16 @@ def _game(game, seat, detail, audience, *, me=None):
             else:
                 row.setdefault("omitted", []).append(field)
         result["cards"].append(row)
-    if detail:
-        if "macros" in game and len(wake._encode(game["macros"])) <= 16000:
-            result["macros"] = game["macros"]
-        if isinstance(game.get("requests"), list):
-            if len(wake._encode(game["requests"])) <= 16000:
-                result["requests"] = game["requests"]
-            else:
-                relevant = wake._select_requests(
-                    game["requests"], me, seat, limit=50, budget=16000
-                )
-                if relevant:
-                    result["requests"] = relevant
-    elif isinstance(game.get("requests"), list):
+    if detail and "macros" in game and len(wake._encode(game["macros"])) <= 16000:
+        result["macros"] = game["macros"]
+    if isinstance(game.get("requests"), list):
+        budget = 16000 if detail else 4000
+        if wake._has_perm(me, "cards") and any(
+            isinstance(r, dict) and r.get("status") == "pending" for r in game["requests"]
+        ):
+            budget = 600 * 1024 if detail else wake.REVIEW_BYTES
         relevant = wake._select_requests(
-            game["requests"], me, seat, limit=10, budget=4000
+            game["requests"], me, seat, limit=50 if detail else 10, budget=budget, focus=focus
         )
         if relevant:
             result["requests"] = relevant
@@ -479,7 +477,7 @@ def project(turn, args, *, local_documents=False, include_media_paths=True):
     my_seat = job.get("seat") or (me.get("id") if me else None)
     if "game" in snapshot:
         view["game"] = _game(
-            snapshot["game"], my_seat, detail, audience, me=me
+            snapshot["game"], my_seat, detail, audience, me=me, focus=wake._review_focus(snapshot, job)
         )
     if "action_receipts" in job:
         job["action_receipts"] = _receipts(
@@ -548,6 +546,8 @@ def project(turn, args, *, local_documents=False, include_media_paths=True):
         external_card(compact)
     result = wake._fields(turn, ("key", "target"))
     result.update(job=job, context=compact)
+    if guide := wake.review_instructions(result):
+        compact["reviewGuide"] = guide
     summary = media.public_delivery_summary(
         media_state, include_paths=include_media_paths
     )

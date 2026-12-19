@@ -112,6 +112,54 @@ class LiveBridgeTests(unittest.TestCase):
         self.human("seat.update", {"seat": self.seat, "role": "kp"})
         return route, inventory["version"], inventory["files"][0]["id"]
 
+    def test_review_receipts_for_wrong_id_and_stale_archive(self):
+        self.human("seat.update", {"seat": self.seat, "role": "kp"})
+        self.human("room.settings", {"cardApproval": True})
+        player = Player(self.browser.base)
+        player.api("/api/register", {"name": "船长", "password": "fixture-password"})
+        rid = self.room_id
+        path = "/api/rooms/" + rid
+        player.api("/api/join", {"invite": self.browser.api(path)["invite"]})
+        player.action(rid, "game.card_create", {"name": "水手"})
+        card = player.api(path)["game"]["cards"][0]
+        req = player.action(rid, "game.card_sync", {
+            "base": card["archiveVersion"], "archive": {"经历": "未经审核的档案"},
+        })["requestId"]
+        self.human("game.change", {
+            "card": card["id"], "change": {"kind": "archive", "key": "经历", "value": "新档案"},
+        })
+        job = self.wake()
+        with self.assertRaises(HTTPFailure) as exc:
+            self.server.action("game.review", {"id": card["id"], "approve": True},
+                               "wrong-id", job=job["id"])
+        self.assertEqual(exc.exception.status, 400)
+        self.assertIn("申请", exc.exception.review_reason)
+        adapter = FileAdapter(self.root / "exchange")
+
+        def sync():
+            process_once(self.server, self.memory, adapter, self.owner["id"], self.policy)
+
+        sync()
+        turn = mcp_stdio.tool(adapter.root, "next_turn", {})
+        self.assertIn("未经审核的档案", json.dumps(turn, ensure_ascii=False))
+        mcp_stdio.tool(adapter.root, "reply", {
+            "key": turn["key"], "text": "错误的提前确认",
+            "intents": [{"op": "game.review", "data": {"requestId": req, "approved": True}}],
+        })
+        sync()
+        sync()
+        follow = mcp_stdio.tool(adapter.root, "next_turn", {})
+        receipt = follow["job"]["action_receipts"][0]
+        self.assertFalse(receipt["ok"])
+        self.assertIn("版本", receipt["error"])
+        mcp_stdio.tool(adapter.root, "reply", {"key": follow["key"], "text": "档案已变更，请重新提交"})
+        sync()
+        state = player.api(path)
+        self.assertEqual(state["game"]["requests"][0]["status"], "pending")
+        self.assertEqual(state["game"]["cards"][0]["archive"]["经历"], "新档案")
+        self.assertEqual([e["text"] for e in state["events"] if e["seat"] == self.seat
+                          and e["channel"] == "ic"], ["档案已变更，请重新提交"])
+
     def test_library_probe_rechecks_role_job_and_version(self):
         route, version, fid = self.library_fixture()
         self.assertNotIn("library", self.server.state()["view"])

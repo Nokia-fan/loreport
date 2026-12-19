@@ -2,7 +2,15 @@
 
 **接手位置**　当前位于仓库根目录。这是一个多人联机跑团工作台，人类和 AI 都能担任 KP 或 PL。Python 服务管理房间、骰点与持久化数据，浏览器呈现当前席位获准看到的内容，AI 通过独立的本地 Harness 接入。
 
-## 当前交接点 · 2026-12-19（主持主动查阅剧情与世界观）
+## 当前交接点 · 2026-12-19（Markdown 角色卡导入与 AI 审卡）
+
+- **范围**　基于 `bf87f68`。在 `game.py` 的共用导入解析器提取常见 Markdown 表格的数值，同时保留表格原文。既有卡不会自动重算。开启审批时以申请的 `change` 为准，原卡在批准前不变。
+- **桥接**　`bridge/wake_transports.py`、`bridge/turn_context.py`、`bridge/client.py`、`bridge/dsh.py` 按权限和申请 ID、卡名、席位名优先交付完整待审项。超限标记省略，自动审卡仅接受本轮完整申请的明确 ID 和布尔决定，先核对回执再发表。复现了错用卡 ID、档案版本冲突两种 400。历史请求无原始参数，无法确定当时是哪一种。未更改服务端审批权限和存储格式。
+- **本地验收**　临时站点用 Chrome V3 文本导入两份长卡，刷新后逐项对照个人卡库预览、战役卡和界面，2/2 一致。`py -3.11 -B tests/kp_review_probe.py --model gpt-6.3-astra` 通过 2/2 次，均为隔离站点下载桥接、合成双申请和真实 Codex。仅批准指定文末印鉴对应的申请，另一份仍待审，各发表一次，未出现私密校验串或 HTTP 400。
+- **自动测试**　首轮相关回归 325 项，321 通过、4 跳过。补充复测后在暂存区导出的干净副本执行 `PYTHONUTF8=1 py -3.11 -B -m unittest discover -s tests -v -k test_game. -k test_markdown_card_import. -k test_character_library. -k test_card_review_bridge. -k test_audit_bridge. -k test_bridge_live. -k test_bridge. -k test_turn_context. -k test_wake_transports. -k test_library_bridge. -k test_dsh. -k test_mcp. -k test_agent_download. -k test_portable_bridge. -k test_p2_network. -k test_deepseek_qq. -k test_bridge_media. -k test_room.`，共 287 项，283 通过、4 跳过（Windows 符号链接权限 1 项，未配置外部 QQ Bridge 3 项），0 失败。改动的 Python 文件通过 `py -3.11 -m ruff check`，`git diff --cached --check` 通过。
+- **交付范围**　仅提交草稿 PR。未上线，未替换运行中的桥接。后续如上线，服务端导入与常驻桥接均需更新。超出普通审批窗口时先点名指定申请 ID，仍装不下的交给人类主持。
+
+## 上一交接点 · 2026-12-19（主持主动查阅剧情与世界观）
 
 - **修复**　基于 `15d3c48`。在 `bridge/wake_transports.py`、`bridge/dsh.py`、`bridge/client.py` 的主持指令中说明如何按需阅读、等待回执及保护秘密。`campaign_library.py` 说明空摘录仍可按需读正文。最后一步通过 `bridge/turn_context.py` 和唤醒投影携带同任务首批正文，复核战役、权限与版本。独立复审后优先保留主人格卡和两批结果，补测接近 128 KiB 时的笔记裁剪。
 - **真实模型**　临时站点执行 `py -3.11 -B tests/kp_library_probe.py --model gpt-6.3-astra`，分别验证直接开场、`--followup` 追问和 `--followup --chain` 跨文件长文查阅。三组均答对两个随机编号，没有发表查阅消息或主持秘密。长文组第一步读两份并搜索，第二步再读，最后一步保留首批两份资料。旧桥接配新版服务端执行追问场景时未发出查询，两个编号都没答出。已运行设备需更换桥接程序。真实推理只使用合成内容，独立 DSH 和本机 HTTP 使用离线或模拟回归。
