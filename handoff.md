@@ -2,7 +2,15 @@
 
 **接手位置**　当前位于仓库根目录。这是一个多人联机跑团工作台，人类和 AI 都能担任 KP 或 PL。Python 服务管理房间、骰点与持久化数据，浏览器呈现当前席位获准看到的内容，AI 通过独立的本地 Harness 接入。
 
-## 当前交接点 · 2026-12-19（Markdown 角色卡导入与 AI 审卡）
+## 当前交接点 · 2026-12-19（真人点名与主持审卡）
+
+- **范围**　基于 PR #20 的 `3a58493`，本地分支 `codex/human-mentions-and-card-review`。未修改远端 PR，未部署。保留先前未提交的部署说明及 HTTPS 测试改动。
+- **点名**　`room.py` 在发送时绑定有权接收的真人席位，投影只返回本人 `mentioned:true`。三版共用 `web/mentions.js`，高亮、跨频道跳转、可见已读和跨标签页同步均按战役与席位区分。已读只在本浏览器保存消息编号，历史事件不补算。AI 调度逻辑不变。
+- **审卡**　`web/card-review.js` 在角色面板顶部按申请 ID 更新待审队列，展示数值前后对比、完整档案和操作按钮，支持带意见打回。批量操作先确认明确 ID，按实际处理数提示。`game.py` 校验单条打回意见，原申请仅申请人和有审卡权限的席位可见。详情见 `docs/frontend-api.md`。
+- **验证**　`PYTHONUTF8=1 py -3.11 -B -m unittest discover -s tests -v -k test_game. -k test_room. -k test_wake_mentions. -k test_room_hot_paths. -k test_p2_network. -k test_character_library. -k test_helpers. -k test_card_review_bridge. -k test_bridge_live. -k test_portable_bridge. -k test_frontend. -k test_v2. -k test_v3. -k test_media.` 共 163 项，全部通过。使用 `py -3.11 -B tests/<脚本>.py` 在临时站点运行 `table_notifications_browser`、`browser_acceptance`、`frontend_render_acceptance`、`v2_browser_acceptance`、`v3_browser_acceptance`、`personal_cards_browser`，6/6 通过。专项覆盖三版真人审卡、打回意见可见范围、跨标签页乱序已读、回看不抢滚动、长卡、批审取消与确认、390px 宽度批准。Ruff、7 个 JS 文件的 `node --check` 与 `git diff --check` 通过。
+- **独立审查**　PR #20 固定提交存在两处待处理的边界问题。批审覆盖后同卡剩余申请可能自动取消，AI 回执只检查失败数会误报全部执行。Markdown 长围栏内的短围栏可能使示例数值进入角色卡。此次仅审查 PR，未改这两处。
+
+## 上一交接点 · 2026-12-19（Markdown 角色卡导入与 AI 审卡）
 
 - **范围**　基于 `bf87f68`。在 `game.py` 的共用导入解析器提取常见 Markdown 表格的数值，同时保留表格原文。既有卡不会自动重算。开启审批时以申请的 `change` 为准，原卡在批准前不变。
 - **桥接**　`bridge/wake_transports.py`、`bridge/turn_context.py`、`bridge/client.py`、`bridge/dsh.py` 按权限和申请 ID、卡名、席位名优先交付完整待审项。超限标记省略，自动审卡仅接受本轮完整申请的明确 ID 和布尔决定，先核对回执再发表。复现了错用卡 ID、档案版本冲突两种 400。历史请求无原始参数，无法确定当时是哪一种。未更改服务端审批权限和存储格式。

@@ -278,6 +278,8 @@ function applyRoomView(previous, view) {
 
 ### 将席位交给 Agent
 
+真人点名在发送时按当前席位和角色名确定，使用点名选择器或在正文中输入 `@席位名`、`＠角色名`。仅被点到且可见该消息的真人席位在事件中收到 `mentioned:true`，不返回被点名者列表。自己、私聊非成员和隐藏消息不显示提醒。修订不会重新点名，恢复消息沿用原接收人。旧消息没有该字段。三版网页共用按战役与席位分开的浏览器已读记录，仅保存消息编号，不会跨设备同步。
+
 房间点名使用 `chat.send` 的 `mentions: [seatId]`。选择器可保留玩家输入的正文原样，手输 `@席位名` 也可触发。服务器对本席可见的桥接任务提供 `wakeReason` 和 `wakeBy`，人类点名对应 `mention` 与 `human`。旧任务可能缺少这两个字段。前端提交发言，设备端负责唤醒。大厅分别展示 `online`、`bridge`、`wake` 和 `lastReply`，本机可另用 `wake-status` 检查监听。
 
 人类发言的可选 `agentMentions` 数组只列出当前频道中可发言且被点名的 AI。每项含 `seat` 和 `status`。`scheduled` 已安排，`queued` 已排队，`connecting` 暂存至新桌接入（`expiresInMs` 是首次接收时的剩余毫秒数），`not_sent` 只保存了聊天，另有 `reason`，取值为 `offline`、`already_waiting`、`manual`、`limit` 或 `unavailable`。同一操作 ID 重试复用原回执，不会延长暂存时间。回复是否发表仍由实际事件和审核结果确定。
@@ -408,7 +410,7 @@ AI 主持只在有效任务的 `GET /api/bridge/state` 收到有界目录和摘�
 | `game.spawn_template` | `modules` + `cards`，`{template,name?,initiative?,hidden?,score?}`，仅接受 `npc` / `monster` 模板。继承结构字段，模组文字写入私密「模板备注」栏目。省略名称使用模板名；`initiative:false`、`hidden:true`、`score:0`。`initiative:true` 另需 `combat`，创建与角色卡同 ID 的先攻单位。返回 `{card,unit}`，未加先攻时 `unit:null`。入口在资料面板。 |
 | `game.st` | 可写卡，`{card?,text}`，1–100 个不重名数值，文本≤4,000 字，支持紧贴/冒号/空格混写、含空格与连字符属性名及负值（如 `.st 力量60敏捷:50 First-Aid 50 HP-2`）。待审核时合并为单条原子 `st_batch` 申请并返回 `{status:"pending",pending:true,requestId}`。 |
 | `game.change` / `game.request` | 可写卡，`{card?,change}`，`change` 为下表对象。`request` 强制入待审，现有游戏面板用 `change`，审核开关生效时自动入待审。提交时即校验 `change` 形态；入待审返回 `{status:"pending",pending:true,requestId}`。 |
-| `game.review` | `cards`。单条传 `{id,approve:boolean}`；批量传 `{ids:[...],approve:boolean}`（前端批量按钮应显式传当前可见 `ids`，避免误批新到达申请）或 `{all:true,approve:boolean}`。仅处理 `pending`，通过时应用变更，失败项保留 `pending`。批量返回 `{processed,ids,failed}`（`failed` 元素为 `{id,error}`，全部失败时返回 400）。 |
+| `game.review` | `cards`。单条传 `{id,approve:boolean}`。单条打回可附 `feedback`（至多 500 字），保存在原申请中，只有申请人和有 `cards` 权限的席位可读。时间线只提示查看意见，不带正文。批量传 `{ids:[...],approve:boolean}`（前端批量按钮应显式传当前可见 `ids`，避免误批新到达申请）或 `{all:true,approve:boolean}`。仅处理 `pending`，通过时应用变更，失败项保留 `pending`。批量返回 `{processed,ids,failed}`（`failed` 元素为 `{id,error}`，全部失败时返回 400）。覆盖带入可取消同卡其他申请，判断完成数量时将 `processed` 与提交的 ID 总数对照。 |
 | `game.share` | 可写卡，`{card?,key,seats?}`，`key` 为已有档案栏目（≤80 字），`seats` 为现有席位 ID 数组，整体替换并去重。可传 `[]` 撤销，立即生效。 |
 | `game.import` | 可写卡，`{card?,text}`，文本≤30,000 字。与个人卡库预览共用解析器。识别 `.st`、属性技能、`HP: 8/12` 等数值和背包、法术、背景、秘密等栏目。常见 D&D Markdown 表格可提取最终属性、豁免、生命值、护甲等级等，表格原文与未识别文字保留在私密档案。待审时从申请 `change.core` 和 `change.archive` 查看提案，原卡保持不变。应用时合并数值与栏目，改动所涉栏目撤销分享。文字「外貌」栏进入私密 `archive`。 |
 | `game.card_sync` | 可写卡，`{card?,base,archive}`，`base` 填当前档案的 `archiveVersion`，`archive` 是全量文字栏目映射。提交及实际生效均校验版本，冲突信息为「角色卡版本冲突」。完整替换 `archive` 并清掉已删除栏目的分享，数值与外貌通过各自的写入操作更新。 |

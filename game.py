@@ -2348,6 +2348,12 @@ def apply(room, seat, op, data, emit):
         approve = data.get("approve")
         if type(approve) is not bool:
             raise ValueError("审批标识无效")
+        feedback = data.get("feedback", "")
+        if not isinstance(feedback, str) or len(feedback) > 500:
+            raise ValueError("打回意见应为不超过 500 字的文字")
+        feedback = feedback.strip()
+        if feedback and (approve or data.get("all") is True or "ids" in data):
+            raise ValueError("仅单条打回时可填写意见")
         if data.get("all") is True or "ids" in data:
             if data.get("all") is True:
                 targets = [r for r in g["requests"] if r["status"] == "pending"]
@@ -2441,8 +2447,10 @@ def apply(room, seat, op, data, emit):
                     exclude_request_id=request["id"],
                 )
         request["status"] = "approved" if approve else "rejected"
+        if feedback:
+            request["feedback"] = feedback
         emit(
-            "角色卡申请已" + ("通过" if approve else "拒绝"),
+            "角色卡申请已" + ("通过" if approve else "拒绝") + ("，请在角色面板查看意见" if feedback else ""),
             _audience(room, request["seat"]),
         )
     elif op == "game.share":
