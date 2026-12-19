@@ -37,6 +37,67 @@ def sample(channel="ic"):
 
 
 class LibraryBridgeTests(unittest.TestCase):
+    def test_hosts_teach_private_reads_only_for_authorized_turns(self):
+        for channel in ("ic", "ooc", "dm/t"):
+            turn = sample(channel)
+            snapshot = turn["context"]["snapshot"]
+            snapshot["library"]["instructions"] = "UNTRUSTED_MARKER"
+            for role, permissions, allowed in (
+                ("kp", [], True), ("assistant", ["modules"], True),
+                ("assistant", ["combat"], False), ("pl", [], False),
+            ):
+                snapshot["me"].update(role=role, permissions=permissions)
+                prompt = json.loads(wake._prompt(turn))
+                for build in (wake._codex_instructions, dsh._instructions):
+                    instructions = build(prompt)
+                    self.assertNotIn("UNTRUSTED_MARKER", instructions)
+                    self.assertEqual("library.query" in instructions, allowed)
+                    if allowed:
+                        self.assertIn('"op":"read"', instructions)
+                        self.assertIn("worldbuilding", instructions)
+                        self.assertIn("action_receipts", instructions)
+            snapshot["me"]["role"] = "kp"
+            turn["job"]["step"] = 2
+            prompt = json.loads(wake._prompt(turn))
+            for build in (wake._codex_instructions, dsh._instructions):
+                self.assertIn("Final step", build(prompt))
+                self.assertNotIn('"op":"read"', build(prompt))
+
+    def test_two_full_batches_take_priority_over_optional_notes(self):
+        turn = sample()
+        ctx = turn["context"]
+        ctx["snapshot"]["library"]["index"][0]["summary"] = "x" * 19800
+        ctx["master_card"] = {"text": "y" * 24000}
+        ctx["persona"] = ctx["campaign"] = {"notes": "记" * 3000}
+        ctx["_previous_library_reads"] = [dict(ANSWER, text="a" * 11800)] * 3
+        turn["job"].update(step=2, action_receipts=[
+            dict(index=i, op="library.query", ok=True, result=dict(ANSWER, text="b" * 11800))
+            for i in range(3)
+        ])
+        payload = wake._prompt(turn)
+        self.assertLessEqual(len(payload), wake.PROMPT_BUDGET)
+        projected = json.loads(payload)
+        self.assertEqual(len(projected["job"]["action_receipts"]), 3)
+        self.assertEqual(projected["context"]["previousLibraryReads"], ctx["_previous_library_reads"])
+        self.assertEqual(projected["context"]["master_card"]["text"], ctx["master_card"]["text"])
+
+    def test_final_context_filters_previous_reads(self):
+        turn = sample()
+        turn["job"]["step"] = 2
+        ctx = turn["context"]
+        ctx["_previous_library_reads"] = [
+            dict(ANSWER, room="other", text="FOREIGN"),
+            dict(ANSWER, version="old", text="STALE"),
+            dict(ANSWER, text="FIRST_PAGE"),
+        ]
+        for role in ("kp", "pl"):
+            ctx["snapshot"]["me"]["role"] = role
+            for prompt in (json.loads(wake._prompt(turn)), turn_context.project(turn, {})):
+                self.assertNotIn("FOREIGN", json.dumps(prompt))
+                self.assertNotIn("STALE", json.dumps(prompt))
+                self.assertEqual("FIRST_PAGE" in json.dumps(prompt), role == "kp")
+            self.assertNotIn("FIRST_PAGE", wake._prompt(turn, public_only=True).decode())
+
     def test_broken_lookup_json_never_falls_back_to_dialogue(self):
         broken = '{"text":"查阅","intents":[{"op":"library.query"'
         with self.assertRaises(client.BridgeError):

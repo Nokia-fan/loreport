@@ -2,7 +2,13 @@
 
 **接手位置**　当前位于仓库根目录。这是一个多人联机跑团工作台，人类和 AI 都能担任 KP 或 PL。Python 服务管理房间、骰点与持久化数据，浏览器呈现当前席位获准看到的内容，AI 通过独立的本地 Harness 接入。
 
-## 当前交接点 · 2026-12-18（战役资料库审查修复）
+## 当前交接点 · 2026-12-19（主持主动查阅剧情与世界观）
+
+- **修复**　基于 `15d3c48`。在 `bridge/wake_transports.py`、`bridge/dsh.py`、`bridge/client.py` 的主持指令中说明如何按需阅读、等待回执及保护秘密。`campaign_library.py` 说明空摘录仍可按需读正文。最后一步通过 `bridge/turn_context.py` 和唤醒投影携带同任务首批正文，复核战役、权限与版本。独立复审后优先保留主人格卡和两批结果，补测接近 128 KiB 时的笔记裁剪。
+- **真实模型**　临时站点执行 `py -3.11 -B tests/kp_library_probe.py --model gpt-6.3-astra`，分别验证直接开场、`--followup` 追问和 `--followup --chain` 跨文件长文查阅。三组均答对两个随机编号，没有发表查阅消息或主持秘密。长文组第一步读两份并搜索，第二步再读，最后一步保留首批两份资料。旧桥接配新版服务端执行追问场景时未发出查询，两个编号都没答出。已运行设备需更换桥接程序。真实推理只使用合成内容，独立 DSH 和本机 HTTP 使用离线或模拟回归。
+- **验证**　`PYTHONUTF8=1 py -3.11 -B -W default -m unittest discover -s tests -k library_ -k test_campaign_library. -k test_bridge. -k test_bridge_live. -k test_agent_download. -k test_dsh. -k test_wake_transports. -k test_turn_context. -k test_mcp. -k test_portable_bridge. -k test_persona. -k test_bridge_media. -k test_wake_listener. -v` 运行 228 项，227 项通过，1 项因 Windows 符号链接权限跳过。Ruff、`git diff --check` 和 `codegraph sync` 通过。公网发布与用户设备升级另记。
+
+## 上一交接点 · 2026-12-18（战役资料库审查修复）
 
 - **上传**　`server.py`、`campaign_library.py` 在解析资料请求前核验会话和本团权限，提交时复核。`library_ingest.py` 拒收 Unix ZIP 中带执行位的文件，保留正常目录，修正 GIF、PDF 格式说明文字误判。文件夹接口只能校验浏览器提供的相对路径和字节。
 - **主持查阅**　`bridge/client.py`、`bridge/dsh.py` 和 `bridge/wake_transports.py` 在裁剪动作和回退为普通发言之前识别查询轮。`integrations/mcp_stdio.py` 交付含资料的缓存任务前向原站点核实租约、席位、权限版本、任务及资料版本。`bridge/portable.py` 的本地工作统计保持离线。独立复审发现单房间桥接在其他席位改权后仍复用旧快照，已复现并修正交换键。服务端、常驻桥接和 MCP / CLI 需配套升级，详见[桥接说明](bridge/README.md#战役资料库)。本次只合并仓库，未部署。

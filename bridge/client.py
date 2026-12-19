@@ -3218,7 +3218,7 @@ class HTTPAdapter:
         )
 
     def _infer(self, projected, instruction, documents, *, inline_images=(), recalled_images=()):
-        from bridge import media, persona
+        from bridge import media, persona, wake_transports
 
         all_images = []
         seen_img = set()
@@ -3259,6 +3259,8 @@ class HTTPAdapter:
                 "write the closing IC narration in text and include the final intent "
                 '{"op":"room.archive","data":{"archived":true}} without continue. '
                 + persona.ROLE + media_hint + instruction
+                + ("\n" + wake_transports.library_instructions(projected)
+                   if projected.get("context", {}).get("libraryGuide") else "")
             ),
             **projected,
         }
@@ -4029,6 +4031,16 @@ def process_once(
                     )
                 ):
                     ctx = memory.context()
+                    if job["step"] == 2 and ctx.get("snapshot", {}).get("library"):
+                        from bridge import wake_transports as wake
+
+                        snapshot = ctx["snapshot"]
+                        if library := wake._library(snapshot, job.get("channel")):
+                            first = _read_turn(memory, dict(job, step=0)) or {}
+                            receipts = wake._library_receipts(first.get("_bridge_next", []), snapshot, library)
+                            reads = [r["result"] for r in receipts if r.get("result", {}).get("op") == "read"]
+                            if reads:
+                                ctx["_previous_library_reads"] = reads
                     if isinstance(adapter, FileAdapter):
                         key = adapter.exchange_key(job)
                         media_state = None

@@ -126,6 +126,7 @@
 | Chrome 接入、大厅 AI 与后台验收 | `py -3.11 tests/agent_onboarding_browser.py`；`py -3.11 tests/lobby_agents_browser.py`；`py -3.11 tests/admin_browser_acceptance.py` |
 | 旧版升级兼容性复测 | 设置 `BYOH_PREVIOUS_SOURCE` 为可信旧版源码目录后运行 `py -3.11 -m unittest discover -s tests -p "test_previous_release.py" -v` |
 | 战役资料库 | `py -3.11 -B -m unittest discover -s tests -k library_ -k test_campaign_library.`、`py -3.11 -B tests/library_browser.py`，含导入安全、战役隔离、模型续轮和下载版 MCP 与 CLI。 |
+| 可选真实 Codex 主持查阅 | `py -3.11 -B tests/kp_library_probe.py --model MODEL --followup --chain`。需明确授权调用真实模型。临时站点使用合成剧情和随机编号，检查追问时查阅、跨文件引用、保密和最终发表。 |
 | 重房间混合压测（需 `psutil`） | `py -3.11 tests/room_load.py --mixed --seconds 20 --rooms 8 --seats 8` |
 
 注：Windows 环境下涉及符号链接权限与 Linux 命名空间沙盒（`test_bridge_sandbox.py`）的少量用例会按环境自动跳过，完整验证可在 WSL/Linux 下补跑。
