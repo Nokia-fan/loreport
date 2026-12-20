@@ -32,8 +32,36 @@ export const RESOURCE_DEFS = Object.freeze([
 
 export const DND_CORE_SIX = new Set([
   "str", "dex", "con", "int", "wis", "cha",
+  "strength", "dexterity", "constitution", "intelligence", "wisdom", "charisma",
   "力量", "敏捷", "体质", "智力", "感知", "魅力",
 ]);
+
+// Match game.py's default for callers that omit attributeMode.
+export function dndAttributeMode(key, mode = "auto") {
+  if (mode !== "auto") return mode;
+  return DND_CORE_SIX.has(key.trim().toLowerCase()) ? "score" : "modifier";
+}
+
+export function dndInitiativeFields(card) {
+  const keys = Object.keys(card?.core || {});
+  for (const name of ["先攻", "先攻加值", "initiative"]) {
+    const attribute = keys.find((key) => key.trim().toLowerCase() === name);
+    if (attribute) return { card: card.id, attribute, attributeMode: "modifier" };
+  }
+  // Keep the binding for server-side ownership checks even for a bare roll.
+  return card ? { card: card.id } : {};
+}
+
+export function dndCheckHint(card, key, mode, extra) {
+  const value = card?.core?.[key];
+  if (!Number.isFinite(value)) return "";
+  const score = dndAttributeMode(key, mode) === "score";
+  const base = score ? Math.floor((value - 10) / 2) : value;
+  const signed = (n) => (n >= 0 ? "+" : "") + n;
+  const source = score ? key + " " + value + " → " + signed(base) : key + " " + signed(base);
+  const adjustment = Number(extra) || 0;
+  return source + (adjustment ? "，额外 " + signed(adjustment) : "") + "，本次 d20" + signed(base + adjustment);
+}
 
 export const CARD_TEMPLATES = Object.freeze({
   coc: Object.freeze({

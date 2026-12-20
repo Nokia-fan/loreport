@@ -1,5 +1,5 @@
 // Combat and character tools. All user content is inserted through textContent.
-import { describeVaultImportChange } from "./character-vault.js";
+import { describeVaultImportChange, dndAttributeMode, dndCheckHint, dndInitiativeFields } from "./character-vault.js";
 import { createReviewList } from "./card-review.js";
 import { openImportFromVaultDialog } from "./character-vault-ui.js";
 import { createMediaClient } from "./media-shared.js";
@@ -485,6 +485,7 @@ export function renderGame(container, ctx) {
   const rollCard = select("检定角色", [["", "使用手动目标值"]]);
   const attribute = input("角色属性名（如 侦查、SAN、STR）");
   const attributeMode = select("D&D 卡上数值类型", [
+    ["auto", "自动识别（按角色卡）"],
     ["score", "能力值，计算修正"],
     ["modifier", "直接使用技能修正"],
   ]);
@@ -501,6 +502,22 @@ export function renderGame(container, ctx) {
     ["disadvantage", "劣势"],
   ]);
   const modifier = input("D&D 检定修正", "0", "number");
+  const dndHint = el("p", "", "game-hint");
+  dndHint.setAttribute("aria-live", "polite");
+  const syncDndHint = () => {
+    const card = getState().cards.find((c) => c.id === rollCard.value);
+    dndHint.textContent = dndCheckHint(card, attribute.value.trim(), attributeMode.value, modifier.value);
+    dndHint.hidden = attributeMode.hidden || !dndHint.textContent;
+  };
+  const resetDndOverrides = () => {
+    attributeMode.value = "auto";
+    modifier.value = "0";
+    syncDndHint();
+  };
+  rollCard.addEventListener("change", resetDndOverrides);
+  attribute.addEventListener("input", resetDndOverrides);
+  attributeMode.addEventListener("change", syncDndHint);
+  modifier.addEventListener("input", syncDndHint);
   const secret = select("骰点可见范围", [
     ["public", "公开"],
     ["self_gm", "暗骰（自己和主持团队）"],
@@ -517,6 +534,7 @@ export function renderGame(container, ctx) {
     attributeMode.hidden = !isDnd;
     advantage.hidden = !isDnd;
     modifier.hidden = !isDnd;
+    syncDndHint();
     extraViewer.hidden = secret.value !== "self_gm";
     initFlag.hidden = !Boolean(getState().g.collecting);
   };
@@ -602,43 +620,37 @@ export function renderGame(container, ctx) {
     const raw = String(modifier.value ?? "").trim();
     return raw === "" ? 0 : raw;
   };
+  const cardCheck = (isDnd) => {
+    const key = attribute.value.trim();
+    if (!rollCard.value || !key) return {};
+    return {
+      card: rollCard.value,
+      attribute: key,
+      ...(isDnd ? { attributeMode: dndAttributeMode(key, attributeMode.value) } : {}),
+    };
+  };
+  const quickDndCheck = (advantage, label) =>
+    run("roll", {
+      expression: "1d20",
+      system: "dnd",
+      advantage,
+      label,
+      modifier: dndModifierValue(),
+      ...cardCheck(true),
+      ...(target.value !== "" ? { target: target.value } : {}),
+      ...quickVisibilityPayload(),
+    });
   const dndQuickRolls = makeQuickRow("dnd", "D&D 快捷掷骰", [
-    button("1d20 检定", () =>
-      run("roll", {
-        expression: "1d20",
-        system: "dnd",
-        advantage: "normal",
-        modifier: dndModifierValue(),
-        label: "D&D 检定",
-        ...quickVisibilityPayload(),
-      }),
-    ),
-    button("优势 d20", () =>
-      run("roll", {
-        expression: "1d20",
-        system: "dnd",
-        advantage: "advantage",
-        modifier: dndModifierValue(),
-        label: "D&D 优势检定",
-        ...quickVisibilityPayload(),
-      }),
-    ),
-    button("劣势 d20", () =>
-      run("roll", {
-        expression: "1d20",
-        system: "dnd",
-        advantage: "disadvantage",
-        modifier: dndModifierValue(),
-        label: "D&D 劣势检定",
-        ...quickVisibilityPayload(),
-      }),
-    ),
+    button("1d20 检定", () => quickDndCheck("normal", "D&D 检定")),
+    button("优势 d20", () => quickDndCheck("advantage", "D&D 优势检定")),
+    button("劣势 d20", () => quickDndCheck("disadvantage", "D&D 劣势检定")),
     button("先攻 1d20", () =>
       run("roll", {
         expression: "1d20",
         system: "dnd",
         label: "先攻",
-        initiative: Boolean(getState().g.collecting),
+        ...dndInitiativeFields(getState().cards.find((c) => c.id === rollCard.value)),
+        initiative: true,
         ...quickVisibilityPayload(),
       }),
     ),
@@ -703,13 +715,7 @@ export function renderGame(container, ctx) {
     ...(system.value === "dnd" && !advantage.hidden
       ? { advantage: advantage.value, modifier: dndModifierValue() }
       : {}),
-    ...(rollCard.value && attribute.value
-      ? {
-          card: rollCard.value,
-          attribute: attribute.value,
-          ...(system.value === "dnd" ? { attributeMode: attributeMode.value } : {}),
-        }
-      : {}),
+    ...cardCheck(system.value === "dnd"),
     visibility: secret.value,
     ...(secret.value === "self_gm" && extraViewer.value
       ? { audience: [extraViewer.value] }
@@ -732,6 +738,7 @@ export function renderGame(container, ctx) {
     bonus,
     advantage,
     modifier,
+    dndHint,
     secret,
     extraViewer,
     initFlag,
@@ -1713,6 +1720,7 @@ export function renderGame(container, ctx) {
     diceForm.hidden = !writable;
     if (writable) {
       syncSelect(rollCard, [["", "使用手动目标值"], ...cardOptions]);
+      syncDndHint();
       syncSelect(secret, [
         ["public", "公开"],
         ["self_gm", "暗骰（自己和主持团队）"],
@@ -1721,6 +1729,11 @@ export function renderGame(container, ctx) {
       syncSelect(extraViewer, [["", "无额外知情人"], ...seatOptions]);
     }
 
+    const rollDetail = (d) => {
+      if (d.chosen != null) return `d20 [${d.values.join(", ")}] → ${d.chosen}${d.modifier >= 0 ? "+" : ""}${d.modifier}`;
+      if (d.values) return d.values.join(", ");
+      return d.candidates ? "候选 " + d.candidates.join(", ") : (d.modifier ?? "");
+    };
     const recentRolls = rolls.slice(-12).reverse();
     const rollsSig = JSON.stringify(recentRolls);
     if (rollsSig !== lastRollsSig) {
@@ -1729,7 +1742,7 @@ export function renderGame(container, ctx) {
         ...recentRolls.map((r) =>
           el(
             "div",
-            `${r.label || r.expression}：${r.total}${r.target != null ? " / 目标 " + r.target : ""}${r.result ? " · " + r.result : ""}${r.audience ? " 🔒" : ""} · ${r.detail.map((d) => (d.values ? d.values.join(", ") : d.candidates ? "候选 " + d.candidates.join(", ") : (d.modifier ?? ""))).join("；")}`,
+            `${r.label || r.expression}：${r.total}${r.target != null ? " / 目标 " + r.target : ""}${r.result ? " · " + r.result : ""}${r.audience ? " 🔒" : ""} · ${r.detail.map(rollDetail).join("；")}`,
           ),
         ),
       );

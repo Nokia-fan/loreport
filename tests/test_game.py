@@ -632,6 +632,50 @@ class GameTests(unittest.TestCase):
             damage = self.act(self.a, "roll", {"system": "dnd", "expression": "2d6+3", "modifier": 5})
         self.assertEqual((damage["expression"], damage["total"]), ("2d6+3+5", 12))
 
+    def test_initiative_collection_cannot_borrow_another_card(self):
+        self.card(self.a)
+        self.act(self.a, "st", {"text": ".st 先攻4"})
+        self.act(self.kp, "card_create", {"npc": True, "name": "护卫", "id": "guard"})
+        self.act(self.kp, "collect", {"enabled": True})
+        base = {"system": "dnd", "initiative": True}
+        with patch("game.secrets.randbelow") as dice:
+            for binding in ({"card": "a", "attribute": "先攻"}, {"card": "a"}, {"card": "guard"}):
+                with self.assertRaisesRegex(ValueError, "本人角色卡"):
+                    self.act(self.kp, "roll", {**base, **binding})
+            dice.assert_not_called()
+        self.assertFalse(self.room["game"]["initiative"])
+        self.assertFalse(self.room["game"]["collectedSeats"])
+        with patch("game.secrets.randbelow", return_value=2):
+            self.act(self.a, "roll", {**base, "card": "a", "attribute": "先攻"})
+            self.act(self.kp, "roll", base)
+        self.assertEqual([("a", 7), ("k", 3)], [
+            (unit["seat"], unit["score"]) for unit in self.room["game"]["initiative"]
+        ])
+
+    def test_dnd_card_checks_only_convert_ability_scores(self):
+        self.card(self.a)
+        self.room["settings"]["dndDC"] = 10
+        for key, value, die, expected in (
+            ("察觉", 5, 5, 5), ("察觉", 3, 7, 3), ("隐匿", -2, 12, -2),
+            ("洞悉", 0, 10, 0), ("感知豁免", 10, 1, 10), ("先攻", 12, 1, 12),
+            ("法术攻击", 8, 2, 8), ("Perception", 3, 7, 3), ("感知", 12, 9, 1),
+            ("wis", 9, 11, -1), ("Wisdom", 16, 7, 3), ("力量", 3, 14, -4),
+        ):
+            with self.subTest(key=key, value=value), patch("game.secrets.randbelow", return_value=die - 1):
+                self.act(self.a, "change", {"change": {"kind": "core", "key": key, "value": value}})
+                receipt = self.act(self.a, "roll", {"system": "dnd", "attribute": key})
+                self.assertEqual((die + expected, "成功"), (receipt["total"], receipt["result"]))
+                self.assertEqual(expected, game.project(self.room, self.a)["rolls"][-1]["detail"][0]["modifier"])
+        with patch("game.secrets.randbelow", side_effect=[13, 6]):
+            result = self.act(self.a, "roll", {
+                "system": "dnd", "attribute": "察觉", "advantage": "disadvantage", "modifier": -1,
+            })
+            self.assertEqual((9, "失败"), (result["total"], result["result"]))
+        with patch("game.secrets.randbelow", return_value=6):
+            for key, mode, total in (("感知", "modifier", 19), ("察觉", "score", 3)):
+                result = self.act(self.a, "roll", {"system": "dnd", "attribute": key, "attributeMode": mode})
+                self.assertEqual(total, result["total"])
+
     def test_dnd_card_check_uses_authoritative_modifier_and_returns_visible_receipt(
         self,
     ):

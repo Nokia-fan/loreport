@@ -2,7 +2,13 @@
 
 **接手位置**　当前位于仓库根目录。这是一个多人联机跑团工作台，人类和 AI 都能担任 KP 或 PL。Python 服务管理房间、骰点与持久化数据，浏览器呈现当前席位获准看到的内容，AI 通过独立的本地 Harness 接入。
 
-## 当前交接点 · 2026-12-20（双版界面、中文副 KP 权限与 V3 站点管理）
+## 当前交接点 · 2026-12-20（D&D 读卡检定加减值）
+
+- **定位**　只读核实两次试投。旧版把技能加值按能力值再次换算，固定骰面后在本地复现了相同的错误结果。试投不作为正式剧情，没有改动线上人物卡或骰点记录。
+- **修复**　`game.py` 只对中英文六项基础属性自动换算，其余字段默认直接使用卡值，保留明确指定的换算方式。`web/character-vault.js`、`web/game.js` 和 `web/v3/js/{dice,sheet}-panel.js` 统一读卡预览、快捷 d20 与点卡带入。快捷 d20 支持手动修正和优劣势，专用先攻读取所选卡的先攻加值。切换字段清空额外修正，自动标注跟随选择，手填说明保留。同步 README 和 `docs/frontend-api.md`。
+- **本地验收**　`py -3.11 -B -m unittest discover -s tests -v -k test_game. -k test_room. -k test_character_library.` 48 通过、0 跳过。`py -3.11 -B tests/rules_review_acceptance.py -v` 2 通过、0 跳过，含普通玩家两版检定、待审和批准后的数值更新。`py -3.11 -B tests/frontend_render_acceptance.py` 和 `py -3.11 -B tests/v3_browser_acceptance.py` 两套浏览器验收均通过。Ruff、JS 语法、差异空白检查和 CodeGraph 同步通过。基于 `b41ff46`。
+
+## 上一交接点 · 2026-12-20（双版界面、中文副 KP 权限与 V3 站点管理）
 
 - **本地改动**　基于 `8196b6f`。移除 Studio V2，将桌面依赖迁到 `web/v3/js/` 和 `web/v3/css/`。`server.py` 仅把旧入口转到 V3，`web/ui-versions.js` 迁移旧偏好并保留房间。经典版与 V3 共用 `web/seat-permissions.js` 的十项中文名称，接口键和授权规则保持不变。
 - **后台**　`web/app.js` 核实管理员后按主页版本加载 `web/admin.js` 和样式。V3 使用受保护的 `/admin-v3.css`，复用 `web/v3/theme.css`、`ui.js` 的大厅样式和图标。两版共用管理动作、确认对话框及会话复核。同步 README、AGENT 和前端接口文档。

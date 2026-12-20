@@ -695,6 +695,15 @@ _IMPORT_ATTRIBUTES = frozenset(
 
 
 _ABILITIES = dict(zip("力量 敏捷 体质 智力 感知 魅力".split(), "STR DEX CON INT WIS CHA".split()))
+# Only ability scores need conversion. Skills, saves and initiative already
+# contain signed modifiers, even when their values look like ability scores.
+_DND_ABILITY_SCORES = frozenset(
+    name.casefold()
+    for name in (
+        *_ABILITIES, *_ABILITIES.values(),
+        "Strength", "Dexterity", "Constitution", "Intelligence", "Wisdom", "Charisma",
+    )
+)
 _CARD_STATS = {
     **{k.replace(" ", ""): v for k, v in _IMPORT_RESOURCES.items()},
     "生命值上限": "HP_MAX", "hp上限": "HP_MAX",
@@ -1539,11 +1548,16 @@ def apply(room, seat, op, data, emit):
         system = data.get("system", "generic")
         if system not in ("generic", "coc", "dnd"):
             raise ValueError("未知规则")
+        card_id = data.get("card", sid)
         if g["collecting"] and data.get("initiative") is True:
             if sid in g.get("collectedSeats", []):
                 raise ValueError("本轮先攻收集已提交过先攻骰，不能重复掷骰")
+            # Collected initiative belongs to the submitting seat, never a proxy.
+            if "card" in data or data.get("attribute"):
+                source = g["cards"].get(str(card_id))
+                if not source or source.get("npc") or not _own(seat, source):
+                    raise ValueError("先攻收集只能使用本人角色卡，请切换角色卡或取消绑定")
         target = data.get("target")
-        card_id = data.get("card", sid)
         attribute_value = None
         if data.get("attribute"):
             card = _card(g, card_id)
@@ -1594,7 +1608,8 @@ def apply(room, seat, op, data, emit):
                 if attribute_value is None:
                     modifier = (expr_d20_mod or 0) + extra_mod
                 else:
-                    mode = data.get("attributeMode", "score")
+                    default_mode = "score" if key.casefold() in _DND_ABILITY_SCORES else "modifier"
+                    mode = data.get("attributeMode", default_mode)
                     if mode not in ("score", "modifier"):
                         raise ValueError("角色数值类型无效")
                     attr_mod = (
@@ -1605,7 +1620,7 @@ def apply(room, seat, op, data, emit):
                     modifier = attr_mod + extra_mod
                 if abs(modifier) > 1000000:
                     raise ValueError("检定修正超出范围")
-                if target in (None, ""):
+                if target in (None, "") and data.get("initiative") is not True:
                     target = room.get("settings", {}).get("dndDC")
                 values = [
                     secrets.randbelow(20) + 1

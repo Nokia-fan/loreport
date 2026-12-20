@@ -7,7 +7,7 @@
 
 import { hasPerm, isRoomWritable, normalizeRuleset } from "./contract.js";
 import { clear, el, openModal, toast, uid } from "./dom.js";
-import { describeVaultImportChange } from "/character-vault.js";
+import { describeVaultImportChange, getStatDerivedTag } from "/character-vault.js";
 import { createReviewList } from "/card-review.js";
 import { openImportFromVaultDialog } from "/character-vault-ui.js";
 import { createMediaClient, normalizeNpcIdentities } from "/media-shared.js";
@@ -30,8 +30,6 @@ const CUSTOM_VITALS = [
   { res: "ammo", label: "弹药", cls: "luck", aliases: ["弹药", "AMMO"], maxAliases: [] },
   { res: "slots", label: "法术位", cls: "slots", aliases: ["法术位", "SLOTS"], maxAliases: [] },
 ];
-
-const DND_CORE_SIX = new Set(["str", "dex", "con", "int", "wis", "cha", "力量", "敏捷", "体质", "智力", "感知", "魅力"]);
 
 function findCoreKey(card, resName, aliases) {
   const core = card?.core || {};
@@ -749,14 +747,8 @@ export function createSheetPanel({
       return;
     }
     for (const [k, v] of filtered) {
-      const num = Number(v);
-      let subTag = null;
-      if (rs === "coc" && Number.isFinite(num) && num > 0) {
-        subTag = el("span", { class: "stat-half" }, `${Math.floor(num / 2)}/${Math.floor(num / 5)}`);
-      } else if (rs === "dnd" && Number.isFinite(num) && DND_CORE_SIX.has(k.toLowerCase())) {
-        const mod = Math.floor((num - 10) / 2);
-        subTag = el("span", { class: "stat-mod" }, mod >= 0 ? `+${mod}` : String(mod));
-      }
+      const derived = getStatDerivedTag(rs, k, v);
+      const subTag = derived ? el("span", { class: rs === "dnd" ? "stat-mod" : "stat-half" }, derived) : null;
 
       statsGrid.append(
         el(
