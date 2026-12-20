@@ -333,6 +333,7 @@ class SchedulerTests(unittest.TestCase):
         )
         job = scheduler.wake_referee(self.room, self.owner, ai_host["id"], end)
         self.assertIsNotNone(job)
+        scheduler.preserve_job(self.room, ai_host, job, "game.next")
         self.room["game"].update(current="alpha-unit", ended=False)
         scheduler.combat_changed(self.room)
         self.assertIsNotNone(

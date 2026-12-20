@@ -3154,14 +3154,26 @@ def parse_model_response(text):
 
 def _turn_events(job, events):
     """Do not feed queued follow-ups into a previous host decision or its retries."""
-    if "hostBatch" not in job or not isinstance(events, list):
+    if not isinstance(events, list):
+        return events
+    if job.get("combatHost") == "advance":
+        # The synthetic wake ID is not a timeline position. Only events up
+        # to the real End action belong to this decision (also on retries).
+        through = job["event"].get("through")
+        if type(through) is not int:
+            return events
+        return [e for e in events if e.get("kind") != "human"
+                or e.get("channel") not in ("ic", "system") or e["id"] <= through]
+    if "hostBatch" not in job:
         return events
     trigger = job["event"]["id"]
     prior = {e["id"] for e in job["hostBatch"]}
     return [
         e for e in events if not (
-            e.get("channel") == "ic" and e.get("kind") == "human"
-            and (e["id"] > trigger or e["id"] in prior)
+            e.get("kind") == "human" and (
+                (e.get("channel") == "ic" and (e["id"] > trigger or e["id"] in prior))
+                or (e.get("channel") == "system" and (e["id"] >= trigger or e["id"] in prior))
+            )
         )
     ]
 
@@ -4103,9 +4115,14 @@ def process_once(
                     if not isinstance(adapter, FileAdapter):
                         if material := story.prepare(memory._load_snapshot(), job):
                             ctx["_story"] = material
-                    if "hostBatch" in job:
+                    if "hostBatch" in job or job.get("combatHost") == "advance":
                         snapshot = ctx["snapshot"]
                         snapshot["events"] = _turn_events(job, snapshot.get("events", []))
+                        # A combat roll already has a public event. The independent
+                        # roll log must not reintroduce later or retracted dice.
+                        game = snapshot.get("game", {})
+                        if "rolls" in game:
+                            game["rolls"] = [roll for roll in game["rolls"] if "eventId" not in roll]
                     if job["step"] == 2 and ctx.get("snapshot", {}).get("library"):
                         from bridge import wake_transports as wake
 
@@ -4288,6 +4305,12 @@ def process_once(
             if job["step"] >= MAX_STEPS - 1:
                 result["text"] = "本轮查阅次数已用完，请重新唤醒我。"
         receipts = deliver_intents(server, job, memory, result, intents)
+        if any(r.get("op") == "game.next" and not r.get("ok") for r in receipts):
+            # The generated text and memory predate the result. Do not announce
+            # a rejected advance or retry other successful actions in this batch.
+            result.pop("memory", None)
+            result["continue"] = False
+            result["text"] = "推进请求未获确认，请核对当前行动和待处理的补充。"
         reviews = [r for r in receipts if r.get("op") == "game.review"]
         if reviews:
             # The model's first text predates the ruling. Wait for confirmation

@@ -1285,7 +1285,8 @@ def _instructions(prompt, *, retry_hint=None, has_images=False, has_image_tool=F
     instructions = (
         TURN_INSTRUCTIONS + document_instructions + media_note + PUBLIC_ACTIONS + step_note
     )
-    if channel == "ic" and job.get("decision") == "combat" and not job.get("reaction"):
+    if (channel == "ic" and job.get("decision") == "combat"
+            and not job.get("reaction") and not job.get("combatHost")):
         instructions += COMBAT_END
     me = snapshot.get("me", {})
     if channel == "ic" and me.get("role") == "kp":

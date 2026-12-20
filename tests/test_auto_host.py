@@ -121,6 +121,278 @@ class AutoHostTests(unittest.TestCase):
         t.send("重启", mentions=[self.sid])
         self.assertEqual(self.jobs()[0]["hostBatch"], [])
 
+    def start_combat(self):
+        t = self.site
+        pl = player(t.user, t.rid)
+        sid = pl.api("/api/rooms/" + t.rid)["me"]["id"]
+        t.act("game.unit", id="pc", name="法师", seat=sid, score=24)
+        t.act("game.unit", id="next", name="护卫", score=10)
+        t.act("game.mode", mode="combat")
+        t.act("game.next")
+        return pl
+
+    def test_combat_roll_and_messages_are_one_ordered_decision(self):
+        t = self.site
+        pl = self.start_combat()
+        with patch.object(scheduler, "HOST_PAUSE", 3):
+            first = pl.action(t.rid, "chat.send", {"channel": "ic", "text": "施放火球术"})
+            roll = {"expression": "8d6"}
+            result = pl.action(t.rid, "game.roll", roll, key="roll1")
+            self.assertEqual(pl.action(t.rid, "game.roll", roll, key="roll1"), result)
+            last = t.send("补充目标", mentions=[self.sid])
+        job, = self.jobs()
+        self.assertEqual(job["combatHost"], "ruling")
+        self.assertNotIn("decision", job)
+        a, b = job["hostBatch"]
+        self.assertEqual((a["id"], job["event"]["id"]), (first["id"], last))
+        self.assertTrue(b["combatRoll"])
+        self.assertIn("8d6 = " + str(result["total"]), b["text"])
+        self.assertEqual(a["seat"], b["seat"])
+        self.assertNotEqual(b["seat"], job["event"]["seat"])
+        self.assertLess(a["id"], b["id"])
+        self.assertLess(b["id"], last)
+        ctx = {"job": job, "context": {"snapshot": t.user.api("/api/bridge/state", token=self.lease)["view"]}}
+        for prompt in (json.loads(wake_transports._prompt(ctx)), turn_context.project(ctx, {"history": 0})):
+            self.assertTrue(prompt["job"]["hostBatch"][1]["combatRoll"])
+            self.assertIn("Do not end", prompt["context"]["combatGuide"])
+        t.bridge(self.lease, "game.roll", job["id"], expression="1d20")
+        t.reply(self.lease, job["id"], "已结算")
+        self.assertFalse(self.jobs())
+        view = pl.api("/api/rooms/" + t.rid)
+        self.assertEqual(len(view["game"]["rolls"]), 2)
+        self.assertEqual((view["game"]["current"], view["game"]["ended"]), ("pc", False))
+
+    def test_combat_roll_during_thinking_and_explicit_handoff(self):
+        t = self.site
+        pl = self.start_combat()
+        t.send("我来投", mentions=[self.sid])
+        first, = self.jobs()
+        t.bridge(self.lease, "bridge.status", first["id"], status="thinking")
+        pl.action(t.rid, "chat.send", {"channel": "ic", "text": "改为范围伤害"})
+        pl.action(t.rid, "game.roll", {"expression": "8d6"})
+        self.assertEqual(self.jobs(), [first])
+        pl.action(t.rid, "game.end_turn", {})
+        t.reply(self.lease, first["id"], "等骰点")
+        follow, = self.jobs()
+        self.assertEqual(follow["combatHost"], "referee")
+        self.assertEqual([e["text"] for e in follow["hostBatch"]], ["改为范围伤害"])
+        self.assertTrue(follow["event"]["combatRoll"])
+        t.bridge(self.lease, "game.next", follow["id"])
+        t.reply(self.lease, follow["id"], "结算完毕，护卫行动")
+        self.assertEqual(pl.api("/api/rooms/" + t.rid)["game"]["current"], "next")
+        self.assertFalse(self.jobs())
+
+    def test_combat_ruling_cannot_take_a_player_turn_even_with_drafts(self):
+        t = self.site
+        pl = self.start_combat()
+        for draft in (False, True):
+            t.act("seat.update", seat=self.sid, draft=draft)
+            t.send("这次命中了吗", mentions=[self.sid])
+            job, = self.jobs()
+            for op, data in (
+                ("game.next", {}), ("game.end_turn", {}), ("game.mode", {"mode": "free"}),
+                ("game.focus", {"id": "next"}), ("game.unit_remove", {"id": "pc"}),
+                ("game.unit_batch", {"units": [{"id": "pc", "active": False}]}),
+                ("room.archive", {"archived": True}),
+            ):
+                with self.subTest(op=op, draft=draft), self.assertRaises(HTTPError) as err:
+                    t.bridge(self.lease, op, job["id"], **data)
+                self.assertEqual(err.exception.code, 403)
+            t.reply(self.lease, job["id"], "仍在行动")
+            if draft:
+                t.act("ai.draft", id=job["id"], approve=True)
+            game = pl.api("/api/rooms/" + t.rid)["game"]
+            self.assertEqual((game["current"], game["ended"]), ("pc", False))
+
+    def test_ending_during_ruling_only_hands_off_once(self):
+        t = self.site
+        pl = self.start_combat()
+        pl.action(t.rid, "chat.send", {"channel": "ic", "text": "移动", "mentions": [self.sid]})
+        ruling, = self.jobs()
+        pl.action(t.rid, "game.end_turn", {})
+        self.assertEqual(self.jobs(), [ruling])
+        t.reply(self.lease, ruling["id"], "已结算移动")
+        handoff, = self.jobs()
+        self.assertEqual(handoff["combatHost"], "advance")
+        view = t.user.api("/api/bridge/state", token=self.lease)["view"]
+        prompt = json.loads(wake_transports._prompt({"job": handoff, "context": {"snapshot": view}}))
+        self.assertIn("do not repeat", prompt["context"]["combatGuide"])
+        self.assertNotIn("game.end_turn", wake_transports._codex_instructions(prompt))
+        t.bridge(self.lease, "game.next", handoff["id"])
+        t.reply(self.lease, handoff["id"], "下一位")
+        self.assertFalse(self.jobs())
+
+    def test_late_roll_after_explicit_end_is_processed_before_advancing(self):
+        t = self.site
+        pl = self.start_combat()
+        pl.action(t.rid, "game.end_turn", {})
+        advance, = self.jobs()
+        with patch.object(scheduler, "HOST_PAUSE", 0):
+            pl.action(t.rid, "game.roll", {"expression": "1d8"})
+            with self.assertRaises(HTTPError) as denied:
+                t.bridge(self.lease, "game.next", advance["id"])
+            self.assertEqual(denied.exception.code, 403)
+            t.reply(self.lease, advance["id"], "等待最后一次伤害")
+            last, = self.jobs()
+            self.assertTrue(last["event"]["combatRoll"])
+            self.assertEqual(last["combatHost"], "referee")
+            t.bridge(self.lease, "game.next", last["id"])
+            t.reply(self.lease, last["id"], "已结算")
+            self.assertFalse(self.jobs())
+        self.assertEqual(pl.api("/api/rooms/" + t.rid)["game"]["current"], "next")
+
+    def test_combat_single_host_survives_draft_and_roll_retraction(self):
+        t = self.site
+        pl = self.start_combat()
+        second = t.act("seat.add", name="第二主持", role="kp")
+        lease = t.connect(second)
+        t.act("seat.update", seat=second["seat"], draft=True)
+        pl.action(t.rid, "chat.send", {"channel": "ic", "text": "攻击", "mentions": [second["seat"]]})
+        first, = t.jobs(lease)
+        t.reply(lease, first["id"], "投伤害")
+        pl.action(t.rid, "game.roll", {"expression": "1d8"})
+        t.send("追加信息", mentions=[second["seat"]])
+        self.assertFalse(self.jobs() or t.jobs(lease))
+        t.act("ai.draft", id=first["id"], approve=True)
+        follow, = t.jobs(lease)
+        self.assertTrue(follow["hostBatch"][0]["combatRoll"])
+        t.act("timeline.edit", event=follow["hostBatch"][0]["id"], hide=True)
+        with self.assertRaises(HTTPError):
+            t.reply(lease, follow["id"], "旧骰点作废")
+        fresh, = t.jobs(lease)
+        self.assertEqual((fresh["text"], fresh["hostBatch"]), ("追加信息", []))
+        self.assertFalse(self.jobs())
+
+    def test_each_handoff_advances_only_once_and_retries_replay(self):
+        t = self.site
+        pl = self.start_combat()
+        pl.action(t.rid, "chat.send", {"channel": "ic", "text": "最后一次攻击"})
+        pl.action(t.rid, "game.end_turn", {})
+        job, = self.jobs()
+        self.assertEqual(job["combatHost"], "referee")
+        body = {"id": uid(), "op": "game.next", "job": job["id"], "data": {}}
+        for _ in range(2):
+            t.user.api("/api/bridge/action", body, token=self.lease)
+        with self.assertRaises(HTTPError) as err:
+            t.bridge(self.lease, "game.next", job["id"])
+        self.assertEqual(err.exception.code, 403)
+        t.reply(self.lease, job["id"], "下一位")
+        self.assertEqual(pl.api("/api/rooms/" + t.rid)["game"]["current"], "next")
+        t.act("game.next")
+        pl.action(t.rid, "game.end_turn", {})
+        standalone, = self.jobs()
+        t.bridge(self.lease, "game.next", standalone["id"])
+        with self.assertRaises(HTTPError):
+            t.bridge(self.lease, "game.next", standalone["id"])
+        t.reply(self.lease, standalone["id"])
+
+    def test_human_advance_revokes_old_referee_and_staged_next(self):
+        t = self.site
+        pl = self.start_combat()
+        pl.action(t.rid, "game.end_turn", {})
+        old, = self.jobs()
+        t.act("game.next")
+        with self.assertRaises(HTTPError):
+            t.bridge(self.lease, "game.next", old["id"])
+        self.assertFalse(self.jobs())
+        t.act("game.next")
+        t.act("seat.update", seat=self.sid, draft=True)
+        pl.action(t.rid, "game.end_turn", {})
+        job, = self.jobs()
+        t.bridge(self.lease, "game.next", job["id"])
+        with self.assertRaises(HTTPError):
+            t.bridge(self.lease, "game.next", job["id"])
+        t.reply(self.lease, job["id"])
+        t.act("game.next")
+        self.assertFalse(t.user.api("/api/rooms/" + t.rid)["drafts"])
+
+    def test_second_host_cannot_lose_a_late_correction(self):
+        t = self.site
+        pl = self.start_combat()
+        other = t.act("seat.add", name="另一主持", role="kp")
+        lease = t.connect(other)
+        pl.action(t.rid, "game.end_turn", {})
+        advance, = self.jobs()
+        pl.action(t.rid, "chat.send", {"channel": "ic", "text": "补充目标", "mentions": [other["seat"]]})
+        with self.assertRaises(HTTPError):
+            t.bridge(self.lease, "game.next", advance["id"])
+        t.reply(self.lease, advance["id"], "等待补充")
+        follow, = self.jobs() + t.jobs(lease)
+        self.assertEqual(follow["text"], "补充目标")
+        self.assertEqual(follow["seat"], other["seat"])
+        t.bridge(lease, "game.next", follow["id"])
+        t.reply(lease, follow["id"])
+        self.assertFalse(self.jobs() or t.jobs(lease))
+
+    def _handoff_draft_before_correction(self, op, **data):
+        t = self.site
+        pl = self.start_combat()
+        other = t.act("seat.add", name="另一主持", role="kp")
+        lease = t.connect(other)
+        t.act("seat.update", seat=self.sid, draft=True)
+        pl.action(t.rid, "game.end_turn", {})
+        job, = self.jobs()
+        t.bridge(self.lease, op, job["id"], **data)
+        t.reply(self.lease, job["id"], "待审交接")
+        pl.action(t.rid, "chat.send", {"channel": "ic", "text": "更正目标", "mentions": [other["seat"]]})
+        self.assertFalse(t.jobs(lease))
+        if op == "game.next":
+            with self.assertRaises(HTTPError) as err:
+                t.act("ai.draft", id=job["id"], approve=True)
+            self.assertEqual(err.exception.code, 403)
+        snapshot = t.user.api("/api/rooms/" + t.rid)
+        self.assertEqual(snapshot["game"]["current"], "pc")
+        self.assertEqual([d["id"] for d in snapshot["drafts"]], [job["id"]])
+        t.act("ai.draft", id=job["id"], approve=op != "game.next")
+        follow, = t.jobs(lease)
+        self.assertEqual((follow["text"], follow["combatHost"]), ("更正目标", "referee"))
+        t.bridge(lease, "game.next", follow["id"])
+        t.reply(lease, follow["id"])
+        self.assertEqual(pl.api("/api/rooms/" + t.rid)["game"]["current"], "next")
+        self.assertFalse(self.jobs() or t.jobs(lease))
+
+    def test_second_host_waits_for_approval_of_standalone_roll(self):
+        self._handoff_draft_before_correction("game.roll", expression="1d6")
+
+    def test_second_host_waits_for_rejection_of_outdated_advance(self):
+        self._handoff_draft_before_correction("game.next")
+
+    def test_hide_last_merged_input_restores_only_end_turn(self):
+        t = self.site
+        pl = self.start_combat()
+        event = pl.action(t.rid, "chat.send", {"channel": "ic", "text": "撤回此动作"})
+        pl.action(t.rid, "game.end_turn", {})
+        old, = self.jobs()
+        t.act("timeline.edit", event=event["id"], hide=True)
+        restored, = self.jobs()
+        self.assertNotEqual(old["id"], restored["id"])
+        self.assertEqual(restored["combatHost"], "advance")
+        self.assertNotIn("撤回此动作", str(restored))
+        t.bridge(self.lease, "game.next", restored["id"])
+        t.reply(self.lease, restored["id"])
+        self.assertFalse(self.jobs())
+
+    def test_combat_roll_visibility_and_stale_turn(self):
+        t = self.site
+        pl = self.start_combat()
+        with patch.object(scheduler, "HOST_PAUSE", 0):
+            pl.action(t.rid, "game.roll", {"expression": "1d6", "visibility": "self_gm"})
+            pl.action(t.rid, "game.roll", {"expression": "1d20", "initiative": True})
+            t.send("不是行动", "ooc")
+            self.assertFalse(self.jobs())
+            pl.action(t.rid, "game.roll", {"expression": "1d8"})
+            job, = self.jobs()
+            self.assertEqual(job["channel"], "ic")
+            self.assertTrue(job["event"]["combatRoll"])
+            self.assertEqual(job["hostBatch"], [])
+            t.act("game.next")
+            self.assertFalse(self.jobs())
+            with self.assertRaises(HTTPError):
+                t.reply(self.lease, job["id"], "迟到的回复")
+            t.act("seat.update", seat=self.sid, wake="mention")
+            pl.action(t.rid, "game.roll", {"expression": "1d10"})
+            self.assertFalse(self.jobs())
+
     def test_no_automatic_ai_echo_or_private_leak(self):
         t = self.site
         other = t.seat("同桌")
@@ -339,6 +611,52 @@ class AutoHostTests(unittest.TestCase):
 
 
 class PackagedHostTests(unittest.TestCase):
+    def test_downloaded_worker_combat_inputs_and_slow_reply(self):
+        from test_portable_bridge import PortableBridgeTests
+
+        site = PortableBridgeTests()
+        self.addCleanup(site.doCleanups)
+        site.setUp()
+        guest = player(site.owner, site.a)
+        ai = site.owner.api("/api/agents", {"name": "战斗主持", "requestId": uid()})
+        site.start(ai)
+        sid = site.owner.api(site.agent + "/room", {"room": site.a, "role": "kp"})["activeSeat"]
+        site.ready(site.a)
+        exchange = wake.Exchange(site.exchange)
+        url = "/api/rooms/" + site.a
+        pl = guest.api(url)["me"]["id"]
+        site.owner.action(site.a, "game.unit", {"id": "mage", "seat": pl, "name": "法师", "score": 24})
+        site.owner.action(site.a, "game.mode", {"mode": "combat"})
+        site.owner.action(site.a, "game.next", {})
+        guest.action(site.a, "chat.send", {"channel": "ic", "text": "火球术"})
+        guest.action(site.a, "chat.send", {"channel": "ic", "text": "我来投伤害"})
+        first = site.eventually(exchange.poll)
+        self.assertEqual(first["job"]["combatHost"], "ruling")
+        self.assertEqual([e["text"] for e in first["job"]["hostBatch"]], ["火球术"])
+        self.assertEqual(first["job"]["text"], "我来投伤害")
+        roll = guest.action(site.a, "game.roll", {"expression": "8d6"}, key="damage")
+        guest.action(site.a, "game.roll", {"expression": "8d6"}, key="damage")
+        site.owner.action(site.a, "chat.send", {"channel": "ic", "text": "补充目标"})
+        time.sleep(scheduler.HOST_PAUSE + 0.15)
+        self.assertEqual(exchange.poll()["key"], first["key"])
+        exchange.reply(first, {"text": "等待骰点"})
+        follow = site.eventually(lambda: exchange.poll(skip=[first["key"]]))
+        self.assertEqual(follow["job"]["text"], "补充目标")
+        for prompt in (json.loads(wake_transports._prompt(follow, omit_trigger=True)),
+                       turn_context.project(follow, {"history": 0})):
+            item, = prompt["job"]["hostBatch"]
+            self.assertTrue(item["combatRoll"])
+            self.assertIn("8d6 = " + str(roll["total"]), item["text"])
+            self.assertEqual(json.dumps(prompt, ensure_ascii=False).count(item["text"]), 1)
+        exchange.reply(follow, {"text": "已结算伤害"})
+        def published():
+            return [e["text"] for e in site.owner.api(url)["events"] if e["seat"] == sid and e["channel"] == "ic"]
+        site.eventually(lambda: len(published()) >= 2)
+        self.assertEqual(published(), ["等待骰点", "已结算伤害"])
+        game = guest.api(url)["game"]
+        self.assertEqual((game["current"], game["ended"], len(game["rolls"])), ("mage", False, 1))
+        self.assertIsNone(exchange.poll())
+
     def test_downloaded_worker_merges_players_and_queues_during_thinking(self):
         from test_portable_bridge import PortableBridgeTests
 
@@ -402,6 +720,76 @@ class PackagedHostTests(unittest.TestCase):
 
 
 class HostInferenceTests(unittest.TestCase):
+    def test_advance_excludes_late_inputs_and_rejected_prose(self):
+        from bridge.client import HTTPAdapter, process_once
+        from test_bridge_live import LiveBridgeTests
+
+        site = LiveBridgeTests()
+        self.addCleanup(site.doCleanups)
+        site.setUp()
+        site.human("seat.update", {"seat": site.seat, "role": "kp"})
+        site.human("game.unit", {"id": "pc", "name": "法师", "seat": site.kp, "score": 20})
+        site.human("game.unit", {"id": "npc", "name": "守卫", "score": 10})
+        site.human("game.mode", {"mode": "combat"})
+        site.human("game.next", {})
+        site.human("game.end_turn", {})
+        site.human("chat.send", {"channel": "ic", "text": "补充伤害"})
+        site.human("game.roll", {"expression": "8d6"})
+        adapter = HTTPAdapter("http://127.0.0.1:8099/unused", "fake")
+        def step(text):
+            reply = {"text": text, "intents": [{"op": "game.next", "data": {}}]}
+            with patch.object(HTTPAdapter, "respond", autospec=True, return_value=reply) as respond:
+                process_once(site.server, site.memory, adapter, site.owner["id"], site.policy)
+            job, context = respond.call_args.args[1:3]
+            return json.loads(wake_transports._prompt({"job": job, "context": context}, omit_trigger=True))
+        prompt = step("已轮到守卫")
+        view = site.server.state()["view"]
+        self.assertEqual(view["game"]["current"], "pc")
+        self.assertNotIn("已轮到守卫", [e["text"] for e in view["events"]])
+        self.assertNotIn("补充伤害", json.dumps(prompt, ensure_ascii=False))
+        self.assertNotIn("8d6 = ", json.dumps(prompt))
+        self.assertFalse(prompt["context"]["snapshot"]["game"].get("rolls"))
+        time.sleep(scheduler.HOST_PAUSE + .1)
+        follow = step("结算完成")
+        self.assertEqual(follow["job"]["hostBatch"][0]["text"], "补充伤害")
+        self.assertIn("8d6 = ", follow["job"]["text"])
+        self.assertEqual(site.server.state()["view"]["game"]["current"], "npc")
+
+    def test_later_combat_roll_is_not_in_earlier_prompt_or_retry(self):
+        from bridge.client import HTTPAdapter, process_once
+        from test_bridge_live import LiveBridgeTests
+
+        site = LiveBridgeTests()
+        self.addCleanup(site.doCleanups)
+        site.setUp()
+        site.human("seat.update", {"seat": site.seat, "role": "kp"})
+        site.human("game.mode", {"mode": "combat"})
+        site.human("chat.send", {"channel": "ic", "text": "火球术", "mentions": [site.seat]})
+        with patch.object(scheduler, "HOST_PAUSE", 0):
+            site.human("game.roll", {"expression": "8d6", "label": "后续伤害"})
+        adapter = HTTPAdapter("http://127.0.0.1:8099/unused", "fake")
+        def capture(result):
+            with patch.object(HTTPAdapter, "respond", autospec=True, return_value=result) as respond:
+                process_once(site.server, site.memory, adapter, site.owner["id"], site.policy)
+            job, context = respond.call_args.args[1:3]
+            return json.loads(wake_transports._prompt({"job": job, "context": context}, omit_trigger=True))
+        first = capture({"text": "检查", "continue": True, "intents": [
+            {"op": "game.roll", "data": {"expression": "1d20"}},
+        ]})
+        retry = capture({"text": "等待伤害"})
+        for prompt in (first, retry):
+            self.assertEqual(prompt["job"]["text"], "火球术")
+            self.assertNotIn("8d6 = ", json.dumps(prompt))
+        follow = capture({"text": "伤害已结算"})
+        self.assertTrue(follow["job"]["event"]["combatRoll"])
+        self.assertIn("8d6 = ", follow["job"]["text"])
+        # Random hexadecimal IDs can contain the substring "8d6".
+        self.assertEqual(json.dumps(follow, ensure_ascii=False).count(follow["job"]["text"]), 1)
+        for prompt in (first, retry, follow):
+            rolls = prompt["context"]["snapshot"].get("game", {}).get("rolls", [])
+            self.assertNotIn("8d6", [r["expression"] for r in rolls])
+        self.assertFalse(site.server.state()["jobs"])
+
     def test_loopback_inference_during_concurrent_human_messages(self):
         from concurrent.futures import ThreadPoolExecutor
         from http.server import ThreadingHTTPServer

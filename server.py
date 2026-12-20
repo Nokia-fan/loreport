@@ -460,6 +460,18 @@ class App:
                 return True
         return False
 
+    @staticmethod
+    def _host_input(item, ref, job):
+        # The bridge replies in IC. Revalidate the real event before mapping
+        # a public dice result to IC, keeping its original ID and version.
+        if (item.get("kind") != "human" or item.get("seat") != ref.get("seat")
+                or item.get("audience") is not None or item.get("acl")
+                or item.get("channel") != ref.get("channel")):
+            return False
+        if item["channel"] == "system" and job.get("combatHost"):
+            item.update(channel="ic", combatRoll=True)
+        return item["channel"] == "ic"
+
     def jobs(self, con, state, seat, *, media_capable=True):
         result = []
         for job in scheduler.jobs(state, seat["id"]):
@@ -478,6 +490,8 @@ class App:
                     or event["version"] != original.get("version", 1)
                 ):
                     continue
+                if "hostBatch" in job and not self._host_input(event, original, job):
+                    continue
                 projected = rooms.public_event(event)
                 _bridge_event(projected, media_capable)
                 job = dict(job, event=projected, text=projected["text"])
@@ -493,13 +507,12 @@ class App:
                         if row is None:
                             break
                         item = rooms.event_from_row(row)
-                        if (item["channel"] != "ic" or item["kind"] != "human" or item["hidden"]
-                                or item["version"] != ref["version"] or item.get("audience") is not None
-                                or not rooms.visible(state, seat, item)):
+                        if (item["hidden"] or item["version"] != ref["version"]
+                                or not rooms.visible(state, seat, item) or not self._host_input(item, ref, job)):
                             break
                         prior.append({k: item[k] for k in (
-                            "id", "seat", "name", "identity", "portrayal", "channel", "kind", "text"
-                        )})
+                            "id", "seat", "name", "identity", "portrayal", "channel", "kind", "text", "combatRoll"
+                        ) if k in item})
                     if len(prior) != len(job["hostBatch"]):
                         continue
                     job["hostBatch"] = prior
@@ -831,7 +844,7 @@ class App:
                     elif op == "game.end_turn":
                         result = scheduler.defer_end_turn(state, seat, job_id, data)
                     else:
-                        scheduler.preserve_job(state, seat, job_id)
+                        scheduler.preserve_job(state, seat, job_id, op)
                         result = cmd.run(op, data)
         else:
             draft = (state.get("scheduler", {}).get("drafts", {}).get(data.get("id"))

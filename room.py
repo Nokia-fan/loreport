@@ -1070,7 +1070,27 @@ class Commands:
                     for cid, card in old.get("cards", {}).items()
                     if card.get("npc")
                 }
-            res = game.apply(room, s, op, payload, self.emit)
+            combat_roll = (
+                op == "game.roll" and human(s) and before[0] == "combat"
+                and d.get("initiative") is not True
+            )
+
+            def emit_roll(text, audience=None):
+                event = self.emit(text, audience)
+                if audience is None:
+                    # Link the authoritative roll to its one public system event.
+                    # No parsing chat text or reposting the result to the table.
+                    room["game"]["rolls"][-1]["eventId"] = event["id"]
+                    host_id = scheduler.combat_host(room, (
+                        candidate["id"] for candidate in room["seats"].values()
+                        if scheduler.auto_host(room, candidate) and channel_access(room, candidate, "ic", True)
+                        and _ai_online(con, room["id"], candidate)
+                    ))
+                    if host_id:
+                        scheduler.on_public_roll(room, host_id, event)
+                return event
+
+            res = game.apply(room, s, op, payload, emit_roll if combat_roll else self.emit)
             g = room.get("game", {})
             removed = prior_npcs.keys() - g.get("cards", {}).keys() if prior_npcs else set()
             if removed:
@@ -1104,27 +1124,24 @@ class Commands:
             if before != after:
                 scheduler.combat_changed(room)
             if op == "game.end_turn" and not reaction_completed:
-                host = next(
-                    (
-                        agent
-                        for agent in room["seats"].values()
-                        if agent["kind"] == "ai"
-                        and agent["role"] == "kp"
-                        and agent["id"] != s["id"]
-                        and _ai_online(con, room["id"], agent)
-                    ),
-                    None,
-                )
-                if host:
+                host_id = scheduler.combat_host(room, (
+                    agent["id"] for agent in room["seats"].values()
+                    if agent["kind"] == "ai" and agent["role"] == "kp"
+                    and agent["id"] != s["id"] and _ai_online(con, room["id"], agent)
+                ))
+                if host_id:
                     scheduler.wake_referee(
                         room,
                         s,
-                        host["id"],
+                        host_id,
                         {
                             "channel": "ic",
                             "seat": s["id"],
                             "speakerId": s["owner"] if human(s) else s["id"],
                             "id": uid(),
+                            "through": con.execute(
+                                "SELECT COALESCE(MAX(id),0) FROM events WHERE room=?", (room["id"],)
+                            ).fetchone()[0],
                             "text": "行动已结束，请主持裁决并调度下一位。",
                         },
                     )

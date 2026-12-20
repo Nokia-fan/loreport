@@ -20,6 +20,7 @@ EVENT_FIELDS = (
     "speakerId",
     "identity",
     "portrayal",
+    "combatRoll",
     "text",
     "knowers",
     "at",

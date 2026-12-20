@@ -90,7 +90,8 @@ def _codex_instructions(turn, *, has_images=False, media_failure_warning=None):
         "Always give the correct data.expression for rolls, e.g. "
         '{"op":"game.roll","data":{"expression":"1d100"}}.\n'
     )
-    if channel == "ic" and job.get("decision") == "combat" and not job.get("reaction"):
+    if (channel == "ic" and job.get("decision") == "combat"
+            and not job.get("reaction") and not job.get("combatHost")):
         instructions += (
             'To end your combat turn, include {"op":"game.end_turn","data":{}}.\n'
         )
@@ -1071,6 +1072,16 @@ def combat_instructions(turn):
     snapshot = turn.get("context", {}).get("snapshot", {})
     if (turn["job"].get("channel") == "ic" and not snapshot.get("archived")
             and snapshot.get("kind") != "lounge" and _has_perm(snapshot.get("me"), "combat")):
+        if turn["job"].get("combatHost") == "advance":
+            return ("The player already ended their turn. Check prior rulings, do not repeat resolved "
+                    "actions or dice. Advance with game.next once only if the turn is still ended.\n")
+        if turn["job"].get("combatHost"):
+            guide = ("Adjudicate only this job's inputs in order, once. combatRoll is an authoritative "
+                     "public dice result. Use it, never reroll it or repeat prior rulings. "
+                     "If a required roll is missing, ask the player and wait. ")
+            if turn["job"]["combatHost"] == "referee":
+                return guide + "The player explicitly ended their turn. Resolve pending inputs before advancing.\n"
+            return guide + "Do not end, skip, take over or advance the player's turn. Wait for explicit End Turn.\n"
         return COMBAT_GUIDE + "\n"
     return ""
 
@@ -1085,11 +1096,16 @@ def host_instructions(turn):
 
 def project_host_batch(source, snapshot, job):
     """Copy only the ordered public player messages preceding this IC trigger."""
-    if (not isinstance(source.get("hostBatch"), list) or job.get("channel") != "ic"
-            or (snapshot.get("me") or {}).get("role") != "kp"):
+    if job.get("channel") != "ic" or (snapshot.get("me") or {}).get("role") != "kp":
         return
+    if source.get("combatHost") == "advance":
+        job["combatHost"] = "advance"
+    if not isinstance(source.get("hostBatch"), list):
+        return
+    if source.get("combatHost") in ("ruling", "referee"):
+        job["combatHost"] = source["combatHost"]
     job["hostBatch"] = [
-        _fields(e, ("id", "channel", "seat", "name", "identity", "portrayal", "text", "kind"))
+        _fields(e, ("id", "channel", "seat", "name", "identity", "portrayal", "text", "kind", "combatRoll"))
         for e in source["hostBatch"]
         if _safe_event(e, "ic", None) and e.get("channel") == "ic" and e.get("kind") == "human"
         and e.get("audience") is None and not e.get("acl")
@@ -1127,7 +1143,7 @@ def _prompt(turn, *, omit_trigger=False, public_only=False, detail=False):
         raise WakeTransportError("回合来源的可见范围小于回复频道。")
     media_state = context.get("_media")
     delivery_map = media.delivery_lookup(media_state)
-    clean_job["event"] = _fields(event, ("id", "seat", "name", "identity", "portrayal"))
+    clean_job["event"] = _fields(event, ("id", "seat", "name", "identity", "portrayal", "combatRoll"))
     trigger_atts = media.sanitize_event_attachments(
         event, delivery_by_key=delivery_map, include_paths=False
     )
