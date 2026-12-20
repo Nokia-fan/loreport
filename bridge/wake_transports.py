@@ -55,6 +55,8 @@ def _codex_instructions(turn, *, has_images=False, media_failure_warning=None):
     channel = job["channel"]
     base = CODEX_INSTRUCTIONS + ROLE + "\n" + library_instructions(turn, codex=True)
     base += host_instructions(turn) + review_instructions(turn, codex=True)
+    if "combatGuide" in turn["context"]:
+        base += "Follow context.combatGuide for combat intents.\n"
     if "storyGuide" in turn["context"]:
         base += ("Follow context.storyGuide. Encode any story.query reply as a JSON string "
                  "in the outer text field. Only this job awaits a reply.\n")
@@ -1054,6 +1056,25 @@ HOST_GUIDE = (
 )
 
 
+COMBAT_GUIDE = (
+    "Combat intents, only when needed. Check snapshot.game and action_receipts. "
+    'Open game.collect {"enabled":true} once for player initiative, close with false. '
+    "Reuse confirmed totals. For NPC rolls omit initiative, keep hidden rolls private. "
+    'Set order with {"op":"game.unit_batch","data":{"units":[{"name":"NAME","seat":"SEAT_ID",'
+    '"card":"CARD_ID","score":14}]}}. Use actual scores and IDs, omit absent fields, include unit id for updates. '
+    'Use "continue":true to confirm the roster. Then game.mode {"mode":"combat"} and game.next {} '
+    "once for the first turn. Never skip live turns, repeat successes or treat staged actions as committed."
+)
+
+
+def combat_instructions(turn):
+    snapshot = turn.get("context", {}).get("snapshot", {})
+    if (turn["job"].get("channel") == "ic" and not snapshot.get("archived")
+            and snapshot.get("kind") != "lounge" and _has_perm(snapshot.get("me"), "combat")):
+        return COMBAT_GUIDE + "\n"
+    return ""
+
+
 def host_instructions(turn):
     job = turn["job"]
     me = turn.get("context", {}).get("snapshot", {}).get("me") or {}
@@ -1145,6 +1166,8 @@ def _prompt(turn, *, omit_trigger=False, public_only=False, detail=False):
     prompt = {"job": _game_material(clean_job), "context": {"snapshot": view}}
     digest = None
     if not public_only:
+        if guide := combat_instructions(turn):
+            prompt["context"]["combatGuide"] = guide
         digest = story.attach(context, job, prompt["context"], prompt["job"])
         if "action_receipts" in prompt["job"]:
             prompt["job"]["action_receipts"].sort(key=_receipt_index)

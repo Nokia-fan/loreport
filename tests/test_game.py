@@ -632,6 +632,55 @@ class GameTests(unittest.TestCase):
             damage = self.act(self.a, "roll", {"system": "dnd", "expression": "2d6+3", "modifier": 5})
         self.assertEqual((damage["expression"], damage["total"]), ("2d6+3+5", 12))
 
+    def test_compound_initiative_rolls_only_the_leading_d20_twice(self):
+        self.room["settings"]["dndDC"] = 30
+        self.card(self.a)
+        self.act(self.a, "st", {"text": ".st 先攻12"})
+        self.act(self.kp, "unit", {"name": "护卫", "score": 22})
+        self.act(self.kp, "collect", {"enabled": True})
+        with patch("game.secrets.randbelow", side_effect=[4, 13, 6]) as rng:
+            result = self.act(self.a, "roll", {
+                "system": "dnd", "attribute": "先攻", "advantage": "advantage",
+                "modifier": "1d8+1", "initiative": True,
+            })
+            self.assertEqual([args.args[0] for args in rng.call_args_list], [20, 20, 8])
+            with self.assertRaisesRegex(ValueError, "重复"):
+                self.act(self.a, "roll", {"initiative": True})
+        self.assertEqual((result["total"], result["result"]), (34, None))
+        self.assertIn("5/14→14+13+1d8(7)", self.events[-1][0])
+        view = game.project(self.room, self.a)
+        self.assertEqual(view["rolls"][-1]["detail"][1], {"dice": "1d8", "sign": 1, "values": [7]})
+        self.assertEqual([u["score"] for u in view["initiative"]], [34, 22])
+        self.assertEqual(view["initiative"][0]["seat"], "a")
+
+    def test_manual_d20_inline_advantage_and_signed_dice(self):
+        for expr, mode, values, total in (
+            ("1d20优势+12+1", "normal", [2, 13], 26),
+            ("优势 D20 ＋12 ＋1d8", "advantage", [13, 2, 8], 33),
+            ("1d20+12+1d8", "advantage", [2, 13, 8], 33),
+            ("1d20劣势+12-1d4", "normal", [13, 2, 4], 10),
+            ("1d20+12+1d8", "normal", [13, 8], 33),
+        ):
+            with self.subTest(expr=expr), patch("game.secrets.randbelow", side_effect=[n-1 for n in values]):
+                result = self.act(self.a, "roll", {
+                    "system": "dnd", "initiative": True, "expression": expr, "advantage": mode,
+                })
+                self.assertEqual(result["total"], total)
+                self.assertIsNone(result["result"])
+        self.assertFalse(game.project(self.room, self.a)["initiative"])
+
+    def test_d20_rejects_conflicts_and_excess_dice_before_random_draw(self):
+        with patch("game.secrets.randbelow") as rng:
+            for expr, extra in (
+                ("d20劣势+12", 0), ("优势d20优势", 0), ("d20+99d8", 0),
+                ("1d20", "1d8++2"), ("1d20", "1d10001"), ("1d20", "1d8*2"),
+                ("1d20+999999", 2), ("d20", "+1"*20), ("1d20", "1d8"*50),
+            ):
+                with self.subTest(expr=expr, extra=extra), self.assertRaises(ValueError):
+                    self.act(self.a, "roll", {"system": "dnd", "expression": expr,
+                                             "modifier": extra, "advantage": "advantage"})
+            rng.assert_not_called()
+
     def test_initiative_collection_cannot_borrow_another_card(self):
         self.card(self.a)
         self.act(self.a, "st", {"text": ".st 先攻4"})

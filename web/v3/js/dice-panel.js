@@ -50,7 +50,7 @@ export function createDicePanel({ act }) {
     "aria-label": "CoC 自由骰式",
     "data-testid": "coc-free-expr",
   });
-  const modInput = el("input", { type: "number", value: "0", placeholder: "调整值" });
+  const modInput = el("input", { type: "text", value: "0", maxlength: "120", placeholder: "+1、1d8 或 1d8+1" });
   const attrModeSelect = el(
     "select",
     { "aria-label": "D&D 属性计算方式" },
@@ -87,6 +87,7 @@ export function createDicePanel({ act }) {
     dndHint.hidden = !dndHint.textContent;
   }
   function resetDndOverrides() {
+    if (activeRollSystem() === "dnd") exprInput.value = "1d20";
     attrModeSelect.value = "auto";
     modInput.value = "0";
   }
@@ -129,6 +130,14 @@ export function createDicePanel({ act }) {
     if (selectedAttr && activeRollSystem() === "coc") targetInput.value = "";
     syncAttributeLabel();
     syncCocTargetHint();
+  });
+  exprInput.addEventListener("input", () => {
+    if (activeRollSystem() !== "dnd" || !selectedAttr) return;
+    pendingPrefill = null;
+    selectedAttr = attrSelect.value = "";
+    modInput.value = "0";
+    syncAttributeLabel();
+    syncDndHint();
   });
   targetInput.addEventListener("input", () => {
     if (activeRollSystem() === "coc" && targetInput.value !== "" && selectedAttr) {
@@ -342,28 +351,16 @@ export function createDicePanel({ act }) {
           data.initiative = true;
         }
       } else if (sys === "dnd") {
-        const rawMod = modInput.value.trim();
-        const numMod = rawMod !== "" ? Number(rawMod) : 0;
-        const hasMod = rawMod !== "" && Number.isFinite(numMod) && numMod !== 0;
+        const extra = modInput.value.trim();
+        if (dndAdv !== "normal") data.advantage = dndAdv;
         if (data.attribute) {
-          if (dndAdv !== "normal") data.advantage = dndAdv;
           data.attributeMode = dndAttributeMode(selectedAttr, attrModeSelect.value);
-          if (hasMod) data.modifier = numMod;
         } else {
           const expr = quickD20 ? "1d20" : exprInput.value.trim();
-          const isBareD20 = !expr || /^(?:1)?d20$/i.test(expr);
-          const isD20Expr = /^(?:1)?d20(?:\s*[+-]\s*\d+)*$/i.test(expr);
-          if (isBareD20) {
-            if (dndAdv !== "normal") data.advantage = dndAdv;
-            data.modifier = Number.isFinite(numMod) ? numMod : 0;
-          } else {
-            data.expression = expr;
-            if (isD20Expr && dndAdv !== "normal") {
-              data.advantage = dndAdv;
-            }
-            if (hasMod) data.modifier = numMod;
-          }
+          if (expr && !/^1?d20$/i.test(expr)) data.expression = expr;
+          else data.modifier = 0;
         }
+        if (extra && extra !== "0") data.modifier = extra;
         if (targetInput.value !== "") {
           data.target = Number(targetInput.value);
         }
@@ -546,16 +543,17 @@ export function createDicePanel({ act }) {
               : fireRoll({ system: "dnd", expression: expr, label: expr }),
           }, expr)
         ),
-        collecting
-          ? el("button", {
-              type: "button",
-              class: "quick-chip",
-              onClick: () => fireRoll({
-                system: "dnd", expression: "1d20", initiative: true, label: "先攻检定",
-                ...dndInitiativeFields(getWritableCards(currentView).find((c) => c.id === selectedCardId)),
-              }),
-            }, "⚡ 掷先攻")
-          : null
+        el("button", {
+          type: "button",
+          class: "quick-chip",
+          onClick: () => fireRoll({
+            system: "dnd", label: "先攻检定",
+            ...dndInitiativeFields(
+              getWritableCards(currentView).find((c) => c.id === selectedCardId),
+              exprInput.value, dndAdv, modInput.value.trim()
+            ),
+          }),
+        }, "⚡ 掷先攻")
       );
       rollerCard.append(quickBar);
     } else {
@@ -667,6 +665,10 @@ export function createDicePanel({ act }) {
           el("label", { class: "field" }, el("span", { class: "field-label" }, "属性换算"), attrModeSelect)
         ),
         dndHint,
+        el("div", { class: "field-hint" },
+          "掷先攻会使用优劣势。读卡时额外调整可填 +1 或 1d8，手填 1d20优势+12+1 则替代卡值。",
+          collecting ? "正在收集先攻。" : "未开启收集，只显示结果。"
+        ),
         el("label", { class: "field" }, el("span", { class: "field-label" }, "检定标注"), labelInput),
         initCheckboxWrap
       );
@@ -802,7 +804,9 @@ export function createDicePanel({ act }) {
     }
     if (roll.system === "dnd" && roll.detail[0]?.chosen != null) {
       const d = roll.detail[0];
-      return `d20 [${d.values.join(", ")}] → 取 ${d.chosen}${d.modifier ? ` ${d.modifier >= 0 ? "+" : ""}${d.modifier}` : ""}`;
+      const extras = roll.detail.slice(1).filter((part) => part.values)
+        .map((part) => (part.sign < 0 ? " -" : " +") + part.dice + " [" + part.values.join(", ") + "]").join("");
+      return `d20 [${d.values.join(", ")}] → 取 ${d.chosen}${d.modifier ? ` ${d.modifier >= 0 ? "+" : ""}${d.modifier}` : ""}` + extras;
     }
     return roll.detail
       .map((part) => {

@@ -586,6 +586,8 @@ def project(turn, args, *, local_documents=False, include_media_paths=True):
     result.update(job=job, context=compact)
     if "hostBatch" in job:
         compact["hostGuide"] = wake.HOST_GUIDE
+    if guide := wake.combat_instructions(result):
+        compact["combatGuide"] = guide
     if guide := wake.review_instructions(result):
         compact["reviewGuide"] = guide
     summary = media.public_delivery_summary(

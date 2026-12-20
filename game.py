@@ -336,8 +336,8 @@ def _audience(room, *ids, permission="cards"):
     )
 
 
-def _dice(expression):
-    """Evaluate bounded NdM +/- integer expressions, never Python code."""
+def _dice_terms(expression, *, extra_d20=False):
+    """Validate the entire sum before rolling, including the second d20 if used."""
     expression = re.sub(r"\s+", "", str(expression).lower())
     if (
         not expression
@@ -348,9 +348,8 @@ def _dice(expression):
     tokens = re.findall(r"[+-]?[^+-]+", expression)
     if "".join(tokens) != expression or len(tokens) > 20:
         raise ValueError("无效骰式")
-    total = 0
-    detail = []
-    dice_count = 0
+    terms = []
+    dice_count = int(extra_d20)
     for token in tokens:
         sign = -1 if token.startswith("-") else 1
         part = token.lstrip("+-")
@@ -362,16 +361,31 @@ def _dice(expression):
             dice_count += count
             if count < 1 or dice_count > 100 or sides < 2 or sides > 10000:
                 raise ValueError("骰子数量或面数超出范围")
-            values = [secrets.randbelow(sides) + 1 for _ in range(count)]
-            total += sign * sum(values)
-            detail.append({"sign": sign, "dice": part, "values": values})
+            terms.append((sign, part, count, sides))
         else:
             value = int(part)
             if value > 1000000:
                 raise ValueError("修正值过大")
-            total += sign * value
-            detail.append({"modifier": sign * value})
+            terms.append(sign * value)
+    return terms
+
+
+def _roll_terms(terms):
+    total, detail = 0, []
+    for term in terms:
+        if isinstance(term, int):
+            total += term
+            detail.append({"modifier": term})
+            continue
+        sign, part, count, sides = term
+        values = [secrets.randbelow(sides) + 1 for _ in range(count)]
+        total += sign * sum(values)
+        detail.append({"sign": sign, "dice": part, "values": values})
     return total, detail
+
+
+def _dice(expression):
+    return _roll_terms(_dice_terms(expression))
 
 
 def _coc_roll(bonus):
@@ -629,20 +643,37 @@ def _hp_keys(card):
     return hp_key, max_key
 
 
-def _parse_d20_expr(expression):
-    """If expression is a single d20 +/- integer modifiers, return total modifier; else None."""
-    compact = re.sub(r"\s+", "", str(expression).lower())
-    if not compact:
-        return 0
-    match = re.fullmatch(r"1?d20((?:[+-]\d+)*)", compact)
+def _parse_d20_expr(expression, advantage):
+    """Only the leading d20 is eligible for advantage. Later dice roll once."""
+    compact = re.sub(r"\s+", "", expression.lower()).replace("＋", "+").replace("－", "-")
+    match = re.fullmatch(r"(优势|劣势)?1?d20(优势|劣势)?([+-].*)?", compact)
     if not match:
-        return None
-    mod = 0
-    for term in re.findall(r"[+-]\d+", match.group(1)):
-        mod += _num(int(term), "检定修正")
-    if abs(mod) > 1000000:
+        return None, advantage
+    prefix, suffix, rest = match.groups()
+    if prefix and suffix:
+        raise ValueError("优势或劣势只需指定一次")
+    if prefix or suffix:
+        inline = "advantage" if (prefix or suffix) == "优势" else "disadvantage"
+        if advantage not in ("normal", inline):
+            raise ValueError("骰式与面板选择的优势或劣势冲突")
+        advantage = inline
+    return rest or "", advantage
+
+
+def _dnd_check(tail, advantage, base, adjustment):
+    extra = "" if adjustment is None else re.sub(r"\s+", "", str(adjustment))
+    if extra and extra != "0":
+        tail += ("" if extra.startswith(("+", "-")) else "+") + extra
+    # Validate one combined expression so modifiers cannot bypass the dice budget.
+    terms = _dice_terms("1d20" + tail, extra_d20=advantage != "normal")[1:]
+    modifier = base + sum(term for term in terms if isinstance(term, int))
+    if abs(modifier) > 1000000:
         raise ValueError("检定修正超出范围")
-    return mod
+    values = [secrets.randbelow(20) + 1 for _ in range(1 if advantage == "normal" else 2)]
+    chosen = min(values) if advantage == "disadvantage" else max(values)
+    bonus, dice = _roll_terms(term for term in terms if not isinstance(term, int))
+    detail = [{"dice": f"{len(values)}d20", "values": values, "chosen": chosen, "modifier": modifier}, *dice]
+    return chosen + modifier + bonus, detail
 
 
 def _hp_warning(old, new, max_hp):
@@ -1592,56 +1623,33 @@ def apply(room, seat, op, data, emit):
             advantage = data.get("advantage", "normal")
             if advantage not in ("normal", "advantage", "disadvantage"):
                 raise ValueError("优势状态无效")
-            expr_d20_mod = _parse_d20_expr(expr)
+            tail, advantage = _parse_d20_expr(expr, advantage)
             use_dnd_d20 = attribute_value is not None or (
-                expr_d20_mod is not None
-                and (advantage != "normal" or (not macro and "modifier" in data))
+                tail is not None
+                and (advantage != "normal" or (not macro and "modifier" in data)
+                     or data.get("initiative") is True)
             )
             if use_dnd_d20:
-                raw_modifier = data.get("modifier")
-                if raw_modifier in (None, "") or (
-                    isinstance(raw_modifier, str) and not raw_modifier.strip()
-                ):
-                    extra_mod = 0
-                else:
-                    extra_mod = _num(raw_modifier, "检定修正")
-                if attribute_value is None:
-                    modifier = (expr_d20_mod or 0) + extra_mod
-                else:
+                base = 0
+                if attribute_value is not None:
                     default_mode = "score" if key.casefold() in _DND_ABILITY_SCORES else "modifier"
                     mode = data.get("attributeMode", default_mode)
                     if mode not in ("score", "modifier"):
                         raise ValueError("角色数值类型无效")
-                    attr_mod = (
-                        (attribute_value - 10) // 2
-                        if mode == "score"
-                        else attribute_value
-                    )
-                    modifier = attr_mod + extra_mod
-                if abs(modifier) > 1000000:
-                    raise ValueError("检定修正超出范围")
+                    base = (attribute_value - 10) // 2 if mode == "score" else attribute_value
+                    # Card checks take their base only from the card, never a stale free expression.
+                    tail = ""
                 if target in (None, "") and data.get("initiative") is not True:
                     target = room.get("settings", {}).get("dndDC")
-                values = [
-                    secrets.randbelow(20) + 1
-                    for _ in range(1 if advantage == "normal" else 2)
-                ]
-                chosen = min(values) if advantage == "disadvantage" else max(values)
-                total = chosen + modifier
-                detail = [
-                    {
-                        "dice": f"{len(values)}d20",
-                        "values": values,
-                        "chosen": chosen,
-                        "modifier": modifier,
-                    }
-                ]
+                total, detail = _dnd_check(tail, advantage, base, data.get("modifier"))
+                primary = detail[0]
                 expr = {
                     "normal": "1d20",
                     "advantage": "优势 2d20",
                     "disadvantage": "劣势 2d20",
                 }[advantage]
-                dnd_chat_detail = (values, chosen, modifier, advantage)
+                expr += "".join(("+" if d["sign"] > 0 else "-") + d["dice"] for d in detail[1:])
+                dnd_chat_detail = (primary["values"], primary["chosen"], primary["modifier"], advantage)
             else:
                 total, detail = _dice(expr)
                 raw_modifier = data.get("modifier")
@@ -1730,6 +1738,10 @@ def apply(room, seat, op, data, emit):
                 else f"d20={chosen}"
             )
             mod_part = f"{modifier:+d}" if modifier else ""
+            for item in detail[1:]:
+                if "values" in item:
+                    sign = "+" if item["sign"] > 0 else "-"
+                    mod_part += sign + item["dice"] + "(" + "+".join(map(str, item["values"])) + ")"
             tags = []
             if result:
                 tags.append(result)

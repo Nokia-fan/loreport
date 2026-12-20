@@ -984,6 +984,53 @@ class LiveBridgeTests(unittest.TestCase):
             any(item["text"] == "private marker" for item in result["view"]["events"])
         )
 
+    def test_kp_recovers_combat_setup_without_repeating_successful_rolls(self):
+        from bridge import wake_transports
+
+        self.human("seat.update", {"seat": self.seat, "role": "kp"})
+        self.wake()
+        adapter = HTTPAdapter("http://127.0.0.1:8099/unused", "fake")
+
+        def step(reply):
+            with patch.object(HTTPAdapter, "respond", autospec=True, return_value=reply) as respond:
+                process_once(self.server, self.memory, adapter, self.owner["id"], self.policy)
+            return respond.call_args.args[1]
+
+        turn = json.loads(wake_transports._prompt({
+            "job": {"channel": "ic", "event": {"id": 1}}, "context": {"snapshot": self.server.state()["view"]},
+        }))
+        self.assertIn("game.unit_batch", turn["context"]["combatGuide"])
+        self.assertIn("context.combatGuide", wake_transports._codex_instructions(turn))
+        step({"text": "先攻", "continue": True, "intents": [
+            {"op": "game.combat.start", "data": {"round": 1, "participants": []}},
+            {"op": "game.roll", "data": {"expression": "1d20+1"}},
+            {"op": "game.roll", "data": {"expression": "1d20+1"}},
+        ]})
+        view = self.server.state()["view"]
+        scores = [r["total"] for r in view["game"]["rolls"]]
+        self.assertEqual(len(scores), 2)
+        self.assertEqual(view["game"]["mode"], "free")
+        job = step({"text": "建立顺序", "continue": True, "intents": [
+            {"op": "game.unit_batch", "data": {"units": [
+                {"name": "玩家", "seat": self.kp, "score": 24},
+                {"name": "甲", "score": scores[0]}, {"name": "乙", "score": scores[1]},
+            ]}},
+        ]})
+        refused, first, second = job["action_receipts"]
+        self.assertFalse(refused["ok"])
+        self.assertIn("game.unit_batch", refused["error"])
+        self.assertEqual([first["result"]["total"], second["result"]["total"]], scores)
+        job = step({"text": "开始第一轮", "intents": [
+            {"op": "game.mode", "data": {"mode": "combat"}},
+            {"op": "game.next", "data": {}},
+        ]})
+        self.assertTrue(job["action_receipts"][0]["ok"])
+        game = self.server.state()["view"]["game"]
+        self.assertEqual((game["mode"], game["round"]), ("combat", 1))
+        self.assertEqual(game["current"], game["initiative"][0]["id"])
+        self.assertEqual([u["score"] for u in game["initiative"]], [24, *sorted(scores, reverse=True)])
+        self.assertEqual(len(game["rolls"]), 2)
+
     def test_structured_continuation_crosses_adapters_with_authoritative_receipts(self):
         self.human(
             "game.card_create", {"id": self.seat, "seat": self.seat, "name": "Bot"}

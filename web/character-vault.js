@@ -42,14 +42,20 @@ export function dndAttributeMode(key, mode = "auto") {
   return DND_CORE_SIX.has(key.trim().toLowerCase()) ? "score" : "modifier";
 }
 
-export function dndInitiativeFields(card) {
+export function dndInitiativeFields(card, expression, advantage, modifier) {
+  const fields = { expression: "1d20", advantage, modifier, initiative: true };
+  if (card) fields.card = card.id;
+  // A complete manual d20 replaces the card bonus. Ignore stale damage dice.
+  const manual = expression.replace(/\s/g, "");
+  if (!/^1?d20$/i.test(manual) && /^(?:优势|劣势|1?d20(?!\d))/i.test(manual)) {
+    return { ...fields, expression };
+  }
   const keys = Object.keys(card?.core || {});
   for (const name of ["先攻", "先攻加值", "initiative"]) {
     const attribute = keys.find((key) => key.trim().toLowerCase() === name);
-    if (attribute) return { card: card.id, attribute, attributeMode: "modifier" };
+    if (attribute) return { ...fields, attribute, attributeMode: "modifier" };
   }
-  // Keep the binding for server-side ownership checks even for a bare roll.
-  return card ? { card: card.id } : {};
+  return fields;
 }
 
 export function dndCheckHint(card, key, mode, extra) {
@@ -59,7 +65,12 @@ export function dndCheckHint(card, key, mode, extra) {
   const base = score ? Math.floor((value - 10) / 2) : value;
   const signed = (n) => (n >= 0 ? "+" : "") + n;
   const source = score ? key + " " + value + " → " + signed(base) : key + " " + signed(base);
-  const adjustment = Number(extra) || 0;
+  const raw = String(extra ?? "").trim();
+  if (raw && !/^[+-]?\d+$/.test(raw)) {
+    const suffix = /^[+-]/.test(raw) ? raw : "+" + raw;
+    return source + "，本次 d20" + signed(base) + suffix;
+  }
+  const adjustment = Number(raw) || 0;
   return source + (adjustment ? "，额外 " + signed(adjustment) : "") + "，本次 d20" + signed(base + adjustment);
 }
 

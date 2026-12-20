@@ -59,9 +59,9 @@ export function renderGame(container, ctx) {
       defaultSystem: "dnd",
       defaultExpr: "1d20",
       diceHint:
-        "D&D 检定：支持 d20 优势 / 劣势、能力值修正或技能修正，并与 DC 难度对比。",
+        "先攻可选优势或劣势。选卡后在修正栏填 +1 或 1d8，也可手填 1d20优势+12+1 替代卡值。",
       combatHeading: "先攻与战斗轮",
-      combatHint: "D&D 战斗按 1d20 + 敏捷修正排序，支持临时响应与代理单位。",
+      combatHint: "D&D 先攻按总点排序。收集期间点「先攻 1d20」可直接录入。",
       rosterHeading: "冒险者卡与资源",
       exprPlaceholder: "骰式，如 1d20+5、2d6+3",
       targetPlaceholder: "难度等级 DC（可选）",
@@ -501,7 +501,9 @@ export function renderGame(container, ctx) {
     ["advantage", "优势"],
     ["disadvantage", "劣势"],
   ]);
-  const modifier = input("D&D 检定修正", "0", "number");
+  const modifier = input("D&D 检定修正", "0");
+  modifier.maxLength = 120;
+  modifier.placeholder = "额外修正，如 +1、1d8 或 1d8+1";
   const dndHint = el("p", "", "game-hint");
   dndHint.setAttribute("aria-live", "polite");
   const syncDndHint = () => {
@@ -515,7 +517,15 @@ export function renderGame(container, ctx) {
     syncDndHint();
   };
   rollCard.addEventListener("change", resetDndOverrides);
-  attribute.addEventListener("input", resetDndOverrides);
+  attribute.addEventListener("input", () => {
+    if (system.value === "dnd" && attribute.value.trim()) expr.value = "1d20";
+    resetDndOverrides();
+  });
+  expr.addEventListener("input", () => {
+    if (system.value !== "dnd" || !attribute.value) return;
+    attribute.value = "";
+    resetDndOverrides();
+  });
   attributeMode.addEventListener("change", syncDndHint);
   modifier.addEventListener("input", syncDndHint);
   const secret = select("骰点可见范围", [
@@ -646,11 +656,12 @@ export function renderGame(container, ctx) {
     button("劣势 d20", () => quickDndCheck("disadvantage", "D&D 劣势检定")),
     button("先攻 1d20", () =>
       run("roll", {
-        expression: "1d20",
         system: "dnd",
         label: "先攻",
-        ...dndInitiativeFields(getState().cards.find((c) => c.id === rollCard.value)),
-        initiative: true,
+        ...dndInitiativeFields(
+          getState().cards.find((c) => c.id === rollCard.value),
+          expr.value, advantage.value, dndModifierValue(),
+        ),
         ...quickVisibilityPayload(),
       }),
     ),
@@ -1729,9 +1740,12 @@ export function renderGame(container, ctx) {
       syncSelect(extraViewer, [["", "无额外知情人"], ...seatOptions]);
     }
 
-    const rollDetail = (d) => {
+    const rollDetail = (d, index) => {
       if (d.chosen != null) return `d20 [${d.values.join(", ")}] → ${d.chosen}${d.modifier >= 0 ? "+" : ""}${d.modifier}`;
-      if (d.values) return d.values.join(", ");
+      if (d.values) {
+        const sign = d.sign < 0 ? "-" : index ? "+" : "";
+        return sign + d.dice + " [" + d.values.join(", ") + "]";
+      }
       return d.candidates ? "候选 " + d.candidates.join(", ") : (d.modifier ?? "");
     };
     const recentRolls = rolls.slice(-12).reverse();

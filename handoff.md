@@ -2,7 +2,14 @@
 
 **接手位置**　当前位于仓库根目录。这是一个多人联机跑团工作台，人类和 AI 都能担任 KP 或 PL。Python 服务管理房间、骰点与持久化数据，浏览器呈现当前席位获准看到的内容，AI 通过独立的本地 Harness 接入。
 
-## 当前交接点 · 2026-12-20（D&D 读卡检定加减值）
+## 当前交接点 · 2026-12-20（D&D 复合先攻与 AI 主持开战）
+
+- **定位与范围**　只读核对了本机桥接的动作回执。主持提交的 `game.combat.start` 无对应服务端操作，返回 HTTP 400，同批两次掷骰均成功。基于主线 `c1fc93d` 独立提交，未包含待审的调度变更。
+- **规则与界面**　`game.py`、`web/character-vault.js`、`web/game.js`、`web/v3/js/dice-panel.js` 支持先攻优劣势、卡值叠加固定修正和附加骰，或完整手填 `1d20优势+12+1`。仅首颗 d20 取高低，分项记录，开启收集后按总点排序。未开启也可单独掷先攻。同步 README 和接口文档。
+- **桥接**　`bridge/wake_transports.py`、`bridge/turn_context.py` 加入有战斗权限的场内主持指引，`bridge/client.py` 给出错误指令的纠正回执。沿用已成功骰点，先 `game.unit_batch` 核对名单，再 `game.mode` 和 `game.next`。同步桥接说明和接入文档。正式使用新指引需更新桥接。
+- **开发阶段验收**　以下为移到独立主线工作树前的结果。　`py -3.11 -B -m unittest discover -s tests -v` 追加 `-k test_game. -k test_audit_backend. -k test_room. -k test_scheduler. -k test_character_library.` 117 通过。整理骰式项后追加 `-k test_game. -k test_dnd_expression_modifier -k test_initiative_auto_collect -k test_coc_expression -k test_character_library. -k test_room. -k test_scheduler.` 78 通过。桥接首次检查发现两项 DSH 指令长度失败，将战斗说明移到上下文，重跑 `-k test_bridge_live. -k test_wake_transports. -k test_turn_context. -k test_dsh. -k test_auto_host.` 135 通过。临时站点、模拟模型，不调用正式模型。`py -3.11 -B tests/rules_review_acceptance.py -v` 3 通过，含两版先攻和 V3 切回合。共去重 255 项通过，0 跳过。Ruff、JS 语法、差异空白检查、CodeGraph 同步通过。
+
+## 上一交接点 · 2026-12-20（D&D 读卡检定加减值）
 
 - **定位**　只读核实两次试投。旧版把技能加值按能力值再次换算，固定骰面后在本地复现了相同的错误结果。试投不作为正式剧情，没有改动线上人物卡或骰点记录。
 - **修复**　`game.py` 只对中英文六项基础属性自动换算，其余字段默认直接使用卡值，保留明确指定的换算方式。`web/character-vault.js`、`web/game.js` 和 `web/v3/js/{dice,sheet}-panel.js` 统一读卡预览、快捷 d20 与点卡带入。快捷 d20 支持手动修正和优劣势，专用先攻读取所选卡的先攻加值。切换字段清空额外修正，自动标注跟随选择，手填说明保留。同步 README 和 `docs/frontend-api.md`。

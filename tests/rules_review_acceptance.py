@@ -122,6 +122,91 @@ class RulesReview(unittest.TestCase):
             finally:
                 browser.close()
 
+    def test_compound_initiative_and_combat_turns(self):
+        with local_server() as base, sync_playwright() as playwright:
+            browser = launch_browser(playwright)
+            try:
+                host, player = browser.new_page(), browser.new_page()
+                for page, name in ((host, "裁判"), (player, "玩家")):
+                    page.set_default_timeout(7000)
+                    register(page, base, name)
+                rid = host.request.post(base + "api/rooms", data={"name": "先攻", "ruleset": "dnd"}).json()["id"]
+                url = base + "api/rooms/" + rid
+                invite = host.request.get(url).json()["invite"]
+                self.assertTrue(player.request.post(base + "api/join", data={"invite": invite}).ok)
+                sid = player.request.get(url).json()["me"]["id"]
+
+                def act(op, actor=host, **data):
+                    res = actor.request.post(url + "/action", data={"id": uuid4().hex, "op": op, "data": data})
+                    self.assertTrue(res.ok, res.text())
+
+                def click(page, button):
+                    with page.expect_response(url + "/action") as response:
+                        button.click()
+                    self.assertTrue(response.value.ok, response.value.text())
+                    return response.value.json()
+
+                act("game.card_create", player, name="时序法师")
+                act("game.st", player, text=".st 先攻12")
+                act("game.review", all=True, approve=True)
+                act("game.unit", id="guard", name="护卫", score=23)
+                for layout in ("classic", "v3"):
+                    act("game.collect", enabled=True)
+                    player.goto(base + ("v3/" if layout == "v3" else "?ui=classic") + "#room/" + rid)
+                    if layout == "v3":
+                        player.get_by_test_id("dnd-adv-advantage").click()
+                        player.get_by_label("选择属性或技能").select_option("先攻")
+                        extra = player.get_by_label("额外调整值（可与属性叠加）")
+                        expr = player.get_by_label("骰式 (如 1d20+5 / 2d6+3)")
+                        button = player.get_by_role("button", name="⚡ 掷先攻")
+                    else:
+                        panel = player.locator("[data-game]")
+                        panel.get_by_label("检定角色", exact=True).select_option(sid)
+                        panel.get_by_label("角色属性名", exact=False).fill("先攻")
+                        panel.get_by_label("优势或劣势").select_option("advantage")
+                        extra = panel.get_by_label("D&D 检定修正")
+                        expr = panel.get_by_label("骰式，如 2d6+3", exact=True)
+                        button = panel.get_by_role("button", name="先攻 1d20")
+                    extra.fill("1d8")
+                    with patch("game.secrets.randbelow", side_effect=[4, 13, 6]):
+                        result = click(player, button)
+                    self.assertEqual((result["total"], result["result"]), (33, None))
+                    state = player.request.get(url).json()["game"]
+                    self.assertEqual([(u["seat"], u["score"]) for u in state["initiative"]], [(sid, 33), (None, 23)])
+                    expect(player.get_by_text("+1d8 [7]", exact=False).first).to_be_visible()
+                    act("game.collect", enabled=False)
+                    if layout == "v3":
+                        player.get_by_test_id("dnd-adv-normal").click()
+                    else:
+                        panel.get_by_label("优势或劣势").select_option("normal")
+                    expr.fill("1d20优势+12+1")
+                    expect(extra).to_have_value("0")
+                    with patch("game.secrets.randbelow", side_effect=[7, 14]):
+                        result = click(player, button)
+                    self.assertEqual((result["total"], result["result"]), (28, None))
+                    self.assertEqual(player.request.get(url).json()["game"]["initiative"][0]["score"], 33)
+                    submit = (player.get_by_test_id("dice-roll-submit") if layout == "v3"
+                              else panel.get_by_role("button", name="掷骰", exact=True))
+                    with patch("game.secrets.randbelow", side_effect=[7, 14]):
+                        self.assertEqual(click(player, submit)["total"], 28)
+
+                def combat(page):
+                    page.get_by_role("navigation", name="桌上工具").get_by_role("button", name="战斗", exact=True).click()
+                    return page.get_by_test_id("panel-combat")
+
+                host.goto(base + "v3/#room/" + rid)
+                gm, pl = combat(host), combat(player)
+                click(host, gm.get_by_test_id("combat-toggle-mode"))
+                advance = gm.get_by_role("button", name="下一回合 →")
+                click(host, advance)
+                expect(pl).to_contain_text("当前行动：时序法师")
+                click(player, pl.get_by_role("button", name="结束本回合"))
+                expect(gm).to_contain_text("本回合已结束")
+                click(host, advance)
+                expect(pl).to_contain_text("当前行动：护卫")
+            finally:
+                browser.close()
+
     def test_dnd_manual_rolls_and_hp_gauge(self):
         with local_server() as base, sync_playwright() as playwright:
             browser = launch_browser(playwright)

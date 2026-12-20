@@ -4461,7 +4461,12 @@ def deliver_intents(server, job, memory, result, intents):
             and result.get("continue") is not True
             and valid_reply(result.get("text"))
         )
-        if op == "story.query":
+        if op == "game.combat.start":
+            receipt["error"] = (
+                "没有此战斗指令。请复用成功骰点，先用 game.unit_batch 提交 units（先攻值字段 score），"
+                "核对成功后用 game.mode 设置 mode=combat，再用 game.next 开始首个回合。"
+            )
+        elif op == "story.query":
             from bridge import story
 
             queries += 1

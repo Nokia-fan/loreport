@@ -293,6 +293,26 @@ print(json.dumps({'type': 'turn.completed', 'usage': {}}))
         self.assertEqual(result, response)
         self.assertFalse(workspace_paths[0].exists())
 
+    def test_combat_guide_is_only_for_authorized_campaign_actions(self):
+        turn = {"job": {"channel": "ic", "event": {"id": 1}}, "context": {"snapshot": {}}}
+        for role, permissions, channel, extra, allowed in (
+            ("kp", [], "ic", {}, True),
+            ("assistant", ["combat"], "ic", {}, True),
+            ("assistant", ["cards"], "ic", {}, False),
+            ("pl", ["combat"], "ic", {}, False),
+            ("kp", [], "ic", {"archived": True}, False),
+            ("kp", [], "ic", {"kind": "lounge"}, False),
+            ("kp", [], "ooc", {}, False),
+        ):
+            with self.subTest(role=role, channel=channel, extra=extra):
+                turn["context"]["snapshot"] = {"me": {"role": role, "permissions": permissions}, **extra}
+                turn["job"]["channel"] = channel
+                prompt = json.loads(wake._prompt(turn))
+                self.assertEqual("combatGuide" in prompt["context"], allowed)
+                self.assertEqual("context.combatGuide" in wake._codex_instructions(prompt), allowed)
+                public = json.loads(wake._prompt(turn, public_only=True))
+                self.assertNotIn("combatGuide", public["context"])
+
     def test_codex_instructions_are_scoped_to_projected_turn(self):
         turn = json.loads(wake._prompt(TURN))
         job = turn["job"]
