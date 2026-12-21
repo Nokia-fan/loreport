@@ -6,10 +6,10 @@ from playwright.sync_api import expect, sync_playwright
 from browser_acceptance import local_server, register
 
 
-def run(base, browser, version):
+def run(base, browser):
     page = browser.new_page(viewport={"width": 1500, "height": 950})
     page.set_default_timeout(5000)
-    register(page, base, "主持验收" + version)
+    register(page, base, "主持验收")
     rid = page.request.post(base + "api/rooms", data={"name": "主持验收"}).json()["id"]
     url = base + "api/rooms/" + rid
     result = page.request.post(url + "/action", data={
@@ -17,29 +17,19 @@ def run(base, browser, version):
     })
     assert result.ok, result.status
     seat = result.json()["seat"]
-    page.goto(base + (version + "/" if version != "classic" else "") + "?ui=" + version + "#room/" + rid)
-    if version == "v3":
-        page.get_by_role("navigation", name="桌上工具").get_by_role("button", name="团务").click()
-        expect(page.get_by_label("其他公频连发上限")).to_have_value("4")
-        expect(page.get_by_label("私聊 AI 连发上限")).to_have_value("3")
-    else:
-        page.get_by_role("button", name="房间设置").click()
-        expect(page.locator("input[name=publicLimit]")).to_have_value("4")
-        expect(page.locator("input[name=privateLimit]")).to_have_value("3")
+    page.goto(base + "#room/" + rid)
+    page.get_by_role("navigation", name="桌上工具").get_by_role("button", name="团务").click()
+    expect(page.get_by_label("其他公频连发上限")).to_have_value("4")
+    expect(page.get_by_label("私聊 AI 连发上限")).to_have_value("3")
     expect(page.get_by_text("本桌有 1 名 AI 玩家。非战斗场内每条真人消息单独计算", exact=False)).to_be_visible()
-    if version == "classic":
-        page.keyboard.press("Escape")
 
     def edit():
-        if version == "classic":
-            page.locator("[data-members]").get_by_role("button", name="向导").click()
-            return page.locator('[data-form="seat"] select[name=role]'), page.locator('[data-form="seat"] select[name=wake]')
         page.locator(".archive-item").filter(has_text="向导").get_by_role("button", name="设置", exact=True).click()
         return page.get_by_label("角色身份"), page.get_by_label("AI 唤醒模式")
 
     def save(expected, explicit=False):
         with page.expect_response(lambda r: r.url == url + "/action" and r.request.method == "POST") as pending:
-            page.get_by_role("button", name="保存席位" if version == "classic" else "保存", exact=True).last.click()
+            page.get_by_role("button", name="保存", exact=True).last.click()
         response = pending.value
         assert response.ok, response.status
         assert ("wake" in response.request.post_data_json["data"]) == explicit
@@ -88,12 +78,11 @@ def run(base, browser, version):
         updated = next(s for s in page.request.get(url).json()["seats"] if s["id"] == seat)
         assert updated["role"] == "assistant" and sorted(updated["permissions"]) == sorted(selected)
     page.close()
-    print(version, "passed")
+    print("Host wake preferences", "passed")
 
 
 if __name__ == "__main__":
     with local_server() as base, sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel="chrome")
-        for version in ("classic", "v3"):
-            run(base, browser, version)
+        run(base, browser)
         browser.close()

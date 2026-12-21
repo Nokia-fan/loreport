@@ -297,38 +297,25 @@ def room_channels(page, phone):
     editor.fill("")
 
 
-def switching(page, base, room_hash, title):
-    for version, label in (("classic", "/"), ("v3", "/v3/")):
-        link = page.get_by_test_id("ui-switch-" + version)
-        assert link.get_attribute("href").endswith(room_hash)
-        link.click()
-        page.wait_for_url(
-            re.compile(
-                re.escape(label) + r"(\?ui=classic)?" + re.escape(room_hash) + r"$"
-            )
-        )
-        expect(page.get_by_test_id("ui-switch-" + version)).to_have_attribute(
-            "aria-current", "page"
-        )
-        assert page.evaluate("location.hash") == room_hash
-        assert page.evaluate("localStorage.getItem('loreport_ui_version')") == version
-        if version == "classic":
-            expect(page.locator("[data-room-name]")).to_have_text(title)
-        else:
-            expect(page.get_by_role("heading", name=title)).to_be_visible()
-    page.evaluate("localStorage.setItem('loreport_ui_version', 'v2')")
-    for path in ("", "?ui=v2", "v2/", "v2/index.html?room=" + room_hash.split("/")[-1]):
-        if path:
-            page.evaluate("localStorage.setItem('loreport_ui_version', 'classic')")
-        page.goto(base + path + ("" if "room=" in path else room_hash))
+def legacy_links(page, base, room_hash, title):
+    room_id = room_hash.split("/")[-1]
+    for pref, path in (
+        ("classic", room_hash),
+        ("v2", "?ui=classic" + room_hash),
+        ("classic", "v2/" + room_hash),
+        ("classic", "v2/index.html?room=" + room_id),
+        ("v3", "v3/?ui=v3&room=" + room_id),
+        ("classic", "v3/index.html?from=bookmark" + room_hash),
+    ):
+        page.evaluate("value => localStorage.setItem('loreport_ui_version', value)", pref)
+        page.goto(base + path)
         expect(page.get_by_role("heading", name=title)).to_be_visible()
-        assert page.evaluate("location.pathname") == "/v3/"
+        expect(page.get_by_test_id("main-timeline")).to_be_visible()
+        expect(page.locator("[data-ui-version], .ui-switcher")).to_have_count(0)
+        assert page.evaluate("location.pathname") == "/"
         assert page.evaluate("location.hash") == room_hash
-        if not path or path.startswith("?"):
-            assert page.evaluate("localStorage.getItem('loreport_ui_version')") == "v3"
-    page.goto(base + "v3/?ui=v3&room=" + room_hash.split("/")[-1])
-    expect(page.get_by_role("heading", name=title)).to_be_visible()
-    assert page.evaluate("location.hash") == room_hash
+        assert page.evaluate("location.search") == ("?from=bookmark" if "from=" in path else "")
+        assert page.evaluate("localStorage.getItem('loreport_ui_version')") == pref
     page.get_by_role("link", name="返回战役大厅").click()
     expect(page.get_by_role("link", name="打开战役 " + title)).to_be_visible()
     assert "room=" not in page.url
@@ -336,7 +323,7 @@ def switching(page, base, room_hash, title):
 
 def more_rules(base, page, original_seat, room_hash):
     original = page.context.new_page()
-    original.goto(base + "v3/" + room_hash)
+    original.goto(base + room_hash)
     original.get_by_label("私聊和终端").select_option("terminal/" + original_seat)
     editor = original.get_by_test_id("composer-input")
     expect(editor).to_be_enabled()
@@ -439,17 +426,14 @@ def acceptance(base, browser, screenshots=None):
     try:
         redirect = ctx.request.get(base + "v3?from=table", max_redirects=0)
         assert (
-            redirect.status == 302 and redirect.headers["location"] == "/v3/?from=table"
+            redirect.status == 302 and redirect.headers["location"] == "/?from=table"
         )
         for tab in (page, phone):
             observe(tab)
-            tab.goto(base + "v3/")
+            tab.goto(base)
             expect(button(tab, "CoC")).to_have_attribute("aria-pressed", "true")
-            expect(tab.get_by_test_id("ui-switch-v3")).to_have_attribute(
-                "aria-current", "page"
-            )
-            expect(tab.get_by_test_id("ui-switch-classic")).to_be_visible()
-            expect(tab.get_by_test_id("ui-switch-v2")).to_have_count(0)
+            expect(tab.get_by_test_id("ui-switcher")).to_have_count(0)
+            expect(tab.locator("#bar")).not_to_contain_text(re.compile(r"经典版|V[23]\b|界面切换"))
             capture(tab, "welcome" if tab is page else "welcome-mobile")
             for mode, filename in (
                 ("D&D", "dragon"),
@@ -524,10 +508,10 @@ def acceptance(base, browser, screenshots=None):
             "CoC rolls and investigator card, board, AI settings, drafts and private chat passed.",
             flush=True,
         )
-        switching(page, base, room_hash, title)
+        legacy_links(page, base, room_hash, title)
         more_rules(base, page, original_seat, room_hash)
         print(
-            "UI handoff, D&D, custom rules, return assignment, filters and lounge passed.",
+            "Legacy links, D&D, custom rules, return assignment, filters and lounge passed.",
             flush=True,
         )
         check_layout(page, sizes)

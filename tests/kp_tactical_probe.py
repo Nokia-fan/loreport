@@ -28,7 +28,7 @@ def capture(site, login, out, slug, count):
             page = browser.new_page(viewport={"width": 1440, "height": 940})
             origin = site.browser.base
             assert page.request.post(origin + "/api/login", data=login, headers={"Origin": origin}).ok
-            page.goto(origin + "/v3/#room/" + site.room_id)
+            page.goto(origin + "/#room/" + site.room_id)
             choose_tool(page, "战斗")
             page.get_by_test_id("tactical-open").click()
             expect(page.locator(".tac-unit")).to_have_count(count)

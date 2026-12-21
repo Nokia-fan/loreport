@@ -1,8 +1,7 @@
 /**
  * Loreport Shared Media Layer — Pure Logic, Validation, Binary Upload Client & Attachment Queue
  *
- * Designed as a framework-free ES module shared across Classic (/),
- * Desk V3 (/v3/), and My AI (/agents.js). Also importable in Node.js for unit tests.
+ * Shared across the table, lobby, and My AI. Also importable in Node.js for unit tests.
  */
 
 export const MEDIA_LIMITS = Object.freeze({
@@ -495,7 +494,7 @@ export function normalizeDesktopBackground(raw) {
 }
 
 /**
- * Deterministic digest string for incremental timeline renderers (Classic room.js & V3 timeline.js).
+ * Deterministic digest string for incremental timeline renderers (timeline.js).
  */
 export function buildAttachmentSignature(attachments) {
   const list = normalizeAttachments(attachments);

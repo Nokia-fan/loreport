@@ -246,7 +246,7 @@ def route(scene, token, dest, visible, blockers):
 
 
 def paint(draw, scene, visible):
-    """Native top-down fallback for Classic, map downloads and local agent crops."""
+    """Native top-down rendering for the scene panel, downloads and local agent crops."""
     colors = {"floor": "#465958", "wall": "#222931", "cover": "#98714a",
               "difficult": "#306e87", "hazard": "#b24d2f", "void": "#12151c"}
     board, step = scene["tactical"], scene["grid_size"]

@@ -62,7 +62,7 @@ class ReviewAcceptance(unittest.TestCase):
             "name": "logout-case", "password": "browser-fixture-password",
         })
         self.assertTrue(registered.ok)
-        self.page.goto(self.base + "v3/")
+        self.page.goto(self.base)
         self.page.get_by_role("button", name="我的账号", exact=True).click()
         logout = self.page.get_by_role("button", name="退出登录", exact=True)
         self.page.route("**/api/logout", lambda r: r.fulfill(

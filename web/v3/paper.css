@@ -14,7 +14,7 @@ a { color: inherit; text-decoration: none; }
 .skip:focus { transform:none; }
 .waiting { text-align: center; margin: 0; padding: 27vh 1em; }
 .waiting button { margin: 8px; }
-#bar, .trademark, .nav-tools, .ui-switcher, .account-options, .text-link, .sheet-top, .main-actions, .story-actions, .tray-actions {
+#bar, .trademark, .nav-tools, .account-options, .text-link, .sheet-top, .main-actions, .story-actions, .tray-actions {
   display: flex; align-items: center;
 }
 #bar {
@@ -27,14 +27,6 @@ a { color: inherit; text-decoration: none; }
 }
 #bar .subtitle { padding-left: 22px; border-left: 1px solid var(--hairline); font-size: 14px; letter-spacing: .12em; }
 .nav-tools { margin-left: auto; gap: clamp(14px,2vw,32px); }
-.ui-switcher { flex:none; white-space:nowrap; gap: 3px; padding: 3px; border: 1px solid var(--hairline); border-radius: 11px; background: #ffffff38; }
-.ui-switcher-item {
-  display: grid; place-items: center; min-width: 44px; min-height: 34px; padding: 0 11px;
-  font: 600 13px/1.2 var(--font-sans); color: #445b55; border-radius: 8px;
-}
-.ui-switcher-item:hover { background: var(--lichen); }
-.ui-switcher-item.active { background: var(--white); box-shadow: 0 1px 3px #17372b26; color: var(--dark); }
-.ui-switcher-item.active::before { content:none; }
 button.quiet, button.icon-key, button.avatar {
   color: var(--pine); background: transparent; gap: 8px; padding: 0; border: none;
   min-height: 44px; font: 600 14px/1.2 var(--font-sans);
@@ -58,10 +50,10 @@ button.avatar.lp-avatar:hover:not(:disabled) { background:var(--accent-strong); 
 .guest-row-actions { display:inline-flex; align-items:center; gap:8px; flex:none; }
 .guest-avatar-btn { font-size:13px; min-height:38px; padding:0 6px; color:var(--ink-secondary); }
 .guest-choose-id { display:inline-flex; align-items:center; gap:8px; min-width:0; }
-.lp-dialog[data-variant="v3"] .lp-dialog-card {
+.lp-dialog .lp-dialog-card {
   border-radius:20px; border-color:var(--border-default); box-shadow:0 22px 76px #09332e36;
 }
-.lp-dialog[data-variant="v3"] .lp-dialog-title {
+.lp-dialog .lp-dialog-title {
   font-family:var(--face); letter-spacing:.02em; color:var(--pine);
 }
 button.solid, button.outline, button.receiver {
@@ -119,7 +111,6 @@ dialog[open], .modal-card { animation: lay .22s ease-out; }
   .nav-tools { gap:8px; }
   .nav-tools button.quiet span { display:none; }
   .nav-tools button.quiet { width:40px; }
-  .ui-switcher-item { min-width:37px; min-height:33px; padding:0 7px; font-size:12px; }
   button.login { min-height:40px; padding:9px 13px; font-size:13px; }
 }
 @media (max-width: 540px) {
@@ -132,8 +123,6 @@ dialog[open], .modal-card { animation: lay .22s ease-out; }
   .nav-tools { gap:6px; }
   button.login span { display:none; }
   #bar { gap:8px; }
-  .ui-switcher { padding:2px; gap:0; }
-  .ui-switcher-item { min-width:31px; padding:0 6px; }
   .modal-layer { padding:8px; }
   .modal-header, .modal-body, .modal-footer { padding:14px; }
   dialog.paper-sheet, dialog.lobby-agent-dialog { padding:20px; }

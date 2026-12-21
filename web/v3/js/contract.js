@@ -1,5 +1,4 @@
-/** V3 rule panels, version switcher and seat status. */
-import { UI_VERSIONS, buildUiUrl, setUiVersionPref } from "/ui-versions.js";
+/** Rules, table panels and seat status. */
 
 export const RULESETS = Object.freeze({
   coc: {
@@ -101,45 +100,6 @@ export function buildCreateRoomPayload({ name, ruleset, rule }) {
     ruleset: normalized,
     rule: ruleLabel,
   };
-}
-
-export function createUiSwitcher(currentVersion, { roomId = null } = {}) {
-  const nav = document.createElement("nav");
-  nav.className = "ui-switcher";
-  nav.setAttribute("aria-label", "界面切换");
-  nav.setAttribute("data-testid", "ui-switcher");
-
-  for (const item of UI_VERSIONS) {
-    const isCurrent = item.id === currentVersion;
-    const link = document.createElement("a");
-    link.className = isCurrent ? "ui-switcher-item active" : "ui-switcher-item";
-    link.href = buildUiUrl(item.id, roomId);
-    link.dataset.uiVersion = item.id;
-    link.setAttribute("data-testid", item.testId);
-    link.title = item.title;
-    link.textContent = item.label;
-    if (isCurrent) {
-      link.setAttribute("aria-current", "page");
-    }
-    link.addEventListener("click", (event) => {
-      if (
-        event.defaultPrevented ||
-        event.button !== 0 ||
-        event.metaKey ||
-        event.ctrlKey ||
-        event.shiftKey ||
-        event.altKey
-      ) {
-        return;
-      }
-      event.preventDefault();
-      setUiVersionPref(item.id);
-      if (isCurrent) return;
-      window.location.assign(link.href);
-    });
-    nav.appendChild(link);
-  }
-  return nav;
 }
 
 /**

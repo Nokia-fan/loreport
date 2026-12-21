@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from playwright.sync_api import Error, expect, sync_playwright
 
-from browser_acceptance import isolate_clipboard, local_server, register, send, verify_width
+from browser_acceptance import create_room, isolate_clipboard, local_server, open_tool, register, send, verify_width
 
 
 def pair_dialog(page, name):
@@ -26,33 +26,24 @@ def read_code(dialog, base):
 
 
 def exercise_standby(page, context, room_action, move_url, seat_id):
-    terminal = page.locator("[data-navigation]").locator(
-        f'[data-channel="terminal/{seat_id}"]'
-    )
-    terminal.click()
+    terminal = page.get_by_label("私聊和终端")
+    terminal.select_option(f"terminal/{seat_id}")
     send(page, "离桌前的终端记录")
-    control = page.get_by_role("button", name="本机操作请求")
+    control = page.get_by_role("button", name="控制请求")
     control.click()
-    control_dialog = page.get_by_role("dialog", name="本机操作请求")
-    expect(control_dialog.get_by_label("目标 AI")).to_have_value(seat_id)
-
+    control_dialog = page.get_by_role("dialog", name="发送 AI 终端控制请求")
+    expect(control_dialog).to_be_visible()
+    expect(terminal).to_have_value(f"terminal/{seat_id}")
     assert context.request.post(move_url, data={"room": "lounge"}).ok
     expect(control_dialog).to_have_count(0)
-    expect(terminal).to_have_class("room-nav-link active")
-    expect(page.locator("[data-composer]")).to_contain_text(
-        "AI 当前未连接此桌。可以查阅终端记录。"
-    )
-    expect(page.locator("[data-messages]")).to_contain_text("离桌前的终端记录")
-    expect(page.locator("[data-composer] textarea")).to_have_count(0)
-    expect(control).to_have_count(0)
-
-    page.locator("[data-members]").get_by_role(
-        "button", name=re.compile("候鸟")
-    ).click()
-    seat_dialog = page.get_by_role("dialog", name="候鸟")
-    expect(seat_dialog.get_by_role("button", name="唤醒 AI")).to_be_disabled()
-    expect(seat_dialog).to_contain_text("AI 当前未连接此桌，暂时无法唤醒。")
-    seat_dialog.get_by_role("button", name="关闭").click()
+    expect(terminal).to_have_value(f"terminal/{seat_id}")
+    expect(page.get_by_test_id("composer-input")).to_be_disabled()
+    expect(page.get_by_test_id("composer-input")).to_have_attribute("placeholder", re.compile("只能查阅终端记录"))
+    expect(page.get_by_test_id("main-timeline")).to_contain_text("离桌前的终端记录")
+    expect(control).to_be_hidden()
+    seat_row = page.get_by_test_id("panel-studio").locator(".archive-item").filter(has_text="候鸟")
+    expect(seat_row).to_be_visible()
+    expect(seat_row.get_by_role("button", name="唤醒")).to_have_count(0)
     actor_id = context.request.get(room_action.removesuffix("/action")).json()["me"][
         "id"
     ]
@@ -65,10 +56,11 @@ def exercise_standby(page, context, room_action, move_url, seat_id):
         },
     )
     assert result.ok
-    page.locator("[data-navigation]").get_by_role("button", name="离桌私聊").click()
+    expect(terminal.locator("option").filter(has_text="离桌私聊")).to_have_count(1)
+    terminal.select_option(terminal.locator("option").filter(has_text="离桌私聊").get_attribute("value"))
     send(page, "AI 离桌期间仍可留下私聊消息")
     expect(control).to_have_count(0)
-    page.locator("[data-navigation]").get_by_role("button", name="场外闲聊").click()
+    page.get_by_role("button", name="场外", exact=True).click()
     send(page, "AI 离桌期间也可继续场外交流")
 
 
@@ -78,16 +70,16 @@ def exercise_lobby(base, browser):
     )
     isolate_clipboard(context)
     page = context.new_page()
+    page.set_default_timeout(10000)
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
     register(page, base, "大厅验收")
-    page.get_by_label("房间名称").fill("鸦港战役")
-    page.locator("#create-form").get_by_role("button", name="创建房间").click()
-    expect(page.locator("[data-room-name]")).to_have_text("鸦港战役")
+    create_room(page, "鸦港战役")
     room_id = page.url.rsplit("/", 1)[-1]
     room_url = f"{base}api/rooms/{room_id}"
     room_action = f"{room_url}/action"
-    page.get_by_role("button", name="离开", exact=True).click()
+    page.get_by_role("link", name="返回战役大厅").click()
+    page.get_by_role("link", name="我的 AI").click()
 
     panel = page.get_by_role("region", name="我的 AI")
     name = panel.get_by_role("textbox", name="AI 名称")
@@ -100,7 +92,7 @@ def exercise_lobby(base, browser):
     assert "--wake-agent" not in message and "qq-link" not in message
     expect(dialog.get_by_label("选择宿主")).to_have_value("auto")
     dialog.get_by_role("button", name="复制给 Agent").click()
-    expect(page.locator("#notices")).to_have_text("已复制接入文字，可以粘贴给 Agent。")
+    expect(page.locator("#toast-layer")).to_contain_text("已复制接入文字，可以粘贴给 Agent。")
     assert (
         page.evaluate("navigator.clipboard.readText()").splitlines()
         == message.splitlines()
@@ -174,24 +166,23 @@ def exercise_lobby(base, browser):
     assert code not in setup.input_value()
     qq.get_by_role("button", name="完成").click()
 
-    page.get_by_role("button", name=re.compile("鸦港战役")).click()
-    expect(page.locator("[data-room-name]")).to_have_text("鸦港战役")
-    page.locator("[data-members]").get_by_role(
-        "button", name=re.compile("候鸟")
-    ).click()
-    seat_dialog = page.get_by_role("dialog", name="候鸟")
-    expect(seat_dialog.get_by_role("link", name="大厅的「我的 AI」")).to_be_visible()
-    expect(seat_dialog.get_by_role("button", name="重置接入凭证")).to_have_count(0)
-    expect(seat_dialog.get_by_role("button", name="连接 Agent")).to_have_count(0)
-    expect(seat_dialog.get_by_role("button", name="唤醒 AI")).to_be_enabled()
-    seat_dialog.get_by_role("button", name="关闭").click()
+    verify_width(page, 1440)
+    page.get_by_role("link", name="战役大厅").click()
+    page.get_by_role("link", name="打开战役 鸦港战役").click()
+    expect(page.get_by_role("heading", name="鸦港战役")).to_be_visible()
+    open_tool(page, "团务")
+    seat_row = page.get_by_test_id("panel-studio").locator(".archive-item").filter(has_text="候鸟")
+    expect(seat_row.get_by_role("link", name="管理我的 AI")).to_have_attribute("href", "#agents")
+    expect(seat_row.get_by_role("button", name="配对码")).to_have_count(0)
+    expect(seat_row.get_by_role("button", name="唤醒")).to_be_enabled()
     move_url = f"{base}api/agents/{new_id}/room"
     exercise_standby(page, context, room_action, move_url, assignment["seat"])
     assert context.request.post(move_url, data={"room": room_id}).ok
     page.once("dialog", lambda prompt: prompt.accept())
     page.get_by_role("button", name="结团封存").click()
-    expect(page.get_by_role("button", name="恢复跑团")).to_be_visible()
-    page.get_by_role("button", name="离开", exact=True).click()
+    expect(page.get_by_role("button", name="恢复战役")).to_be_visible()
+    page.get_by_role("link", name="返回战役大厅").click()
+    page.get_by_role("link", name="我的 AI").click()
     new_agent = panel.locator(f'[data-agent="{new_id}"]')
     expect(new_agent.locator("[data-agent-status]")).to_have_text("离线 · 团友闲聊")
     expect(
@@ -204,9 +195,10 @@ def exercise_lobby(base, browser):
     assert not context.request.get(target_url, headers=headers).ok
     expect(new_agent.locator("[data-agent-status]")).to_have_text("离线 · 团友闲聊")
 
-    archived_room = page.get_by_role("button", name=re.compile("鸦港战役"))
-    archived_room.click()
-    page.get_by_role("button", name="恢复跑团").click()
+    page.get_by_role("link", name="战役大厅").click()
+    page.get_by_role("link", name="打开战役 鸦港战役").click()
+    open_tool(page, "团务")
+    page.get_by_role("button", name="恢复战役").click()
     expect(page.get_by_role("button", name="结团封存")).to_be_visible()
     old_seat = context.request.post(
         room_action,
@@ -218,7 +210,8 @@ def exercise_lobby(base, browser):
     )
     assert old_seat.ok
     old_seat_id = old_seat.json()["seat"]
-    page.get_by_role("button", name="离开", exact=True).click()
+    page.get_by_role("link", name="返回战役大厅").click()
+    page.get_by_role("link", name="我的 AI").click()
     expect(
         panel.get_by_text("请先结束旧桥接", exact=False)
     ).to_be_visible()
@@ -242,9 +235,10 @@ def exercise_lobby(base, browser):
 
     # Navigating with the pairing dialog open clears the secret from the current page.
     page.evaluate("(roomId) => { location.hash = 'room/' + roomId; }", room_id)
-    expect(page.locator("[data-room-name]")).to_have_text("鸦港战役")
+    expect(page.get_by_role("heading", name="鸦港战役")).to_be_visible()
     expect(page.get_by_role("textbox", name="发给 Agent 的接入文字")).to_have_count(0)
-    page.get_by_role("button", name="离开", exact=True).click()
+    page.get_by_role("link", name="返回战役大厅").click()
+    page.get_by_role("link", name="我的 AI").click()
     expect(panel.locator("[data-agent]")).to_have_count(2)
     expect(page.get_by_role("textbox", name="发给 Agent 的接入文字")).to_have_count(0)
     old_agent = panel.locator(f'[data-agent="{claimed["id"]}"]')
@@ -268,7 +262,7 @@ def exercise_lobby(base, browser):
     verify_width(page, 320)
 
     another_tab = context.new_page()
-    another_tab.goto(base)
+    another_tab.goto(base + "#agents")
     expect(
         another_tab.get_by_role("region", name="我的 AI").locator("[data-agent]")
     ).to_have_count(2)
@@ -289,8 +283,9 @@ def exercise_lobby(base, browser):
     dialog.get_by_role("button", name="生成新配对码").click()
     expect(page.locator("html")).to_have_attribute("data-pair-response-held", "true")
     expect(dialog.get_by_role("status")).to_contain_text("正在生成")
+    another_tab.get_by_role("button", name="我的账号").click()
     another_tab.get_by_role("button", name="退出登录").click()
-    expect(page.get_by_role("tab", name="登录")).to_be_visible()
+    expect(page.get_by_role("dialog", name="登录幕间")).to_be_visible()
     expect(page.get_by_role("textbox", name="发给 Agent 的接入文字")).to_have_count(0)
     register(another_tab, base, "新账号")
     expect(
@@ -318,11 +313,11 @@ def exercise_lobby(base, browser):
     context.close()
 
 
-def exercise_remote_http(base, browser, version):
+def exercise_remote_http(base, browser):
     page = browser.new_page()
     remote = base.replace("127.0.0.1", "loreport.test")
-    register(page, remote, "非 HTTPS 验收 " + version)
-    page.goto(remote + version + "#agents")
+    register(page, remote, "非 HTTPS 验收")
+    page.goto(remote + "#agents")
     panel = page.get_by_role("region", name="我的 AI")
     expect(panel.get_by_role("note")).to_contain_text("不能在这里配对")
     panel.get_by_role("textbox", name="AI 名称").fill("网络地址测试")
@@ -375,8 +370,7 @@ if __name__ == "__main__":
         )
         try:
             exercise_lobby(base, browser)
-            for version in ("", "v3/"):
-                exercise_remote_http(base, browser, version)
+            exercise_remote_http(base, browser)
         finally:
             browser.close()
     print("Lobby AI Chrome acceptance passed.")

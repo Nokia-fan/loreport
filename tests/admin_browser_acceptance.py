@@ -52,12 +52,14 @@ def local_server():
 
 def log_in(page, base, name, password=PASSWORD, register=False):
     page.goto(base)
+    page.locator("#bar").get_by_role("button", name="登录").click()
+    dialog = page.get_by_role("dialog")
     if register:
-        page.get_by_role("tab", name="注册", exact=True).click()
-    page.get_by_label("名字", exact=True).fill(name)
-    page.get_by_label("密码", exact=True).fill(password)
-    page.get_by_role("button", name="创建账号" if register else "登录", exact=False).click()
-    expect(page.get_by_role("heading", name="我的房间")).to_be_visible()
+        dialog.get_by_role("button", name="注册", exact=True).click()
+    dialog.get_by_label("账号名").fill(name)
+    dialog.get_by_label("密码", exact=True).fill(password)
+    dialog.get_by_role("button", name="创建账号" if register else "进入大厅").click()
+    expect(page.get_by_role("heading", name="我的战役")).to_be_visible()
 
 
 def section(page, name):
@@ -83,17 +85,18 @@ def confirm(page):
 
 def redeem_token(page, base, token):
     page.goto(base)
-    page.get_by_role("button", name="使用重置凭证").click()
-    page.get_by_label("重置凭证", exact=True).fill(token)
+    page.locator("#bar").get_by_role("button", name="登录").click()
+    page.get_by_role("button", name="重置密码").click()
+    page.get_by_label("一次性重置凭证", exact=True).fill(token)
     page.get_by_label("新密码", exact=True).fill(NEW_PASSWORD)
     page.get_by_role("button", name="保存新密码").click()
-    expect(page.get_by_role("heading", name="回到故事里")).to_be_visible()
+    expect(page.get_by_role("status").filter(has_text="已更新密码")).to_be_visible()
 
 
 def only_admin_loads_assets(page, base, requests):
     expect(page.get_by_role("link", name="站点管理")).to_have_count(0)
     assert not any(path.startswith("/admin") or path.startswith("/api/admin") for path in requests), requests
-    for target in ("admin", "admin/", "admin.js", "admin.css", "admin-v3.css", "api/admin/dashboard", "api/admin/users"):
+    for target in ("admin", "admin/", "admin?ui=classic", "admin.js", "admin.css", "api/admin/dashboard", "api/admin/users"):
         assert page.request.get(base + target).status == 403, target
 
 
@@ -279,7 +282,36 @@ def exercise_deletion(admin, owner, survivor, base, room_url):
     expect(transfer_row).to_contain_text(owner_room["id"])
 
 
-def acceptance(browser, base, screenshots, version):
+def check_interrupted_load(browser, base):
+    """The HTML can succeed even though the next protected request fails."""
+    for asset in ("admin.js", "admin.css"):
+        with browser.new_context() as context:
+            page = context.new_page()
+            log_in(page, base, ADMIN)
+            requests = []
+
+            def end_session(route):
+                assert page.request.post(base + "api/logout", data={}).ok
+                requests.append(route.request.url)
+                route.continue_()
+
+            page.route(base + asset, end_session, times=1)
+            page.goto(base + "admin")
+            expect(page).to_have_url(base)
+            expect(page.locator("#bar").get_by_role("button", name="登录")).to_be_visible()
+            expect(page.locator(".admin-shell")).to_have_count(0)
+            assert requests == [base + asset]
+
+    with browser.new_context() as context:
+        page = context.new_page()
+        log_in(page, base, ADMIN)
+        page.route(base + "admin.js", lambda route: route.abort(), times=1)
+        page.goto(base + "admin")
+        page.get_by_role("button", name="重新连接").click(timeout=5000)
+        expect(page.get_by_text("运行正常")).to_be_visible()
+
+
+def acceptance(browser, base, screenshots):
     paths = {}
     errors = []
 
@@ -295,52 +327,45 @@ def acceptance(browser, base, screenshots, version):
 
     admin, kp, member, anonymous = map(open_page, ("admin", "kp", "member", "anonymous"))
     anonymous.goto(base)
-    expect(anonymous.get_by_role("tab", name="登录")).to_be_visible()
+    expect(anonymous.locator("#bar").get_by_role("button", name="登录")).to_be_visible()
     assert anonymous.goto(base + "admin").status in (401, 403)
-    for asset in ("admin.js", "admin.css", "admin-v3.css"):
+    for asset in ("admin.js", "admin.css"):
         assert anonymous.request.get(base + asset).status in (401, 403)
     assert anonymous.request.get(base + "api/admin/dashboard").status == 401
-    assert not any(path in ("/admin.js", "/admin.css", "/admin-v3.css") for path in paths["anonymous"])
+    assert not any(path in ("/admin.js", "/admin.css") for path in paths["anonymous"])
 
     log_in(kp, base, KP, register=True)
-    kp.get_by_label("房间名称").fill(ROOM)
-    kp.locator("#create-form").get_by_role("button", name="创建房间").click()
-    expect(kp.locator("[data-room-name]")).to_have_text(ROOM)
+    kp.get_by_role("button", name="创建战役").click()
+    kp.get_by_label("战役名称").fill(ROOM)
+    kp.get_by_role("button", name="创建并入桌").click()
+    expect(kp.get_by_role("heading", name=ROOM)).to_be_visible()
     room_url = base + "api/rooms/" + kp.url.rsplit("/", 1)[-1]
     assert kp.request.get(room_url).json()["me"]["role"] == "kp"
     kp.goto(base)
-    expect(kp.get_by_role("heading", name="我的房间")).to_be_visible()
+    expect(kp.get_by_role("heading", name="我的战役")).to_be_visible()
     only_admin_loads_assets(kp, base, paths["kp"])
 
     log_in(member, base, MEMBER, register=True)
     only_admin_loads_assets(member, base, paths["member"])
     log_in(admin, base, ADMIN)
-    if version == "v3":
-        admin.get_by_test_id("ui-switch-v3").click()
-        admin.get_by_role("button", name="我的账号").click()
-    # Another tab may have changed the saved version since this lobby opened.
-    other = admin.context.new_page()
-    opposite = "classic" if version == "v3" else "v3"
-    other.goto(base + "?ui=" + opposite)
-    expect(other.get_by_test_id("ui-switch-" + opposite)).to_have_attribute("aria-current", "page")
-    assert admin.evaluate("localStorage.getItem('loreport_ui_version')") == opposite
-    other.close()
-    admin.bring_to_front()
+    admin.evaluate("localStorage.setItem('loreport_ui_version', 'classic')")
+    admin.get_by_role("button", name="我的账号").click()
+    expect(admin.get_by_role("link", name="站点管理")).to_have_attribute("href", "/admin")
     before_entering = paths["admin"][:]
-    assert not any(path in ("/admin.js", "/admin.css", "/admin-v3.css") for path in before_entering)
+    assert not any(path in ("/admin.js", "/admin.css") for path in before_entering)
     admin.get_by_role("link", name="站点管理").click()
     expect(admin.get_by_role("heading", name="站点管理")).to_be_visible()
     expect(admin.get_by_text("运行正常")).to_be_visible()
 
-    assert ("/admin-v3.css" in paths["admin"]) == (version == "v3")
     assert admin.url == base + "admin"
-    assert admin.evaluate("localStorage.getItem('loreport_ui_version')") == version
-    expect(admin.locator(".admin-v3")).to_have_count(int(version == "v3"))
-    if version == "v3":
+    assert "/admin.css" in paths["admin"] and "/admin.js" in paths["admin"]
+    for path in ("admin/", "admin?ui=classic", "admin/?ui=v2"):
+        admin.goto(base + path)
+        expect(admin.get_by_text("运行正常")).to_be_visible()
         expect(admin.locator(".admin-rail nav svg")).to_have_count(5)
-    admin.goto(base + "admin/")
-    expect(admin.get_by_text("运行正常")).to_be_visible()
-    expect(admin.locator(".admin-v3")).to_have_count(int(version == "v3"))
+        expect(admin.locator("[data-ui-version], .ui-switcher")).to_have_count(0)
+        expect(admin.get_by_role("link", name="返回大厅")).to_have_attribute("href", "/")
+        assert "ui=" not in admin.url
     for width in (320, 390, 740, 820, 1024, 1440):
         verify_width(admin, width)
     section(admin, "设置")
@@ -351,8 +376,9 @@ def acceptance(browser, base, screenshots, version):
     expect(admin.locator("[data-status]")).to_contain_text("保存设置成功")
     expect(admin.locator("[data-site-name]")).to_have_text(SITE)
     anonymous.goto(base)
-    expect(anonymous.get_by_role("tab", name="注册")).to_have_count(0)
-    expect(anonymous).to_have_title(f"{SITE} · BYOH")
+    anonymous.locator("#bar").get_by_role("button", name="登录").click()
+    expect(anonymous.get_by_role("button", name="注册", exact=True)).to_have_count(0)
+    expect(anonymous).to_have_title(f"{SITE} · Loreport 在线跑团")
     assert anonymous.request.post(base + "api/register", data={"name": INVITEE, "password": PASSWORD}).status == 403
 
     section(admin, "房间")
@@ -409,22 +435,15 @@ def acceptance(browser, base, screenshots, version):
     expect(row).to_contain_text("站点管理员")
     assert member.request.get(base + "api/me").json()["user"] is None
     log_in(member, base, MEMBER, NEW_PASSWORD)
-    if version == "v3":
-        member.evaluate("localStorage.setItem('loreport_ui_version', 'v2')")
-        member.goto(base + "admin")
-        expect(member.locator(".admin-v3")).to_be_visible()
-        assert member.evaluate("localStorage.getItem('loreport_ui_version')") == "v3"
-    else:
-        member.get_by_role("link", name="站点管理").click()
+    member.evaluate("localStorage.setItem('loreport_ui_version', 'v2')")
+    member.goto(base + "admin")
+    expect(member.locator(".admin-brand")).to_be_visible()
     expect(member.get_by_text("运行正常")).to_be_visible()
     manage_user(admin, MEMBER, "撤销站点管理员")
     expect(row).to_contain_text("成员")
     expect(member.locator(".admin-shell")).to_have_count(0, timeout=15000)
-    if version == "v3":
-        expect(member.locator("#bar").get_by_role("button", name="登录")).to_be_visible()
-    else:
-        expect(member.get_by_role("tab", name="登录")).to_be_visible()
-    assert member.request.get(base + "admin-v3.css").status in (401, 403)
+    expect(member.locator("#bar").get_by_role("button", name="登录")).to_be_visible()
+    assert member.request.get(base + "admin.css").status in (401, 403)
     assert member.request.get(base + "api/admin/dashboard").status == 401
     member.go_back()
     expect(member.locator(".admin-shell")).to_have_count(0)
@@ -452,28 +471,19 @@ def acceptance(browser, base, screenshots, version):
     verify_width(admin, 390)
     admin.screenshot(path=screenshots / "admin-mobile.png", full_page=True, animations="disabled")
     admin.get_by_role("link", name="返回大厅").click()
-    expect(admin.get_by_test_id("ui-switch-" + version)).to_have_attribute("aria-current", "page")
-    if version == "v3":
-        admin.get_by_role("button", name="我的账号").click()
-    else:
-        expect(admin.get_by_role("heading", name="我的房间")).to_be_visible()
+    expect(admin.get_by_role("heading", name="我的战役")).to_be_visible()
+    assert admin.url == base
+    admin.get_by_role("button", name="我的账号").click()
     expect(admin.get_by_role("link", name="站点管理")).to_be_visible()
-    if version == "v3":
-        admin.keyboard.press("Escape")
-        admin.get_by_test_id("ui-switch-classic").click()
-        admin.get_by_role("link", name="站点管理").click()
-        expect(admin.get_by_text("运行正常")).to_be_visible()
-        expect(admin.locator(".admin-v3")).to_have_count(0)
     assert not errors, errors
 
 
 if __name__ == "__main__":
-    output = ROOT / "data" / "qa"
+    output = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "data" / "qa"
     output.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel="chrome")
-        for version in ("classic", "v3"):
-            with local_server() as base:
-                acceptance(browser, base, output / version, version)
-                print(f"Chrome {version} site administrator acceptance passed.")
-        browser.close()
+        with local_server() as base:
+            check_interrupted_load(browser, base)
+            acceptance(browser, base, output)
+            print("Chrome site administrator acceptance passed.")

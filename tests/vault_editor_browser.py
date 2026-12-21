@@ -7,8 +7,8 @@ from personal_cards_browser import (
     assert_no_overflow,
     launch_browser,
     local_server,
-    register_classic,
 )
+from browser_acceptance import register
 
 
 def open_editor(page):
@@ -20,13 +20,13 @@ def open_editor(page):
     return editor
 
 
-def open_cards(page, base, prefix):
-    page.goto(base + prefix, wait_until="domcontentloaded")
+def open_cards(page, base):
+    page.goto(base, wait_until="domcontentloaded")
     page.evaluate('location.hash = "cards"')
     expect(page.get_by_test_id("vault-create-btn")).to_be_visible()
 
 
-def check_history_and_account(page, base, prefix):
+def check_history_and_account(page, base):
     editor = open_editor(page)
     name = editor.get_by_test_id("vault-name-input")
     name.fill("不会被后退清掉的草稿")
@@ -43,16 +43,16 @@ def check_history_and_account(page, base, prefix):
     page.on("dialog", respond)
     with page.expect_event("dialog"):
         page.evaluate("history.back()")
-    expect(page).to_have_url(base + prefix + "#cards")
+    expect(page).to_have_url(base + "#cards")
     expect(name).to_have_value("不会被后退清掉的草稿")
     take_discard = True
     with page.expect_event("dialog"):
         page.evaluate("history.back()")
-    expect(page).to_have_url(base + prefix)
+    expect(page).to_have_url(base)
     expect(editor).to_be_hidden()
     page.remove_listener("dialog", respond)
 
-    open_cards(page, base, prefix)
+    open_cards(page, base)
     editor = open_editor(page)
     name = editor.get_by_test_id("vault-name-input")
     name.fill("只属于旧账号")
@@ -66,11 +66,12 @@ def check_history_and_account(page, base, prefix):
     other = page.context.new_page()
     try:
         other.goto(base, wait_until="domcontentloaded")
+        other.get_by_role("button", name="我的账号").click()
         with page.expect_request(base + "api/me"):
             other.get_by_role("button", name="退出登录").click()
         expect(editor).to_be_hidden()
         pending_identity.pop().continue_()
-        register_classic(other, base, "other_" + (prefix.rstrip("/") or "classic"))
+        register(other, base, "other_editor")
         expect(page.get_by_test_id("vault-root")).to_be_visible()
         expect(page.get_by_test_id("vault-count")).to_have_text("0 / 100")
         expect(editor).to_be_hidden()
@@ -265,6 +266,7 @@ def check_import_submit(page, base):
     room_id = create_room.json()["id"]
     room_url = base + "api/rooms/" + room_id
     page.evaluate("(id) => { location.hash = 'room/' + id; }", room_id)
+    page.get_by_role("navigation", name="桌上工具").get_by_role("button", name="角色", exact=True).click()
     page.get_by_test_id("sheet-import-vault").click()
     dialog = page.get_by_test_id("vault-import-dialog")
     dialog.get_by_test_id("vault-import-pick-" + card_id).click()
@@ -326,23 +328,21 @@ def main():
     with local_server() as base, sync_playwright() as playwright:
         browser = launch_browser(playwright)
         try:
-            for prefix in ("", "v3/"):
-                context = browser.new_context(viewport={"width": 820, "height": 900})
-                page = context.new_page()
-                register_classic(page, base, "editor_" + (prefix.rstrip("/") or "classic"))
-                open_cards(page, base, prefix)
-                check_editor_wheel(page)
-                print(f"{prefix or 'Classic'}: editor wheel and focused numbers passed", flush=True)
-                check_history_and_account(page, base, prefix)
-                print(f"{prefix or 'Classic'}: history and account isolation passed", flush=True)
-                if not prefix:
-                    check_unapplied_inputs(page)
-                    card = check_editor_operations(page, base)
-                    check_duplicate_retry(page, base, card)
-                    page.set_viewport_size({"width": 320, "height": 590})
-                    check_import_submit(page, base)
-                    print("Classic: editor inputs, races, duplicate retry and import control passed", flush=True)
-                context.close()
+            context = browser.new_context(viewport={"width": 820, "height": 900})
+            page = context.new_page()
+            register(page, base, "editor")
+            open_cards(page, base)
+            check_editor_wheel(page)
+            print("Editor wheel and focused numbers passed", flush=True)
+            check_history_and_account(page, base)
+            print("History and account isolation passed", flush=True)
+            check_unapplied_inputs(page)
+            card = check_editor_operations(page, base)
+            check_duplicate_retry(page, base, card)
+            page.set_viewport_size({"width": 320, "height": 590})
+            check_import_submit(page, base)
+            print("Editor inputs, races, duplicate retry and import control passed", flush=True)
+            context.close()
         finally:
             browser.close()
 

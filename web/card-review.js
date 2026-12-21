@@ -53,7 +53,7 @@ function fillProposal(root, change, card) {
   }
 }
 
-export function createReviewList({ act, describe, notify, classic = false }) {
+export function createReviewList({ act, describe, notify }) {
   const root = node("section", null, "card-review-list");
   const header = node("div", null, "review-heading");
   const title = node("h3");
@@ -119,7 +119,7 @@ export function createReviewList({ act, describe, notify, classic = false }) {
         await act("game.request_cancel", { id: req.id });
         notify("已撤回待审核申请", "info");
       });
-      cancel.dataset.testid = (classic ? "pending-cancel-" : "sheet-cancel-request-") + req.id;
+      cancel.dataset.testid = "sheet-cancel-request-" + req.id;
       actions.append(cancel);
     }
     row.append(actions);

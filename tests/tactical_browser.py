@@ -1,4 +1,4 @@
-"""V3 tactical acceptance using a temporary server, KP, player and no AI provider."""
+"""Tactical browser acceptance using a temporary server, KP, player and no AI provider."""
 
 import argparse
 import json
@@ -81,7 +81,7 @@ def exercise(browser, base, system, template, out):
     act("game.st", card=owner, text="HP12 HP_MAX18")
     act("game.unit_batch", units=units)
     act("room.settings", map_move_approval=True)
-    kp.goto(base + "v3/#room/" + rid)
+    kp.goto(base + "#room/" + rid)
     choose_tool(kp, "战斗")
     kp.get_by_test_id("tactical-design").click()
     editor = kp.get_by_test_id("tactical-json")
@@ -101,7 +101,7 @@ def exercise(browser, base, system, template, out):
     sid = created["id"]
     act("game.mode", mode="combat")
     act("game.next")
-    pl.goto(base + "v3/#room/" + rid)
+    pl.goto(base + "#room/" + rid)
     choose_tool(pl, "战斗")
     for page in (kp, pl):
         page.get_by_test_id("tactical-open").click()
@@ -245,7 +245,7 @@ def exercise_control(browser, base):
     act("game.mode", mode="combat")
     act("game.next")
     for page in pages:
-        page.goto(base + "v3/#room/" + rid)
+        page.goto(base + "#room/" + rid)
         choose_tool(page, "战斗")
         page.get_by_test_id("tactical-open").click()
         expect(page.locator(".tac-unit.is-current")).to_have_attribute("data-cell", "B2")

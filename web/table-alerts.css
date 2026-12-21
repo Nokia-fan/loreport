@@ -1,5 +1,5 @@
-/* Shared table reminders and the private review queue in all three clients. */
-.room-message.is-mentioned, .stage-timeline .msg-card.is-mentioned {
+/* Table reminders and the private review queue. */
+.stage-timeline .msg-card.is-mentioned {
   background-image: linear-gradient(90deg, #eea4402b, #eea44009);
   box-shadow: inset 4px 0 #dc7e23;
   padding-inline: 14px;

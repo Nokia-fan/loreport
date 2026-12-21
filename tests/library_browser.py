@@ -32,18 +32,15 @@ def fixtures(root):
     return root / "雾港", archive
 
 
-def open_panel(page, route):
-    if route == "v3/":
-        page.get_by_role("navigation", name="桌上工具").get_by_role(
-            "button", name="团务", exact=True
-        ).click()
-    else:
-        page.locator('[data-panel="library"]').click()
+def open_panel(page):
+    page.get_by_role("navigation", name="桌上工具").get_by_role(
+        "button", name="团务", exact=True
+    ).click()
     page.get_by_test_id("library-open").click()
 
 
-def exercise(base, browser, route, width, folder, archive, screenshots):
-    label = route.rstrip("/") or "classic"
+def exercise(base, browser, width, folder, archive, screenshots):
+    label = "desktop" if width > 800 else "mobile"
     context = browser.new_context(viewport={"width": width, "height": 850})
     page = context.new_page()
     errors = []
@@ -56,8 +53,8 @@ def exercise(base, browser, route, width, folder, archive, screenshots):
         for name in ("雾港", "雨城")
     ]
     endpoint = rooms + rid + "/library"
-    page.goto(f"{base}{route}#room/{rid}")
-    open_panel(page, route)
+    page.goto(f"{base}#room/{rid}")
+    open_panel(page)
     dialog = page.get_by_test_id("library-dialog")
     expect(dialog).to_be_visible()
 
@@ -158,5 +155,5 @@ if __name__ == "__main__":
             sync_playwright() as playwright,
             playwright.chromium.launch(channel="chrome") as browser,
         ):
-            for route, width in (("", 1280), ("v3/", 360)):
-                exercise(base, browser, route, width, folder, archive, args.screenshots)
+            for width in (1280, 360):
+                exercise(base, browser, width, folder, archive, args.screenshots)

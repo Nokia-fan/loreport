@@ -417,7 +417,18 @@ class AsyncRoomHTTP(unittest.TestCase):
         self.assertEqual(401, self.read(bridge_poll)[0])
         self.assert_parked(0)
 
-    def test_v3_static_routing_mime_types_and_traversal_protection(self):
+    def test_retired_ui_and_private_entry_files_are_not_public(self):
+        conn = self.client()
+        for asset in (
+            "ui-versions.js", "app.js", "lobby-events.js", "style.css", "room.js",
+            "room.css", "game.js", "game.css", "scenes.js", "scenes.css", "admin.html",
+            "admin-v3.css",
+        ):
+            with self.subTest(asset=asset):
+                self.send(conn, "/" + asset)
+                self.assertEqual(404, self.read(conn)[0])
+
+    def test_static_routing_mime_types_and_traversal_protection(self):
         import server
 
         with tempfile.TemporaryDirectory() as web_tmp:
@@ -440,29 +451,27 @@ class AsyncRoomHTTP(unittest.TestCase):
                 self.send(conn, "/")
                 status, body, _ = self.read(conn)
                 self.assertEqual(200, status)
-                self.assertIn(b"classic", body)
-
-                self.send(conn, "/v3")
-                status, body, headers = self.read(conn)
-                self.assertEqual(302, status)
-                self.assertEqual("/v3/", headers["Location"])
-                self.assertEqual(b"", body)
-
-                self.send(conn, "/v3?ui=v3")
+                self.assertIn(b"<title>V3</title>", body)
+                self.assertNotIn(b"classic", body)
+                for legacy in ("/index.html", "/v2", "/v2/", "/v2/index.html", "/v3", "/v3/", "/v3/index.html"):
+                    for query, clean in (
+                        ("", "/"),
+                        ("?ui=classic", "/"),
+                        ("?ui=v2&room=demo", "/?room=demo"),
+                        ("?from=a%2Fb&ui=v3&from=b&%75i=classic", "/?from=a%2Fb&from=b"),
+                    ):
+                        with self.subTest(legacy=legacy, query=query):
+                            self.send(conn, legacy + query)
+                            status, body, headers = self.read(conn)
+                            self.assertEqual(302, status)
+                            self.assertEqual(clean, headers["Location"])
+                            self.assertEqual(b"", body)
+                self.send(conn, "/?ui=classic&room=demo")
                 status, _, headers = self.read(conn)
-                self.assertEqual(302, status)
-                self.assertEqual("/v3/?ui=v3", headers["Location"])
-
-                for legacy in ("/v2", "/v2/", "/v2/index.html"):
-                    with self.subTest(legacy=legacy):
-                        self.send(conn, legacy + "?ui=v2&room=demo")
-                        status, body, headers = self.read(conn)
-                        self.assertEqual(302, status)
-                        self.assertEqual("/v3/?ui=v2&room=demo", headers["Location"])
-                        self.assertEqual(b"", body)
+                self.assertEqual((status, headers["Location"]), (302, "/?room=demo"))
 
                 for path, expected_mime, snippet in (
-                    ("/v3/", "text/html; charset=utf-8", b"<title>V3</title>"),
+                    ("/", "text/html; charset=utf-8", b"<title>V3</title>"),
                     ("/v3/js/app.js", "text/javascript; charset=utf-8", b"export const v = 3"),
                     ("/v3/css/app.css", "text/css; charset=utf-8", b"body{color:#fff}"),
                     ("/v3/icon.svg", "image/svg+xml", b"<svg></svg>"),

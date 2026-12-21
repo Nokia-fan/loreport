@@ -1,11 +1,10 @@
 """Comprehensive Playwright E2E acceptance for Issue #13:
-Lobby personal character vault & campaign bring-in across Classic (/) and V3 (/v3/).
+Personal character vault and importing cards into campaigns.
 
 Covers all 5 Issue #13 acceptance scenarios:
 1. 0-room account creates cards in lobby (CoC template, .st import, full-text import),
    saves draft, logs out and back in, edits, marks ready, duplicates, and deletes.
-2. Cross-UI consistency across Classic and V3 for the same personal vault,
-   plus bringing cards into eligible seats in Classic and V3 rooms.
+2. Bring the same personal card into eligible seats in separate campaigns.
 3. Cross-campaign & vault isolation (same card into Campaign A & B; mutating HP,
    inventory/archive, status, and secret shares in A leaves B & vault untouched;
    editing/deleting vault card leaves A & B untouched; rawText never enters rooms).
@@ -16,7 +15,7 @@ Covers all 5 Issue #13 acceptance scenarios:
    plus rapid double-click & duplicate requestId/clientId idempotency.
 5. Strict privacy isolation (other user UI & /api/characters/<id> 404, no cross-campaign
    secret leaks), observer has no bring-in entry & API 403, and 320/820/1440px zero
-   horizontal overflow across Classic and V3 lobbies & dialogs (including
+   horizontal overflow in the lobby and dialogs (including
    compact input.vault-core-num-input width checks).
 """
 
@@ -28,7 +27,7 @@ from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
 
-from browser_acceptance import launch_browser, local_server
+from browser_acceptance import launch_browser, local_server, login, logout, open_tool, register
 
 
 def api_post(page, url: str, body: dict):
@@ -37,24 +36,6 @@ def api_post(page, url: str, body: dict):
         data=json.dumps(body),
         headers={"Content-Type": "application/json"},
     )
-
-
-def register_classic(page, base: str, name: str, password: str = "VaultPass123!"):
-    page.goto(base, wait_until="networkidle")
-    page.get_by_role("tab", name="注册").click()
-    page.get_by_label("名字").fill(name)
-    page.get_by_label("密码").fill(password)
-    page.get_by_role("button", name="创建账号").click()
-    expect(page.get_by_role("heading", name="我的房间")).to_be_visible(timeout=10000)
-
-
-def login_classic(page, base: str, name: str, password: str = "VaultPass123!"):
-    page.goto(base, wait_until="networkidle")
-    page.get_by_role("tab", name="登录").click()
-    page.get_by_label("名字").fill(name)
-    page.get_by_label("密码").fill(password)
-    page.get_by_role("button", name="登录", exact=False).click()
-    expect(page.get_by_role("heading", name="我的房间")).to_be_visible(timeout=10000)
 
 
 def assert_no_overflow(
@@ -217,10 +198,10 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             # SCENARIO 1: 0-room account creates cards in lobby, template/.st/text,
             # save draft, logout/re-login, edit, ready, duplicate, delete.
             # =================================================================
-            register_classic(alice, base, "alice_vault")
+            register(alice, base, "alice_vault")
+            alice.get_by_test_id("v3-empty-cards-link").click()
             expect(alice.get_by_test_id("vault-root")).to_be_visible(timeout=10000)
-            expect(alice.get_by_text("这里还没有故事")).to_be_visible()
-            assert_no_overflow(alice, "Classic lobby 0-room", failures=layout_failures)
+            assert_no_overflow(alice, "lobby 0-room", failures=layout_failures)
 
             # Test untitled draft creation & ready-without-name guard
             alice.get_by_test_id("vault-create-btn").click()
@@ -238,7 +219,7 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             editor.get_by_test_id("vault-name-input").fill("林雾")
             editor.get_by_test_id("vault-ruleset-select").select_option("coc")
             editor.get_by_test_id("vault-template-btn").click()
-            assert_core_num_inputs_compact(alice, "Classic editor after CoC template", failures=layout_failures)
+            assert_core_num_inputs_compact(alice, "editor after CoC template", failures=layout_failures)
 
             # .st import
             editor.get_by_test_id("vault-st-details").locator("summary").click()
@@ -269,10 +250,10 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             editor.locator("summary", has_text="个人车卡草稿笔记").click()
             editor.get_by_test_id("vault-rawtext-input").fill(raw_with_note)
 
-            # Check Classic editor responsive widths (320 / 820 / 1440)
+            # Check editor responsive widths (320 / 820 / 1440)
             assert_no_overflow(
                 alice,
-                "Classic vault editor dialog",
+                "vault editor dialog",
                 dialog_selector='dialog[data-testid="vault-editor-dialog"]',
                 failures=layout_failures,
             )
@@ -283,9 +264,10 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             expect(alice.get_by_test_id("vault-card-list")).to_contain_text("林雾")
 
             # Logout and re-login -> draft still exists and editable
-            alice.locator("#logout").click()
+            logout(alice)
             expect(alice.get_by_role("button", name="登录", exact=False)).to_be_visible(timeout=10000)
-            login_classic(alice, base, "alice_vault")
+            login(alice, base, "alice_vault")
+            alice.get_by_test_id("v3-nav-cards").click()
             expect(alice.get_by_test_id("vault-card-list")).to_contain_text("林雾")
             expect(alice.get_by_test_id("vault-card-list")).to_contain_text("草稿")
 
@@ -320,7 +302,7 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             expect(alice.get_by_test_id(f"vault-card-{dup_card['id']}")).to_have_count(0, timeout=10000)
             expect(alice.get_by_test_id(f"vault-card-{linwu_id}")).to_be_visible()
 
-            # Create a second card (D&D ready) for ruleset mismatch & V3 bring-in
+            # Create a second card (D&D ready) for ruleset mismatch & bring-in
             alice.get_by_test_id("vault-create-btn").click()
             expect(editor).to_be_visible()
             editor.get_by_test_id("vault-name-input").fill("索林·铁锤")
@@ -333,59 +315,59 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             cards_res = alice.request.get(f"{base}api/characters").json()
             thorin_id = next(c["id"] for c in cards_res["cards"] if c["name"] == "索林·铁锤")
 
-            # Scroll to Classic lobby vault and capture Screenshot 1 (1440x900)
-            alice.locator("#cards").scroll_into_view_if_needed()
-            snap(alice, "classic-lobby-vault.png", "Classic lobby personal vault showing CoC and D&D cards")
+            # Scroll to lobby vault and capture Screenshot 1 (1440x900)
+            alice.get_by_test_id("vault-root").scroll_into_view_if_needed()
+            snap(alice, "lobby-vault.png", "lobby personal vault showing CoC and D&D cards")
 
             # =================================================================
-            # SCENARIO 2: Cross-UI access and bring-in across Classic and V3
+            # SCENARIO 2: Use the same personal vault in multiple campaigns
             # =================================================================
-            # Edit in Classic, then verify persistence in V3.
+            # Edit in the lobby, then verify persistence after reloading.
             expect(alice.get_by_test_id("vault-root")).to_be_visible(timeout=10000)
             expect(alice.get_by_test_id(f"vault-card-{linwu_id}")).to_be_visible()
             expect(alice.get_by_test_id(f"vault-card-{thorin_id}")).to_be_visible()
-            assert_no_overflow(alice, "Classic lobby #cards", failures=layout_failures)
+            assert_no_overflow(alice, "lobby #cards", failures=layout_failures)
 
             alice.get_by_test_id(f"vault-edit-{linwu_id}").click()
             editor = alice.get_by_test_id("vault-editor-dialog")
             expect(editor).to_be_visible()
-            assert_core_num_inputs_compact(alice, "Classic editor core stat inputs", failures=layout_failures)
+            assert_core_num_inputs_compact(alice, "editor core stat inputs", failures=layout_failures)
             assert_no_overflow(
                 alice,
-                "Classic vault editor dialog",
+                "vault editor dialog",
                 dialog_selector='dialog[data-testid="vault-editor-dialog"]',
                 failures=layout_failures,
             )
-            # Capture Screenshot 2 (1440x900): Classic lobby vault + editor dialog
-            snap(alice, "classic-lobby-vault-editor.png", "Classic lobby personal vault and structured character editor")
+            # Capture Screenshot 2 (1440x900): lobby vault + editor dialog
+            snap(alice, "lobby-vault-editor.png", "lobby personal vault and structured character editor")
 
-            # Add stat in Classic and save
+            # Add stat in and save
             editor.get_by_test_id("vault-add-stat-key").fill("博物学")
             editor.get_by_test_id("vault-add-stat-val").fill("55")
             editor.get_by_test_id("vault-add-stat-btn").click()
             editor.get_by_test_id("vault-save-ready-btn").click()
             expect(editor).to_be_hidden(timeout=10000)
 
-            # Open V3 /v3/#cards -> verify Classic edit persisted & compact core inputs
-            alice.goto(f"{base}v3/#cards", wait_until="networkidle")
+            # Open #cards -> verify edit persisted & compact core inputs
+            alice.reload(wait_until="networkidle")
             expect(alice.get_by_test_id("vault-root")).to_be_visible(timeout=10000)
             expect(alice.get_by_test_id(f"vault-card-{linwu_id}")).to_be_visible()
             expect(alice.get_by_test_id(f"vault-card-{thorin_id}")).to_be_visible()
-            assert_no_overflow(alice, "V3 lobby #cards", failures=layout_failures)
+            assert_no_overflow(alice, "lobby #cards", failures=layout_failures)
 
             alice.get_by_test_id(f"vault-edit-{linwu_id}").click()
-            v3_editor = alice.get_by_test_id("vault-editor-dialog")
-            expect(v3_editor).to_be_visible()
-            expect(v3_editor.locator('.vault-core-item[data-stat-key="博物学"]')).to_be_visible()
-            assert_core_num_inputs_compact(alice, "V3 editor core stat inputs", failures=layout_failures)
+            reopened = alice.get_by_test_id("vault-editor-dialog")
+            expect(reopened).to_be_visible()
+            expect(reopened.locator('.vault-core-item[data-stat-key="博物学"]')).to_be_visible()
+            assert_core_num_inputs_compact(alice, "editor core stat inputs", failures=layout_failures)
             assert_no_overflow(
                 alice,
-                "V3 vault editor dialog",
+                "vault editor dialog",
                 dialog_selector='dialog[data-testid="vault-editor-dialog"]',
                 failures=layout_failures,
             )
-            v3_editor.locator(".vault-icon-close").click()
-            expect(v3_editor).to_be_hidden()
+            reopened.locator(".vault-icon-close").click()
+            expect(reopened).to_be_hidden()
 
             # Create Campaign A (CoC), Campaign B (CoC), Campaign C (D&D)
             room_a = api_post(alice, f"{base}api/rooms", {"name": "战役A·雾夜", "ruleset": "coc"}).json()
@@ -395,8 +377,9 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             invite_a = alice.request.get(f"{base}api/rooms/{rid_a}").json()["invite"]
             invite_b = alice.request.get(f"{base}api/rooms/{rid_b}").json()["invite"]
 
-            # 2a. Classic room bring-in (Campaign A <- "林雾")
+            # 2a. room bring-in (Campaign A <- "林雾")
             alice.goto(f"{base}#room/{rid_a}", wait_until="domcontentloaded")
+            open_tool(alice, "角色")
             expect(alice.get_by_test_id("sheet-import-vault")).to_be_visible(timeout=10000)
             alice.get_by_test_id("sheet-import-vault").click()
             imp_dlg = alice.get_by_test_id("vault-import-dialog")
@@ -405,16 +388,16 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             expect(imp_dlg.get_by_test_id("vault-import-preview")).to_be_visible(timeout=10000)
             assert_no_overflow(
                 alice,
-                "Classic room import preview dialog",
+                "room import preview dialog",
                 dialog_selector='dialog[data-testid="vault-import-dialog"]',
                 failures=layout_failures,
             )
             imp_dlg.get_by_test_id("vault-import-submit-btn").click()
             expect(imp_dlg).to_be_hidden(timeout=10000)
-            expect(alice.locator("[data-game]")).to_contain_text("林雾", timeout=10000)
+            expect(alice.get_by_test_id("sheet-card-select")).to_contain_text("林雾", timeout=10000)
 
-            # 2b. V3 room bring-in (Campaign B <- "林雾")
-            alice.goto(f"{base}v3/#room/{rid_b}", wait_until="domcontentloaded")
+            # 2b. room bring-in (Campaign B <- "林雾")
+            alice.goto(f"{base}#room/{rid_b}", wait_until="domcontentloaded")
             alice.get_by_role("navigation", name="桌上工具").get_by_role("button", name="角色", exact=True).click()
             expect(alice.get_by_test_id("sheet-empty-import-vault")).to_be_visible(timeout=10000)
             alice.get_by_test_id("sheet-empty-import-vault").click()
@@ -424,7 +407,7 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             expect(imp_dlg.get_by_test_id("vault-import-preview")).to_be_visible(timeout=10000)
             assert_no_overflow(
                 alice,
-                "V3 room import preview dialog",
+                "room import preview dialog",
                 dialog_selector='dialog[data-testid="vault-import-dialog"]',
                 failures=layout_failures,
             )
@@ -432,8 +415,8 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             expect(imp_dlg).to_be_hidden(timeout=10000)
             expect(alice.get_by_test_id("coc-vitals")).to_be_visible(timeout=10000)
 
-            # 2c. V3 room bring-in (Campaign C D&D <- "索林·铁锤")
-            alice.goto(f"{base}v3/#room/{rid_c}", wait_until="domcontentloaded")
+            # 2c. room bring-in (Campaign C D&D <- "索林·铁锤")
+            alice.goto(f"{base}#room/{rid_c}", wait_until="domcontentloaded")
             alice.get_by_role("navigation", name="桌上工具").get_by_role("button", name="角色", exact=True).click()
             expect(alice.get_by_test_id("sheet-empty-import-vault")).to_be_visible(timeout=10000)
             alice.get_by_test_id("sheet-empty-import-vault").click()
@@ -449,9 +432,9 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             # SCENARIO 3: Campaign A / B / Vault isolation + no rawText leak
             # =================================================================
             # Register Bob, Charlie, Dave; Bob joins A & B, Charlie joins A, Dave joins A (as observer)
-            register_classic(bob, base, "bob_pl")
-            register_classic(charlie, base, "charlie_pl")
-            register_classic(dave, base, "dave_obs")
+            register(bob, base, "bob_pl")
+            register(charlie, base, "charlie_pl")
+            register(dave, base, "dave_obs")
             assert api_post(bob, f"{base}api/join", {"invite": invite_a}).ok
             assert api_post(bob, f"{base}api/join", {"invite": invite_b}).ok
             assert api_post(charlie, f"{base}api/join", {"invite": invite_a}).ok
@@ -552,7 +535,7 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             # SCENARIO 4: Ruleset mismatch, existing-card Diff & anti-silent-overwrite,
             # cardApproval=true (empty seat & overwrite, cancel/reject/approve), idempotency
             # =================================================================
-            # 4a. In V3 Campaign C (D&D, already has "索林·铁锤"), add a status first,
+            # 4a. In Campaign C (D&D, already has "索林·铁锤"), add a status first,
             # then open Import dialog and pick CoC card "林雾·改" -> ruleset warning + diff + dual ack!
             snap_c0 = alice.request.get(f"{base}api/rooms/{rid_c}").json()
             alice_seat_c = snap_c0["me"]["id"]
@@ -562,7 +545,7 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
                 {"id": "c-old-status", "op": "game.change", "data": {"card": alice_seat_c, "change": {"kind": "status", "action": "add", "name": "祝福术", "rounds": 5, "public": True}}},
             ).ok
 
-            alice.goto(f"{base}v3/#room/{rid_c}", wait_until="domcontentloaded")
+            alice.goto(f"{base}#room/{rid_c}", wait_until="domcontentloaded")
             alice.get_by_role("navigation", name="桌上工具").get_by_role("button", name="角色", exact=True).click()
             expect(alice.get_by_test_id("sheet-import-vault")).to_be_visible(timeout=10000)
             alice.get_by_test_id("sheet-import-vault").click()
@@ -574,15 +557,15 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             expect(imp_dlg.get_by_test_id("vault-import-existing-warning")).to_be_visible()
             expect(imp_dlg.get_by_test_id("vault-import-diff")).to_contain_text("索林·铁锤 → 林雾·改")
 
-            # Capture Screenshot 3 (1440x900): V3 in-room Step 2 diff + ruleset warning preview
+            # Capture Screenshot 3 (1440x900): in-room Step 2 diff + ruleset warning preview
             snap(
                 alice,
-                "v3-room-import-diff-preview.png",
-                "V3 room import step 2 showing ruleset warning and diff",
+                "room-import-diff-preview.png",
+                "room import step 2 showing ruleset warning and diff",
             )
             assert_no_overflow(
                 alice,
-                "V3 room import Step 2 diff dialog",
+                "room import Step 2 diff dialog",
                 dialog_selector='dialog[data-testid="vault-import-dialog"]',
                 failures=layout_failures,
             )
@@ -695,8 +678,8 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
                 },
             ).json()["card"]
 
-            # Empty-seat pending import by Bob in V3
-            bob.goto(f"{base}v3/#room/{rid_a}", wait_until="domcontentloaded")
+            # Empty-seat pending import by Bob
+            bob.goto(f"{base}#room/{rid_a}", wait_until="domcontentloaded")
             bob.get_by_role("navigation", name="桌上工具").get_by_role("button", name="角色", exact=True).click()
             bob.get_by_test_id("sheet-import-vault").click()
             b_dlg = bob.get_by_test_id("vault-import-dialog")
@@ -756,7 +739,7 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
                 c["id"] == bob_seat_a for c in alice.request.get(f"{base}api/rooms/{rid_a}").json()["game"]["cards"]
             )
 
-            # Bob submits empty-seat import a 3rd time -> KP approves in Classic UI -> card created!
+            # Bob submits empty-seat import a 3rd time -> KP approves in UI -> card created!
             r_pend3 = api_post(
                 bob,
                 f"{base}api/rooms/{rid_a}/action",
@@ -764,6 +747,7 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             ).json()
             assert r_pend3["pending"] is True
             alice.goto(f"{base}#room/{rid_a}", wait_until="domcontentloaded")
+            open_tool(alice, "角色")
             pending_item = alice.locator(".game-pending-item").filter(has_text="鲍勃调查员")
             expect(pending_item).to_be_visible(timeout=10000)
             pending_item.get_by_role("button", name="通过", exact=True).click()
@@ -842,13 +826,11 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             assert unsaved_note not in json.dumps(
                 charlie.request.get(f"{base}api/rooms/{rid_a}").json(), ensure_ascii=False
             )
-            for ui in ("", "v3/"):
-                bob.goto(f"{base}{ui}#room/{rid_a}", wait_until="domcontentloaded")
-                if ui == "v3/":
-                    bob.get_by_role("navigation", name="桌上工具").get_by_role("button", name="角色", exact=True).click()
-                history = bob.get_by_text("因角色卡被覆盖而失效的修改", exact=False)
-                history.click(timeout=8000)
-                expect(bob.get_by_text(unsaved_note, exact=False)).to_be_visible()
+            bob.goto(f"{base}#room/{rid_a}", wait_until="domcontentloaded")
+            open_tool(bob, "角色")
+            history = bob.get_by_text("因角色卡被覆盖而失效的修改", exact=False)
+            history.click(timeout=8000)
+            expect(bob.get_by_text(unsaved_note, exact=False)).to_be_visible()
 
             # Idempotency on personal card creation with duplicate requestId + rapid UI double-click
             idem_payload = {"name": "幂等角色", "ruleset": "custom", "status": "ready", "requestId": "idem-create-001"}
@@ -857,7 +839,7 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             assert c1["card"]["id"] == c2["card"]["id"] and c2.get("replayed") is True
 
             # Rapid UI double-click on save-ready button must only create ONE card
-            bob.goto(f"{base}v3/#cards", wait_until="networkidle")
+            bob.goto(f"{base}#cards", wait_until="networkidle")
             before_dbl = len(bob.request.get(f"{base}api/characters").json()["cards"])
             bob.get_by_test_id("vault-create-btn").click()
             b_ed = bob.get_by_test_id("vault-editor-dialog")
@@ -895,7 +877,7 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             assert api_post(bob, f"{base}api/characters/{linwu_id}/delete", {}).status == 404
             assert api_post(bob, f"{base}api/rooms/{rid_a}/card-import/preview", {"characterId": linwu_id}).status == 404
 
-            # Dave (observer in Room A): NO bring-in entry in Classic or V3, and API returns 403
+            # Dave (observer in Room A): NO bring-in entry in any room, and API returns 403
             dave_card = api_post(
                 dave,
                 f"{base}api/characters",
@@ -912,8 +894,9 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
 
             # Verify KP sees eligible seat selector (includes PLs, excludes observer Dave)
             # and does NOT see "需主持审核" badge in Step 1 even though cardApproval=true;
-            # also verify Classic 409 conflict stays inline without double global #notices toast
+            # also verify 409 conflict stays inline without double global #toast-layer toast
             alice.goto(f"{base}#room/{rid_a}", wait_until="domcontentloaded")
+            open_tool(alice, "角色")
             expect(alice.get_by_test_id("sheet-import-vault")).to_be_visible(timeout=10000)
             alice.get_by_test_id("sheet-import-vault").click()
             kp_imp = alice.get_by_test_id("vault-import-dialog")
@@ -927,7 +910,7 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             seat_opts = seat_sel.locator("option").all_text_contents()
             assert any("bob_pl" in o for o in seat_opts), f"Expected PL bob in eligibleSeats: {seat_opts}"
             assert not any("dave_obs" in o for o in seat_opts), f"Observer dave leaked into eligibleSeats: {seat_opts}"
-            # Trigger Classic 409 source_version_changed while preview is open -> inline notice only, no global #notices
+            # Trigger 409 source_version_changed while preview is open -> inline notice only, no global #toast-layer
             thorin_now = alice.request.get(f"{base}api/characters/{thorin_id}").json()["card"]
             assert api_post(
                 alice,
@@ -937,24 +920,20 @@ def run_acceptance(base: str, screenshot_dir: Path | None = None) -> list[tuple[
             kp_imp.get_by_test_id("vault-import-ack-ruleset").check()
             kp_imp.get_by_test_id("vault-import-ack-replace").check()
             expect_409_console = True
+            expect(alice.locator("#toast-layer .toast")).to_have_count(0)
             try:
                 kp_imp.get_by_test_id("vault-import-submit-btn").click()
                 expect(kp_imp.get_by_test_id("vault-import-error")).to_be_visible(timeout=10000)
             finally:
                 expect_409_console = False
-            assert (alice.locator("#notices").text_content() or "").strip() == "", (
-                "Classic 409 conflict triggered duplicate global #notices toast!"
+            assert (alice.locator("#toast-layer").text_content() or "").strip() == "", (
+                "Duplicate toast: " + str(alice.locator("#toast-layer").text_content())
             )
             kp_imp.get_by_role("button", name="取消", exact=True).click()
             expect(kp_imp).to_be_hidden()
 
-            # Classic observer check
+            # observer check
             dave.goto(f"{base}#room/{rid_a}", wait_until="domcontentloaded")
-            expect(dave.locator("[data-game]")).to_be_visible(timeout=10000)
-            expect(dave.get_by_test_id("sheet-import-vault")).to_be_hidden()
-
-            # V3 observer check
-            dave.goto(f"{base}v3/#room/{rid_a}", wait_until="domcontentloaded")
             dave.get_by_role("navigation", name="桌上工具").get_by_role("button", name="角色", exact=True).click()
             expect(dave.get_by_test_id("sheet-import-vault")).to_be_hidden()
             expect(dave.get_by_test_id("sheet-empty-import-vault")).to_have_count(0)

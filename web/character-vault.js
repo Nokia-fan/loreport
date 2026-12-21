@@ -1,8 +1,7 @@
 /**
  * Loreport Shared Personal Character Vault — Core Logic, Templates & API Client
  *
- * Pure ES module with zero DOM dependencies so Classic (/) and V3 (/v3/)
- * share identical ruleset metadata, templates, API contracts, diff normalizers, and
+ * Pure ES module with zero DOM dependencies. The lobby and table share ruleset metadata, templates, API contracts, diff normalizers, and
  * pending-change summaries.
  */
 
@@ -465,7 +464,7 @@ export function createVaultClient(requestFn = vaultRequestJson) {
 export const vaultClient = createVaultClient();
 
 /**
- * Extract conflict error code from VaultApiError, V3 ApiError, or generic error.
+ * Extract conflict error code from VaultApiError, ApiError, or generic error.
  */
 export function getConflictCode(err) {
   if (!err || typeof err !== "object") return "";
@@ -627,7 +626,7 @@ export function sortCardsForRoom(cards, roomRuleset) {
 }
 
 /**
- * Human-readable summary of a pending `library_import` change request for Classic and V3.
+ * Human-readable summary of a pending `library_import` change request for the lobby and table.
  * Returns null for non-library_import changes so callers can fall through to existing formatters.
  */
 export function describeVaultImportChange(change) {

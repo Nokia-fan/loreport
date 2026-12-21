@@ -4,6 +4,8 @@
 
 ## 当前交接点 · 2026-12-21（PR #28 战棋权限、退场与模组建图）
 
+- 同步 [PR #29](https://github.com/hedanbaomi/loreport/pull/29) 合并后的主线 `97445e5`，保留统一根入口与战棋样式。处理 README、接口说明、交接记录和 `web/v3/index.html` 的冲突。战棋浏览器验收与实机脚本从根地址进入房间。用合并候选的干净归档执行 `py -3.11 -B -m unittest discover -s tests -v -k test_tactical. -k test_scenes. -k test_async_server. -k test_admin. -k test_invalid_tactical_create -k test_tactical_failure_reaches -k test_loopback_model_builds_and_uses_a_tactical_scene -k test_tactical_map_from_stdin_and_move_by_name -k test_helper_tactical_grid_shows_only_common_cells_and_legend`，56 通过、0 跳过。执行 `py -3.11 -B -u tests/tactical_browser.py --out <临时目录>`，四组通过，`py -3.11 -B -u tests/v3_browser_acceptance.py` 的桌面与手机流程均通过。
+
 - 基于 [PR #28](https://github.com/hedanbaomi/loreport/pull/28) 的 `2da27f2`。新增可选实机脚本 `tests/kp_tactical_probe.py`，未部署或重启正式桥接。
 - `scenes.py` 在探索记录写入前核对受益席位的场景、棋子和先攻可见性。战棋按明确绑定优先，唯一且未解绑的同席棋子才能补位。玩家移动、审批和战棋骰点使用同一个行动判定。代理按本人视野行动，`game.py` 在当前单位授权变更时使旧申请失效，重新授权不恢复旧申请。
 - `room.py` 与 `scenes.py` 联合核对先攻和战棋绑定后再退场。多图要明确列全，清理占格、申请及相关演出，保留角色卡和骰点。V3 战棋查看区和先攻表均有确认，临时退场与单独移除棋子仍可用。界面读服务端 `canAct`，详见 `docs/tactical-maps.md`。
@@ -19,6 +21,14 @@
 - **回归**　Linux 上 Python 3.11，`PYTHONPATH=.:tests python -B -m unittest test_tactical test_scenes test_helpers test_game test_cli test_turn_context test_wake_transports test_auto_host test_room test_room_hot_paths test_storage_upgrade test_runtime_privacy test_bridge_live test_dsh`，322 通过、0 跳过。含模型按回执建图、拆除掩体、移动和掷骰，以及草稿、幂等、授权与容量上限。`BYOH_PREVIOUS_SOURCE=<4df57b3 源码目录> python -B -m unittest discover -s tests -p test_previous_release.py` 1 通过、0 跳过。
 - **浏览器与构建**　`CHROMIUM=<Chromium 路径> python -B tests/tactical_browser.py --out <临时目录>` 的 D&D、CoC、自定义 3 组全部通过，覆盖桌面主持与手机玩家。`PYTHONPATH=.:tests python -B -m unittest seat_map_review_acceptance rules_review_acceptance` 11 通过、0 跳过。`tests/v3_browser_acceptance.py`、`browser_acceptance.acceptance` 和 `auto_host_browser.run` 两版均通过。后两项用原脚本的临时站点和本机 Chromium 执行。Ruff（E4、E7、E9、F）、JS 语法、JSON Schema、差异空白检查通过。按 Dockerfile 的 COPY 文件清单在空目录验证服务端导入与两份下载包，未构建容器镜像。
 - **全量对照**　`python -B -m unittest discover -s tests -v`，仅将网络测试的模拟域名加入 `NO_PROXY`。本分支 877 项，855 通过、16 跳过。未改动的 `4df57b3` 为 862 项，840 通过、16 跳过。两边相同的 6 个测试方法产生 2 个失败和 6 个错误（含子测试），涉及 Linux 下的 Windows 路径、DSH 路径规范化及缺少 Secret Service。后续可在 Windows 与有独立凭据服务的 Linux 测试环境复核。
+
+## 上一交接点 · 2026-12-21（统一跑团桌入口和站点管理）
+
+- 基于 `4df57b3`，独立更新前端和静态路由。后端数据格式、房间权限与桥接接口保持不变。
+- `server.py` 从 `/` 提供 `web/v3/index.html`。移除经典版页面、脚本、样式及界面选择器，旧页面地址和 `ui` 参数重定向到统一入口，保留房间定位及其他参数。内部静态资源仍用 `/v3/`。旧版独有的聊天全屏、染色回放、目录自动同步未移植，保留两种 HTML 战报和 JSON 档案导入导出。README 与预览图、AGENT 和前端接口手册已同步。
+- `web/admin.html`、`web/admin.js` 和 `web/admin.css` 均单独校验管理权限。公共引导模块 `web/v3/admin-entry.js` 处理授权过期和网络错误。桌内 AI 控制请求在目标离开、权限失效或切换频道时关闭，迟到的回执不会误关新弹窗。
+- 用 `git archive 4df57b3` 的独立源码目录设置 `BYOH_PREVIOUS_SOURCE`，执行 `py -3.11 -B -m unittest discover -s tests -v`，863 项中 855 通过、8 跳过、0 失败。跳过 2 项符号链接、Linux 沙箱、POSIX 环境变量和 FIFO 各 1 项、3 项可选 QQ 适配测试。旧库与桥接升级通过。最后再用 `-k test_async_server. -k test_admin.` 复测入口和管理权限，21 通过、0 跳过。
+- 临时站点执行 `py -3.11 -B -u tests/<脚本>.py`，19 个 Chrome 脚本全部通过。分别为 `browser_acceptance`、`frontend_render_acceptance`、`v3_browser_acceptance`、`admin_browser_acceptance`（另传临时截图目录）、`panel_review_acceptance`、`rules_review_acceptance`、`seat_map_review_acceptance`、`agent_onboarding_browser`、`lobby_agents_browser`、`auto_host_browser`、`hosts_browser`、`helpers_browser`、`library_browser`、`media_composer_browser`、`media_features_browser`、`persona_browser`、`personal_cards_browser`、`table_notifications_browser` 和 `vault_editor_browser`。Ruff、31 份 JS 的 `node --input-type=module --check` 和 `git diff --check` 通过。
 
 ## 上一交接点 · 2026-12-21（PR #25 与战斗自动主持合并验证）
 

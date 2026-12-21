@@ -2,7 +2,7 @@
  * Loreport Shared Personal Character Vault — UI Components (Lobby Manager & Room Import)
  *
  * Uses safe DOM construction (textContent only, never raw innerHTML for data) and native
- * <dialog> overlays so Classic (/) and V3 (/v3/) share one consistent workflow.
+ * <dialog> overlays for both the lobby and room workflows.
  */
 
 import {
@@ -91,8 +91,8 @@ function attachImeGuard(inputEl) {
 
 function resolveDialogHost(explicitHost, fallbackContainer) {
   if (explicitHost && explicitHost.isConnected) return explicitHost;
-  const v3Main = document.querySelector("#desk #main");
-  if (v3Main && v3Main.isConnected) return v3Main;
+  const main = document.querySelector("#desk #main");
+  if (main && main.isConnected) return main;
   if (fallbackContainer && fallbackContainer.isConnected) return fallbackContainer;
   return document.body;
 }
@@ -174,7 +174,6 @@ function emitNotify(notify, message, kind = "info") {
 export function mountPersonalCards(
   container,
   {
-    variant = "classic",
     notify = null,
     onAuthInvalid = null,
     actionId = () => createVaultId("req"),
@@ -202,7 +201,6 @@ export function mountPersonalCards(
 
   const root = dom("div", {
     class: "vault-shell",
-    dataset: { variant },
     "data-testid": "vault-root",
   });
 
@@ -691,7 +689,6 @@ export function mountPersonalCards(
 
     const dialog = dom("dialog", {
       class: "vault-dialog vault-editor-dialog",
-      dataset: { variant },
       "aria-labelledby": "vault-editor-heading",
       "data-testid": "vault-editor-dialog",
     });
@@ -1785,7 +1782,6 @@ export function openImportFromVaultDialog({
   act,
   actionId = () => createVaultId("vault-import"),
   notify = null,
-  variant = "classic",
   onAuthInvalid = null,
   onImported = null,
   targetSeatId = null,
@@ -1840,7 +1836,6 @@ export function openImportFromVaultDialog({
 
   const dialog = dom("dialog", {
     class: "vault-dialog vault-import-dialog",
-    dataset: { variant },
     "aria-labelledby": "vault-import-heading",
     "data-testid": "vault-import-dialog",
   });

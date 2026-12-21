@@ -1,4 +1,4 @@
-"""Classic and V3 lobby clients against a temporary server and actual bridge reports."""
+"""Lobby clients against a temporary server and actual bridge reports."""
 
 import re
 from uuid import uuid4
@@ -59,7 +59,7 @@ def run(base, browser):
     created = context.request.post(base + "api/rooms", data={"name": "状态换房"})
     assert created.ok, created.text()
     room_id = created.json()["id"]
-    page.reload()
+    page.goto(base + "#agents")
     panel = page.get_by_role("region", name="我的 AI")
     panel.get_by_label("AI 名称").fill("旅伴")
     panel.get_by_role("button", name="登记 AI").click()
@@ -93,93 +93,89 @@ def run(base, browser):
     assert response.ok, response.text()
     dialog.get_by_role("button", name="完成").click()
 
-    for route in ("", "v3/"):
-        page.goto(base + route)
-        if route == "v3/":
-            page.get_by_role("link", name="我的 AI").click()
-        row = page.locator(f'[data-agent="{agent_id}"]')
-        expect(row.locator("[data-agent-details]")).to_contain_text(
-            "重连中", timeout=10000
+    page.goto(base)
+    page.get_by_role("link", name="我的 AI").click()
+    row = page.locator(f'[data-agent="{agent_id}"]')
+    expect(row.locator("[data-agent-details]")).to_contain_text(
+        "重连中", timeout=10000
+    )
+    details = row.locator("[data-agent-details]").inner_text()
+    assert all(
+        word in details
+        for word in ("仅内存", "已排队", "已探测", "最近回复：未知", "不代表真人")
+    ), details
+    room_select = row.get_by_label("目标房间")
+    room_select.select_option(room_id)
+    room_select.focus()
+    extra = context.request.post(
+        base + "api/agents", data={"name": "新旅伴", "requestId": str(uuid4())}
+    )
+    assert extra.ok, extra.text()
+    page.wait_for_timeout(4200)
+    expect(room_select).to_have_value(room_id)
+    assert page.locator("[data-agent]").count() == 1
+    room_select.blur()
+    expect(page.locator("[data-agent]")).to_have_count(2, timeout=8000)
+    row = page.locator(f'[data-agent="{agent_id}"]')
+    expect(row.get_by_label("目标房间")).to_have_value(room_id)
+    row.get_by_role("button", name="连接 Agent").click()
+    dialog = page.get_by_role("dialog", name="连接 Agent · 旅伴")
+    dialog.get_by_role("button", name="生成新配对码").click()
+    field = dialog.get_by_label("发给 Agent 的接入文字")
+    expect(field).to_be_visible()
+    expect(field).to_have_value(re.compile("一次性配对码"))
+    page.set_viewport_size({"width": 320, "height": 700})
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    assert dialog.evaluate("e => e.getBoundingClientRect().width <= innerWidth")
+    choices = {
+        "auto": "BUNDLE detect",
+        "dsh": "--wake-agent dsh",
+        "qq": "qq-link",
+        "codex": "--wake-agent codex",
+        "other": "--host other",
+        "antigravity": "--host antigravity",
+    }
+    for host, expected in choices.items():
+        dialog.get_by_label("选择宿主").select_option(host)
+        text = field.input_value()
+        assert expected in text and "--token-store memory" in text
+        if host in ("auto", "codex", "dsh"):
+            assert "当前会话模型" in text and "sessionModels" in text and "--wake-model" in text
+            assert "--from-current-session" in text
+        else:
+            assert "--wake-model" not in text and "--from-current-session" not in text
+        if host == "qq":
+            assert "QQ 会话原有的模型" in text and "当前会话模型" not in text
+        if host != "qq":
+            assert "qq-link" not in text
+        if host != "dsh":
+            assert "--wake-agent dsh" not in text
+        copied = copied_text(page, dialog, field)
+        if host == "antigravity":
+            expect(dialog).to_contain_text("若停止消息进入 Queued Messages，请点 Send now")
+            assert_antigravity_wait(copied)
+        else:
+            assert "--wait 30" not in copied
+            assert "如果收到本段的是本机官方 Antigravity" not in copied
+    dialog.get_by_label("我授权在个人设备安全保存凭证（默认仅内存）").check()
+    assert "--token-store secure" in field.input_value()
+    dialog.get_by_role("button", name="完成").click()
+    for width in (320, 390, 1440):
+        page.set_viewport_size({"width": width, "height": 900})
+        assert page.evaluate(
+            "document.documentElement.scrollWidth <= innerWidth"
+        ), width
+    row.get_by_role("button", name="连接 QQ 会话").click()
+    qq = page.get_by_role("dialog", name="连接 QQ 会话 · 旅伴")
+    qq.get_by_label("群号或 QQ 号").fill("456")
+    for kind in ("group", "private"):
+        qq.get_by_label("QQ 会话类型").select_option(kind)
+        assert (
+            f"--conversation {kind}:456"
+            in qq.get_by_label("DeepSeek QQ Bridge 本机接入说明").input_value()
         )
-        details = row.locator("[data-agent-details]").inner_text()
-        assert all(
-            word in details
-            for word in ("仅内存", "已排队", "已探测", "最近回复：未知", "不代表真人")
-        ), details
-        room_select = row.get_by_label("目标房间")
-        room_select.select_option(room_id)
-        room_select.focus()
-        if route == "v3/":
-            extra = context.request.post(
-                base + "api/agents", data={"name": "新旅伴", "requestId": str(uuid4())}
-            )
-            assert extra.ok, extra.text()
-        page.wait_for_timeout(4200)
-        expect(room_select).to_have_value(room_id)
-        if route == "v3/":
-            assert page.locator("[data-agent]").count() == 1
-            room_select.blur()
-            expect(page.locator("[data-agent]")).to_have_count(2, timeout=8000)
-            row = page.locator(f'[data-agent="{agent_id}"]')
-            expect(row.get_by_label("目标房间")).to_have_value(room_id)
-        row.get_by_role("button", name="连接 Agent").click()
-        dialog = page.get_by_role("dialog", name="连接 Agent · 旅伴")
-        dialog.get_by_role("button", name="生成新配对码").click()
-        field = dialog.get_by_label("发给 Agent 的接入文字")
-        expect(field).to_be_visible()
-        expect(field).to_have_value(re.compile("一次性配对码"))
-        page.set_viewport_size({"width": 320, "height": 700})
-        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-        assert dialog.evaluate("e => e.getBoundingClientRect().width <= innerWidth")
-        choices = {
-            "auto": "BUNDLE detect",
-            "dsh": "--wake-agent dsh",
-            "qq": "qq-link",
-            "codex": "--wake-agent codex",
-            "other": "--host other",
-            "antigravity": "--host antigravity",
-        }
-        for host, expected in choices.items():
-            dialog.get_by_label("选择宿主").select_option(host)
-            text = field.input_value()
-            assert expected in text and "--token-store memory" in text
-            if host in ("auto", "codex", "dsh"):
-                assert "当前会话模型" in text and "sessionModels" in text and "--wake-model" in text
-                assert "--from-current-session" in text
-            else:
-                assert "--wake-model" not in text and "--from-current-session" not in text
-            if host == "qq":
-                assert "QQ 会话原有的模型" in text and "当前会话模型" not in text
-            if host != "qq":
-                assert "qq-link" not in text
-            if host != "dsh":
-                assert "--wake-agent dsh" not in text
-            copied = copied_text(page, dialog, field)
-            if host == "antigravity":
-                expect(dialog).to_contain_text("若停止消息进入 Queued Messages，请点 Send now")
-                assert_antigravity_wait(copied)
-            else:
-                assert "--wait 30" not in copied
-                assert "如果收到本段的是本机官方 Antigravity" not in copied
-        dialog.get_by_label("我授权在个人设备安全保存凭证（默认仅内存）").check()
-        assert "--token-store secure" in field.input_value()
-        dialog.get_by_role("button", name="完成").click()
-        for width in (320, 390, 1440):
-            page.set_viewport_size({"width": width, "height": 900})
-            assert page.evaluate(
-                "document.documentElement.scrollWidth <= innerWidth"
-            ), (route, width)
-        row.get_by_role("button", name="连接 QQ 会话").click()
-        qq = page.get_by_role("dialog", name="连接 QQ 会话 · 旅伴")
-        qq.get_by_label("群号或 QQ 号").fill("456")
-        for kind in ("group", "private"):
-            qq.get_by_label("QQ 会话类型").select_option(kind)
-            assert (
-                f"--conversation {kind}:456"
-                in qq.get_by_label("DeepSeek QQ Bridge 本机接入说明").input_value()
-            )
-        qq.get_by_role("button", name="完成").click()
-        page.set_viewport_size({"width": 1440, "height": 900})
+    qq.get_by_role("button", name="完成").click()
+    page.set_viewport_size({"width": 1440, "height": 900})
     old_ttl = room_runtime.AGENT_REPORT_TTL
     try:
         room_runtime.AGENT_REPORT_TTL = 1
@@ -241,13 +237,11 @@ def run(base, browser):
         return job, reply.json()
 
     def check_result(label):
-        for route in ("", "v3/"):
-            page.goto(base + route)
-            if route == "v3/":
-                page.get_by_role("link", name="我的 AI").click()
-            status = page.locator(f'[data-agent="{agent_id}"] [data-agent-details]')
-            expect(status).to_contain_text("最近回复：" + label)
-            assert "private-fixture" not in status.inner_text()
+        page.goto(base)
+        page.get_by_role("link", name="我的 AI").click()
+        status = page.locator(f'[data-agent="{agent_id}"] [data-agent-details]')
+        expect(status).to_contain_text("最近回复：" + label)
+        assert "private-fixture" not in status.inner_text()
 
     action("seat.update", seat=target["seat"], draft=True)
     for approved in (True, False):
@@ -286,17 +280,16 @@ def run(base, browser):
     context.close()
 
 
-def reconnect(base, browser, route, skew):
+def reconnect(base, browser, skew):
     context = browser.new_context(viewport={"width": 375, "height": 812})
     isolate_clipboard(context)
     page = context.new_page()
     page.add_init_script(f"{{ const now = Date.now; Date.now = () => now() + ({skew}); }}")
-    register(page, base, "重连" + (route or "classic"))
+    register(page, base, f"重连{skew}")
 
     def open_lobby():
-        page.goto(base + route)
-        if route == "v3/":
-            page.get_by_role("link", name="我的 AI").click()
+        page.goto(base)
+        page.get_by_role("link", name="我的 AI").click()
 
     open_lobby()
     page.get_by_label("AI 名称").fill("旅伴")
@@ -451,8 +444,8 @@ if __name__ == "__main__":
         browser = playwright.chromium.launch(channel="chrome", headless=True)
         try:
             run(base, browser)
-            for route, skew in (("", 1), ("v3/", -1)):
-                reconnect(base, browser, route, skew * 11 * 60 * 1000)
+            for skew in (1, -1):
+                reconnect(base, browser, skew * 11 * 60 * 1000)
         finally:
             browser.close()
-    print("Classic and V3 lobby hosts and bridge report Chrome acceptance passed.")
+    print("Lobby hosts and bridge report Chrome acceptance passed.")

@@ -125,7 +125,6 @@ export function createSheetPanel({
   act,
   onQuickRollAttribute,
   roomId = "",
-  variant = "v3",
   onAuthInvalid = null,
   onRefreshView = null,
   actionId = null,
@@ -182,7 +181,6 @@ export function createSheetPanel({
       actionId: typeof actionId === "function" ? actionId : () => uid("vault-import"),
       notify: (msg, kind) =>
         toast(msg, kind === "success" ? "ok" : kind === "error" ? "error" : kind === "warn" ? "warn" : "info"),
-      variant,
       onAuthInvalid,
       onImported: (res) => {
         if (res?.card && res?.status !== "pending" && res?.pending !== true) {
@@ -869,7 +867,6 @@ export function createSheetPanel({
             currentUrl: npcAvatarUrl,
             fallbackText: card.name || "N",
             kind: "npc",
-            variant,
             triggerEl: avBtn,
             onAuthInvalid,
             onUpload: (file, { requestId }) => media.uploadCardAvatar(rid, card.id, file, { requestId }),

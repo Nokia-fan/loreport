@@ -125,8 +125,8 @@ export function model(rule, { featured = false, alt = "" } = {}) {
   const size = featured ? "(max-width: 740px) 320px, (max-width: 1250px) 52vw, 760px" : "260px";
   return el("img", {
     sizes: office ? size : null,
-    srcset: office ? "./media/office-small.webp 680w, ./media/office.webp 1254w" : null,
-    src: "./media/" + artFor(rule) + ".webp",
+    srcset: office ? "/v3/media/office-small.webp 680w, /v3/media/office.webp 1254w" : null,
+    src: "/v3/media/" + artFor(rule) + ".webp",
     fetchpriority: featured ? "high" : "auto",
     width: 320,
     height: 320,

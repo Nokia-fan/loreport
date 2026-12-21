@@ -764,7 +764,7 @@ def _map_apply(room, seat, scene, action, data, emit):
                     raise ValueError("使用 to 指定格号时请省略 x、y 和 path")
                 dest = tactical.parse(data["to"])
             else:
-                # Classic sends continuous coordinates and a straight line. Recompute every step.
+                # The scene panel sends continuous coordinates. Recompute every step.
                 dest = tactical.point(scene, {k: _number(data.get(k)) for k in ("x", "y")})
             path, cost = _battle_path(room, seat, scene, token, units, dest)
             x, y = path[-1]["x"], path[-1]["y"]

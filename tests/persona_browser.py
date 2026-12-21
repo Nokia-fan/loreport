@@ -8,8 +8,7 @@ from playwright.sync_api import expect, sync_playwright
 from browser_acceptance import isolate_clipboard, local_server, register
 
 
-def run(base, browser, route):
-    print("Checking", route or "classic", flush=True)
+def run(base, browser):
     context = browser.new_context()
     isolate_clipboard(context)
     page = context.new_page()
@@ -20,10 +19,8 @@ def run(base, browser, route):
         lambda request: requests.append((request.url, request.post_data or "")),
     )
     page.on("pageerror", lambda error: errors.append(str(error)))
-    register(page, base, "人格卡" + (route or "classic"))
-    page.goto(base + route)
-    if route == "v3/":
-        page.get_by_role("link", name="我的 AI").click()
+    register(page, base, "人格卡")
+    page.get_by_role("link", name="我的 AI").click()
     page.get_by_label("AI 名称").fill("旅伴")
     page.get_by_role("button", name="登记 AI").click()
     dialog = page.get_by_role("dialog", name="连接 Agent · 旅伴")
@@ -57,8 +54,6 @@ def run(base, browser, route):
     agent_id = context.request.get(base + "api/agents").json()["agents"][0]["id"]
     dialog.get_by_role("button", name="完成").click()
     page.reload()
-    if route == "v3/":
-        page.get_by_role("link", name="我的 AI").click()
     row = page.locator(f'[data-agent="{agent_id}"]')
     expect(row).to_be_visible()
     before = len([r for r in requests if "/pair" in r[0]])
@@ -133,8 +128,7 @@ if __name__ == "__main__":
     with local_server() as base, sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel="chrome", headless=True)
         try:
-            for route in ("", "v3/"):
-                run(base, browser, route)
+            run(base, browser)
         finally:
             browser.close()
-    print("Classic and V3 lobby persona Chrome acceptance passed.")
+    print("Lobby persona Chrome acceptance passed.")
