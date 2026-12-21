@@ -857,7 +857,7 @@ def _select_requests(raw_requests, me, seat, *, limit=10, budget=4000, focus=())
     return slim_pending
 
 
-def _project_scene(scenes, me, *, budget=6000, public_only=False):
+def _project_scene(scenes, me, *, budget=6000, public_only=False, visible_rolls=()):
     if not isinstance(scenes, dict):
         return None
     active_id = scenes.get("active")
@@ -865,13 +865,17 @@ def _project_scene(scenes, me, *, budget=6000, public_only=False):
     if not active_id or not isinstance(items, list):
         return None
     can_see_private = not public_only and _has_perm(me, "map")
+    my_id = me.get("id") if isinstance(me, dict) else None
     active = next(
         (
             s
             for s in items
             if isinstance(s, dict)
             and s.get("id") == active_id
-            and (s.get("visibility") == "all" or can_see_private)
+            and (s.get("visibility") == "all" or can_see_private or (
+                not public_only and isinstance(s.get("tactical"), dict) and my_id
+                and isinstance(s.get("visibility"), list) and my_id in s["visibility"]
+            ))
         ),
         None,
     )
@@ -882,29 +886,78 @@ def _project_scene(scenes, me, *, budget=6000, public_only=False):
     )
     if can_see_private and active.get("visibility") not in (None, "all"):
         out["visibility"] = active["visibility"]
+    battle = not public_only and isinstance(active.get("tactical"), dict)
+    # Reserve the truncation marker before selecting tokens. It must fit even
+    # when the last included name ends right on the byte limit.
+    if battle and active.get("tokens"):
+        out["tokensTruncated"] = True
     remaining = max(0, budget - len(_encode(out)))
+    if battle:
+        # This is the seat projection. Never substitute the stored scene or a public map image.
+        fields = _fields(active["tactical"], ("version", "theme", "rows", "legend", "diagonal"))
+        extra = {"tactical": fields, **_fields(active, ("current", "fog"))}
+        if len(_encode(extra)) <= remaining:
+            out.update(extra)
+            remaining -= len(_encode(extra))
     if not public_only and isinstance(active.get("tokens"), list):
         token_fields = ("id", "name", "seat", "x", "y", "hp", "max_hp")
+        source = active["tokens"]
+        if battle:
+            token_fields += ("at", "size", "initiative", "side", "art", "status")
+            source = sorted(
+                (t for t in source if isinstance(t, dict)),
+                key=lambda t: (t.get("id") != active.get("current"), t.get("seat") != my_id),
+            )
         if can_see_private:
             token_fields = token_fields + ("hidden",)
         tokens = []
-        for token in active["tokens"]:
+        for token in source:
             if not isinstance(token, dict):
                 continue
             row = _fields(token, token_fields)
-            size = len(_encode(row))
+            size = len(_encode(row)) + (1 if tokens else len(',"tokens":[]'))
             if size <= remaining:
                 tokens.append(row)
                 remaining -= size
         if tokens:
             out["tokens"] = tokens
+        if battle:
+            if len(tokens) == len(source):
+                out.pop("tokensTruncated", None)
+            remaining = max(0, budget - len(_encode(out)))
+            visible = {t.get("id") for t in tokens}
+            rolls = {r["id"] for r in visible_rolls if isinstance(r, dict) and "id" in r}
+            cues = active.get("effects")
+            effects = [
+                _fields(e, ("roll", "actor", "target", "to", "radius", "mode"))
+                for e in (cues if isinstance(cues, list) else ())
+                if isinstance(e, dict) and e.get("roll") in rolls and e.get("actor") in visible
+                and ("target" not in e or e["target"] in visible)
+            ]
+            if effects and (size := len(_encode({"effects": effects}))) <= remaining:
+                out["effects"] = effects
+                remaining -= size
+        if battle and isinstance(active.get("proposals"), list):
+            # A move must not re-identify a hidden or budget-trimmed token.
+            proposals = []
+            for p in active["proposals"]:
+                if not isinstance(p, dict) or p.get("token") not in visible:
+                    continue
+                row = {**_fields(p, ("id", "seat", "to", "cost")), "tokenId": p["token"]}
+                size = len(_encode(row)) + (1 if proposals else len(',"proposals":[]'))
+                if size > remaining:
+                    break
+                proposals.append(row)
+                remaining -= size
+            if proposals:
+                out["proposals"] = proposals
     if not public_only and isinstance(active.get("marks"), list):
         marks = []
         for mark in active["marks"]:
             if not isinstance(mark, dict):
                 continue
             row = _fields(mark, ("id", "x", "y", "text", "label", "kind"))
-            size = len(_encode(row))
+            size = len(_encode(row)) + (1 if marks else len(',"marks":[]'))
             if size <= remaining:
                 marks.append(row)
                 remaining -= size
@@ -1066,6 +1119,52 @@ COMBAT_GUIDE = (
     'Use "continue":true to confirm the roster. Then game.mode {"mode":"combat"} and game.next {} '
     "once for the first turn. Never skip live turns, repeat successes or treat staged actions as committed."
 )
+
+
+def tactical_instructions(turn):
+    snapshot = turn.get("context", {}).get("snapshot", {})
+    job = turn["job"]
+    if (job.get("channel") != "ic" or snapshot.get("archived")
+            or snapshot.get("kind") == "lounge" or job.get("combatHost") == "advance"):
+        return ""
+    me = snapshot.get("me") or {}
+    admin = _has_perm(me, "map")
+    scene = snapshot.get("scene") or {}
+    if not admin and not (scene.get("tactical") and me.get("role") == "pl"):
+        return ""
+    guide = (
+        "Tactical grid: A1 top left, columns A-X, rows 1-24. . floor, # wall, + cover, "
+        "~ difficult (cost 2), ! hazard, - void, ? unseen. Use legend for other tiles. "
+        'Move via {"op":"scene.move","data":{"scene":"SCENE_ID","id":"TOKEN_ID","to":"C2"}} '
+        "only if authorized. Pending is not approval. Do not infer hidden cells or omitted tokens."
+    )
+    if admin and not job.get("combatHost"):
+        guide += (
+            " When a map is needed, adapt this one intent to the story: "
+            '{"op":"scene.tactical","data":{"version":1,"name":"Ford","activate":true,"fog":false,'
+            '"theme":"wild","rows":["..~..",".#~..",".....","..~+."],'
+            '"tokens":[{"at":"A1","initiative":"UNIT_ID","side":"party","art":"archer"}]}}. '
+            "2-24 equal rows, 2-24 columns. Themes harbor/keep/wild. Use only confirmed initiative "
+            "IDs or use name without initiative. Art pin/warden/knight/detective/beast/archer/mage/cleric, "
+            "side party/hostile/neutral. Size 1-4 square anchored top left. No overlap, #,+,- block. "
+            'Custom legend e.g. {"M":{"kind":"difficult","name":"Mud"}}. '
+            'Change tiles via scene.settings {"scene":"SCENE_ID","tiles":{"B2":"."}}. '
+            "Do not publish secrets or recreate an existing map. Creation does not start combat."
+        )
+    if admin and scene.get("proposals"):
+        guide += (
+            ' Review visible proposals with scene.approve {"scene":"SCENE_ID","id":"PROPOSAL_ID",'
+            '"decision":"accept"} or "reject". Check the turn and path before accepting.'
+        )
+    if scene.get("tactical"):
+        guide += (
+            ' For a new authorized game.roll, optionally add data.tactical={"scene":"SCENE_ID",'
+            '"actor":"TOKEN_ID","mode":"ranged","target":"OTHER_TOKEN_ID","to":"D3"}. '
+            'Modes melee/ranged/heal/buff use a visible token. For area replace target with radius 1-4. '
+            'For private maps, fog or hidden tokens use visibility:"self_gm" and no private names in public text. '
+            'Scene effects reference existing roll IDs. Never reroll an effect or assume automatic damage.'
+        )
+    return guide
 
 
 def combat_instructions(turn):
@@ -1354,9 +1453,12 @@ def _prompt(turn, *, omit_trigger=False, public_only=False, detail=False):
         me,
         budget=10000 if detail else 6000,
         public_only=public_only,
+        visible_rolls=view.get("game", {}).get("rolls", ()),
     )
     if scene:
         include(view, "scene", scene)
+    if not public_only and (guide := tactical_instructions(prompt)):
+        include(prompt["context"], "tacticalGuide", guide)
     modules = _project_modules(
         snapshot.get("modules"),
         me,

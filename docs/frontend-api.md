@@ -466,22 +466,23 @@ await act("game.card_sync", {
 
 ### 读取与权限
 
-`GET /api/rooms/{rid}` 返回席位专属的 `scenes = {active,items}`。每项含 `id,name,kind,visibility,link`，`kind` 为 `map` 或 `board`。不可见场景从 `items` 省略，当前场景或关联目标不可见时，`active` 或 `link` 为 `null`。携带 `after` 获取更新的房间视图也包含场景投影。切换前端当前浏览项只需改本地选择，`scene.activate` 会改变全房间的当前场景。 [房间投影](../room.py#L317) · [场景投影](../scenes.py#L645) · [现有前端](../web/scenes.js#L174)
+`GET /api/rooms/{rid}` 返回席位专属的 `scenes = {active,items}`。每项含 `id,name,kind,visibility,link`，`kind` 为 `map` 或 `board`。不可见场景从 `items` 省略，当前场景或关联目标不可见时，`active` 或 `link` 为 `null`。携带 `after` 获取更新的房间视图也包含场景投影。切换前端当前浏览项只需改本地选择，`scene.activate` 会改变全房间的当前场景。 [房间投影](../room.py#L579) · [场景投影](../scenes.py#L919) · [现有前端](../web/scenes.js#L174)
 
-场景管理员是 KP（`role="kp"`）或具备 `map` 权限的副 KP（`role="assistant"`）。`visibility` 取 `"all"` 或现有席位 ID 数组，`[]` 仅场景管理员可见。绑定先攻单位的棋子还需通过独立检查，隐藏先攻单位只向 KP 或具备 `combat` 或 `*` 权限的助手可见。旁观者可读取获准的场景。旁观者、已封存房间与闲聊房间禁止场景写入。 [可见性](../scenes.py#L57) · [棋子与先攻权限](../scenes.py#L116) · [房间写入守卫](../room.py#L495) · [旁观者写入守卫](../room.py#L576)
+场景管理员是 KP（`role="kp"`）或具备 `map` 权限的副 KP（`role="assistant"`）。`visibility` 取 `"all"` 或现有席位 ID 数组，`[]` 仅场景管理员可见。绑定先攻单位的棋子还需通过独立检查，隐藏先攻单位只向 KP 或具备 `combat` 或 `*` 权限的助手可见。旁观者可读取获准的场景。旁观者、已封存房间与闲聊房间禁止场景写入。 [可见性](../scenes.py#L61) · [棋子与先攻权限](../scenes.py#L131) · [房间写入守卫](../room.py#L1050) · [旁观者写入守卫](../room.py#L1211)
 
 ### 命令
 
-浏览器 `POST /api/rooms/{rid}/action` 发送 `{id,op,data}`。顶层 `id` 表示客户端操作 ID，`data.id` 表示对象 ID。除新建场景外，每条命令均需 `data.scene`（场景 ID）。仅 `scene.create` 返回 `{id: sceneId}`，其余成功统一返回 `{ok: true}`。对象和申请 ID 从刷新后的投影读取。数值须为有限 JSON 数字。名称和标题去除首尾空白后须非空，以下长度限制按去除前计算。 [房间操作](../server.py#L181) · [场景命令](../scenes.py#L258)
+浏览器 `POST /api/rooms/{rid}/action` 发送 `{id,op,data}`。顶层 `id` 表示客户端操作 ID，`data.id` 表示对象 ID。除新建场景外，每条命令均需 `data.scene`（场景 ID）。`scene.create` 与 `scene.tactical` 返回 `{id: sceneId}`。战棋的 `scene.move` 另返回 `to,cost,pending`，其余成功返回 `{ok: true}`。对象和申请 ID 从刷新后的投影读取。数值须为有限 JSON 数字。名称和标题去除首尾空白后须非空，以下长度限制按去除前计算。 [房间操作](../server.py#L181) · [场景命令](../scenes.py#L335)
 
 | 公共命令 | `data` 与行为 | 写入权限 |
 | --- | --- | --- |
 | `scene.create` | 必填 `kind`（`map` 或 `board`）、`name`（≤100）。可选 `visibility`，默认 `"all"`。若当前无激活项则设为当前。地图默认 `grid="square",grid_size=50,scale=1,unit="m",fog=true`，使用缺省底图。 | 场景管理员 |
+| `scene.tactical` | 使用 [v1 地图对象](tactical-maps.md) 原子创建 `kind="map"` 的方格场景。必填 `version:1,name,rows`。支持 `theme,legend,tokens,fog,visibility,scale,unit,diagonal,activate`。 | 场景管理员 |
 | `scene.activate` | 仅 `scene`，设为当前场景。 | 场景管理员 |
 | `scene.settings` | 按需传 `name`（≤100）、`visibility`、`link`（另一个可见场景的 ID，`null` 清除）。地图还可设置 `grid`（`square`、`hex`、`none`）、`grid_size`（5–500 场景单位）、`scale`（0.001–100000，单格代表距离）、`unit`（≤12 的非空单位标签）、`fog`（布尔）及 `image`（上传字符串，`null` 清除）。 | 场景管理员 |
 | `scene.delete` | 仅 `scene`。删除并清除指向该场景的场景及卡片链接。删除当前项会将 `active` 设为 `null`。 | 场景管理员 |
 
-地图两个坐标轴均为 `0…1000`，原点在左上，向右、向下递增。全图覆盖层的位置为 `left=x/10%`、`top=y/10%`。路径点统一为 `{x,y}`，`sight` 也以地图坐标单位计。实际距离为 `hypot(dx,dy)/grid_size*scale`，单位是 `unit`。 [地图校验](../scenes.py#L364) · [坐标映射](../web/scenes.js#L407)
+地图两个坐标轴均为 `0…1000`，原点在左上，向右、向下递增。全图覆盖层的位置为 `left=x/10%`、`top=y/10%`。路径点统一为 `{x,y}`，`sight` 也以地图坐标单位计。实际距离为 `hypot(dx,dy)/grid_size*scale`，单位是 `unit`。 [地图校验](../scenes.py#L550) · [坐标映射](../web/scenes.js#L407)
 
 | 地图命令 | `data` 与行为（均含 `scene`） | 写入权限 |
 | --- | --- | --- |
@@ -496,7 +497,7 @@ await act("game.card_sync", {
 | `scene.ping` | 必填 `x,y`，可选 `text`、`visibility` 同 `scene.mark`。在 `marks` 中记录为 `kind="ping"`。 | 场景管理员或 `pl` |
 | `scene.remove` | 必填 `collection`（`tokens` 或 `marks`）与对象 `id`。删除棋子同时清理其移动申请。 | 场景管理员可删权限检查通过的棋子或任意标记，标记作者可删自己的标记 |
 
-白板 `x,y` 是画布本地坐标，各在 `−1_000_000_000…1_000_000_000`。现有前端在 1 倍缩放下按每坐标单位 1 CSS px 渲染，视口平移和缩放由前端维护。 [白板命令](../scenes.py#L543) · [画布视口](../web/scenes.js#L832)
+白板 `x,y` 是画布本地坐标，各在 `−1_000_000_000…1_000_000_000`。现有前端在 1 倍缩放下按每坐标单位 1 CSS px 渲染，视口平移和缩放由前端维护。 [白板命令](../scenes.py#L809) · [画布视口](../web/scenes.js#L832)
 
 | 白板命令 | `data` 与行为（均含 `scene`） | 写入权限 |
 | --- | --- | --- |
@@ -504,16 +505,24 @@ await act("game.card_sync", {
 | `scene.edge` | 省略 `id` 新建，有 `id` 则局部编辑。新建必填 `from,to`，为同板上两个不同且可见的卡片 ID。可选 `text`（≤200，默认空串）、`visibility`（管理员新建默认 `"all"`）。管理员编辑待确认连线即设 `proposed=false`。公开时须显式传 `visibility:"all"`，省略会保留原可见性。 | 场景管理员或 `pl`。玩家创建的连线标记为 `proposed=true`，仅本人和场景管理员可见，玩家只能编辑本人待确认的连线。 |
 | `scene.remove` | 必填 `collection`（`nodes` 或 `edges`）与对象 `id`。删除卡片会移除该卡片所连的全部连线。 | 场景管理员或 `pl`，玩家仅可删除本人可见的 `note` 或待确认连线。 |
 
+### 可选战棋扩展
+
+- `scene.tactical` 只使用内置资源，拒绝外链。首个场景默认激活，也可显式指定 `activate`。`scene.settings` 可传 `tiles:{"C3":"."}` 更新地形，网格类型、格长和程序底图固定。`scene.token` 支持 `at,size,side,art`，管理员可调整位置和先攻绑定。
+- `game.roll` 可选 `data.tactical:{scene,actor,mode,to,target?,radius?}`。单体使用 `target` 棋子 ID，范围使用 `radius`。仅当前场景的合法行动者或战斗主持可附带演出。地图 `effects[]` 最多 8 条，含 `roll,actor,from,to,mode,target?,radius?`。只消费可见棋子、位置和已获授权的骰点交集，按 `roll` 去重，不重复结算。
+- `scene.move` 的 `data` 可传 `{scene,id,to:"C3"}`。`to` 与连续坐标及路径互斥。旧客户端在战棋图上给出的坐标按格吸附，服务端统一计算路径和占格。玩家开战后须在当前场景行动。移动返回 `{ok:true,to,cost,pending}`，`pending` 为真时必须等 `scene.approve`。服务端重验回合、路径与占地。
+- `scenes.items[].tactical` 含 `version,theme,rows,legend,diagonal`。迷雾下的未知格返回 `?`，图例只列可见符号。棋子额外含 `at,size,side,art`，申请额外含 `to,cost`。俯视 PNG 与 V3 菱形视图共享坐标和席位权限。战棋不创建第二份先攻表、角色卡或骰点记录。
+- 普通地图的命令和响应保持不变。完整 [字段结构](tactical-map.schema.json) 与 [示例、错误和重试](tactical-maps.md)。
+
 ### 投影与 PNG
 
-- 地图另有 `grid,grid_size,scale,unit,fog,has_image,revision,reveals,tokens,marks,proposals,current`。公开区 `reveals` 为 `{x,y,w,h}[]`。`has_image` 表示存在已上传的底图，缺省底图也能渲染。只有场景管理员收到布尔字段 `can_undo_draw`。 [地图投影](../scenes.py#L660)
-- `tokens` 项含 `id,name,x,y,sight,hp,max_hp,status,seat,initiative,visibility`。按棋子和绑定单位权限过滤，己方棋子通过权限检查后始终显示，其他棋子还需通过迷雾检查。`marks` 项含 `id,x,y,text,kind,visibility,author`，同样需要通过可见性和迷雾检查，`secret` 仅管理员可见。`proposals` 项含 `id,seat,token,path,origin:{x,y}`，仅申请者和场景管理员收到，并受棋子可见性权限过滤。 [地图对象投影](../scenes.py#L671)
-- `current` 是战斗中当前先攻单位匹配到的已投影棋子 ID 或 `null`。优先匹配棋子 `initiative` 或棋子 ID，再匹配同席位未绑定棋子。有己方棋子时另返回首个己方棋子的 `origin:{id,x,y}`、其他可见棋子的 `relative:{id,dx,dy,distance}[]`。`dx,dy` 是场景坐标差，`distance` 已换算为 `unit`，三者均取到两位小数精度。 [先攻与相对位置](../scenes.py#L695)
-- 白板另有 `nodes:{id,author,kind,title,text,x,y,link,visibility}[]` 和 `edges:{id,author,from,to,text,visibility,proposed}[]`。卡片的关联目标不可见时，`link=null`。连线及其两个端点均可见才返回该连线。 [白板投影](../scenes.py#L733)
+- 地图另有 `grid,grid_size,scale,unit,fog,has_image,revision,reveals,tokens,marks,proposals,current`。公开区 `reveals` 为 `{x,y,w,h}[]`。`has_image` 表示存在已上传的底图，缺省底图也能渲染。只有场景管理员收到布尔字段 `can_undo_draw`。 [地图投影](../scenes.py#L934)
+- `tokens` 项含 `id,name,x,y,sight,hp,max_hp,status,seat,initiative,visibility`。按棋子和绑定单位权限过滤，己方棋子通过权限检查后始终显示，其他棋子还需通过迷雾检查。`marks` 项含 `id,x,y,text,kind,visibility,author`，同样需要通过可见性和迷雾检查，`secret` 仅管理员可见。`proposals` 项含 `id,seat,token,path,origin:{x,y}`，仅申请者和场景管理员收到，并受棋子可见性权限过滤。 [地图对象投影](../scenes.py#L946)
+- `current` 是战斗中当前先攻单位匹配到的已投影棋子 ID 或 `null`。优先匹配棋子 `initiative` 或棋子 ID，再匹配同席位未绑定棋子。有己方棋子时另返回首个己方棋子的 `origin:{id,x,y}`、其他可见棋子的 `relative:{id,dx,dy,distance}[]`。`dx,dy` 是场景坐标差，`distance` 已换算为 `unit`，三者均取到两位小数精度。 [先攻与相对位置](../scenes.py#L973)
+- 白板另有 `nodes:{id,author,kind,title,text,x,y,link,visibility}[]` 和 `edges:{id,author,from,to,text,visibility,proposed}[]`。卡片的关联目标不可见时，`link=null`。连线及其两个端点均可见才返回该连线。 [白板投影](../scenes.py#L1014)
 - `GET /api/rooms/{rid}/maps/{sceneId}` 用同源登录 Cookie 请求，需占有房间席位。AI 下载使用 `Authorization: Bearer <lease>`，租约必须绑定同一房间。成功返回 `200 image/png` 并附带按观察者、底图与迷雾计算的 `ETag`；客户端携带匹配 `If-None-Match` 时直接返回 `304 Not Modified`（跳过 PNG 重编码）。带版本查询串 `?v=` 时返回 `Cache-Control: private, no-cache`，未带版本参数时返回 `Cache-Control: no-store`。鉴权失效返回 401，白板或未获准地图返回 403，场景 ID 不存在返回 400，关联底图资源缺失返回 404。 [房间路由](../server.py#L623) · [HTTP 错误](../server.py#L777) · [资产查找](../storage.py#L295)
-- 底图以 `scene.settings` 的 `data.image` 上传，接受原始 Base64 或 `data:image/png;base64,…`、`data:image/jpeg;base64,…`、`data:image/webp;base64,…`。按实际文件内容验证 PNG、JPEG、WebP，解码后最大 4 MiB、1600 万像素，依赖 Pillow。操作 JSON 请求体另有 9 MiB 上限。`image:null` 恢复缺省底图。 [上传校验](../scenes.py#L227) · [请求体](../server.py#L455)
-- PNG 按原比例缩略至最多 1200×1200，缺省底图为 1000×1000。笔迹先栅格化，再根据席位权限遮黑未揭示像素。`fog=true` 时普通席位看到公共揭示区、本席位的历史探索和有权看到的己方棋子视野，显式遮盖优先。场景管理员或 `fog=false` 时跳过像素遮罩。非管理员 AI 若有己方棋子，PNG 还会以第一枚己方棋子为中心、以 `max(120,sight)` 为半径裁图，坐标标签使用全图坐标。JSON 投影由前端叠加棋子、标记和网格，底图原件、笔迹路径和私有迷雾状态由服务端保管。 [PNG 渲染](../scenes.py#L749)
-- 地图 `revision` 更新于换底图、设置迷雾、编辑迷雾区、绘画和实际撤销。棋子移动及视野探索也可能改变 PNG，采用房间 `revision` 作为失效依据，并随场景和席位切换重新请求。`?v=${Date.now()}` 是现有前端用来触发重载的查询参数，可以省略。场景、棋子、标记、移动申请、卡片、连线、画笔、迷雾区域及每席位探索圆均有 500 项上限，移动插值过长时也会被拒绝。 [修订号](../scenes.py#L341) · [图片请求](../web/scenes.js#L402) · [路径与数量限制](../scenes.py#L169)
+- 底图以 `scene.settings` 的 `data.image` 上传，接受原始 Base64 或 `data:image/png;base64,…`、`data:image/jpeg;base64,…`、`data:image/webp;base64,…`。按实际文件内容验证 PNG、JPEG、WebP，解码后最大 4 MiB、1600 万像素，依赖 Pillow。操作 JSON 请求体另有 9 MiB 上限。`image:null` 恢复缺省底图。 [上传校验](../scenes.py#L304) · [请求体](../server.py#L455)
+- PNG 按原比例缩略至最多 1200×1200，缺省底图为 1000×1000。笔迹先栅格化，再根据席位权限遮黑未揭示像素。`fog=true` 时普通席位看到公共揭示区、本席位的历史探索和有权看到的己方棋子视野，显式遮盖优先。场景管理员或 `fog=false` 时跳过像素遮罩。非管理员 AI 若有己方棋子，PNG 还会以第一枚己方棋子为中心、以 `max(120,sight)` 为半径裁图，坐标标签使用全图坐标。JSON 投影由前端叠加棋子、标记和网格，底图原件、笔迹路径和私有迷雾状态由服务端保管。 [PNG 渲染](../scenes.py#L1073)
+- 地图 `revision` 更新于换底图、设置迷雾、编辑迷雾区、绘画和实际撤销。棋子移动及视野探索也可能改变 PNG，采用房间 `revision` 作为失效依据，并随场景和席位切换重新请求。`?v=${Date.now()}` 是现有前端用来触发重载的查询参数，可以省略。场景、棋子、标记、移动申请、卡片、连线、画笔、迷雾区域及每席位探索圆均有 500 项上限，移动插值过长时也会被拒绝。 [修订号](../scenes.py#L453) · [图片请求](../web/scenes.js#L402) · [路径与数量限制](../scenes.py#L153)
 
 玩家移动本人控制的棋子。若房间开启审批，`ok` 表示申请提交成功，前端等待下一次投影确认申请与位置。
 

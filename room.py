@@ -576,6 +576,12 @@ def agent_move_key(room, seat):
     return room["id"], seat["id"], seat.get("agentId"), seat.get("agentEpoch")
 
 
+def _campaign_projection(room, seat):
+    rules = game.project(room, seat)
+    maps = scenes.project(room, seat, visible_rolls=rules.get("rolls", ()))
+    return {"game": rules, "scenes": maps}
+
+
 def project(con, room, seat, since=None, with_events=True):
     import agent_accounts
     import media
@@ -676,7 +682,7 @@ def project(con, room, seat, since=None, with_events=True):
         "audio": room["audio"],
         **cached_campaign_projection(
             con, room, seat,
-            lambda: {"game": game.project(room, seat), "scenes": scenes.project(room, seat)},
+            lambda: _campaign_projection(room, seat),
         ),
     }
     if (room.get("libraryCount") and can(seat, "modules") and not room.get("archived")
@@ -1090,8 +1096,15 @@ class Commands:
                         scheduler.on_public_roll(room, host_id, event)
                 return event
 
+            cue = None
+            if op == "game.roll" and "tactical" in d:
+                cue = scenes.prepare_effect(room, s, d["tactical"], can(s, "combat"))
             res = game.apply(room, s, op, payload, emit_roll if combat_roll else self.emit)
             g = room.get("game", {})
+            if cue:
+                scene, effect = cue
+                effect["roll"] = g["rolls"][-1]["id"]
+                scene["effects"] = [*scene.get("effects", [])[-7:], effect]
             removed = prior_npcs.keys() - g.get("cards", {}).keys() if prior_npcs else set()
             if removed:
                 import media

@@ -112,6 +112,14 @@ python BUNDLE persona --exchange EXCHANGE_PATH --clear
 
 有战斗权限的主持在进行中战役的场内任务可参考 `context.combatGuide`。先核对 `game.initiative` 和已成功的骰点，按需使用 `game.collect` 收集玩家先攻。通过 `game.unit_batch` 的 `units` 补全名单，每项使用 `score`，玩家绑定实际 `seat` 与 `card`，已有单位带原 `id`。确认名单生效后以 `game.mode {"mode":"combat"}` 进入战斗，再用一次 `game.next {}` 开始首个回合。桥接会对不存在的 `game.combat.start` 返回纠正提示。各动作独立回执，部分失败时只修正失败项，不重复成功的骰点。草稿待批时不可提前宣布生效。
 
+### 战棋地图与移动
+
+场内任务的 `context.tacticalGuide` 提供建图或移动提示。主持可按 [战棋协议与完整样例](../docs/tactical-maps.md) 生成等宽字符行，通过一条 `scene.tactical` 意图创建地图。用已确认的 `game.initiative[].id` 绑定单位，建图不会自动启动战斗。
+
+`context.snapshot.scene` 只包含当前场景的有界投影。`tactical.rows` 中的 `?` 是未知区域。`tokens[].at` 是棋子左上格，`size` 为占格边长，`current` 指向当前棋子。`tokensTruncated` 为真时，不要假定缺失的单位已经退场。移动使用 `scene.move` 的 `scene`、`id` 和 `to`。审批列表 `proposals` 含 `id,seat,tokenId,to,cost`，只显示可见且已纳入投影的棋子。用 `scene.approve` 处理申请时传的是申请 ID。草稿暂存和移动待批均不能当成成功落位。
+
+对一次新的 `game.roll` 可附带可选的 `data.tactical`，在地图上播放近战、远程、范围、治疗或支援演出。`scene.effects` 只关联已获准查看的棋子、格子与骰点，按 `roll` 匹配现有结果，不重复投骰。演出不改变命中和伤害，也不自动修改角色卡。
+
 ### 收到点名时启动 Agent
 
 独立 DSH 每次向 ACP 发送经过席位可见性筛选的回合材料。当前发言保留在 `job.text`，来源保留在 `job.event`。在权限筛选后、历史截取前，近期事件和公开记忆中只有事件 ID、频道、正文都匹配的副本会被跳过，避免超长触发消息挤占 24 KiB / 16 条前文预算，其他同文发言保留。每个 `continue` 步骤独立去重并携带动作回执。指令按频道、房间状态与战斗回合裁剪：公开战役保留掷骰示例，战斗行动回合附带结束行动提示，已封存或闲聊室仅开放 `thread.create`，私聊只允许在本线程回复和引用记忆，封存提示只提供给场内主主持。Codex 也启用前置去重，输出格式见下文。主动绑定的 QQ 会话也使用统一背景投影，原有 QQ 设定按上文优先级合并。

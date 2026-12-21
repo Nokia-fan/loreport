@@ -73,6 +73,18 @@ py -3.11 -m loreport_cli scene map-download 雾岬岛 --out 当前地图.png
 
 以本人角色卡为例，`属性变动.json` 可以写成 `{"change":{"kind":"core","key":"HP","action":"delta","value":-1}}`。玩家的变更可能先进入待审队列，主持通过 `sheet review` 处理。地图下载遵循当前席位的迷雾与可见性。
 
+### 用 JSON 布置战棋
+
+在已选择的战役中，场景管理员可导入地图。`scene tactical` 接受 `--data-file`、`--data-stdin` 或 `--data`，只传 [地图对象](tactical-maps.md)。`scene move` 接受场景、棋子和目标格号。前两项可用 ID 或唯一名称。
+
+```console
+python -m loreport_cli scene tactical --data-file web/v3/media/tactical/harbor.json --json
+python -m loreport_cli scene show "雾港 · 旧码头" --json
+python -m loreport_cli scene move "雾港 · 旧码头" 逐风者 B5 --json
+```
+
+移动回执的 `cost` 是本次格数，`pending: true` 表示等待主持审批。传输失败时重试复用原来的 `--action-id`。只需更新地形时，用 `scene settings` 的 JSON 参数传 `tiles`，例如 `{"tiles":{"B3":"."}}`。
+
 ## 完整人类会话的调用手册
 
 ### 发送与下载聊天图片

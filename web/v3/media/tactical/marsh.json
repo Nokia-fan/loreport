@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "name": "芦苇荡 · 断桥",
+  "theme": "wild",
+  "activate": true,
+  "fog": false,
+  "scale": 2,
+  "unit": "m",
+  "diagonal": false,
+  "legend": {
+    "M": {"kind": "difficult", "name": "泥沼"},
+    "R": {"kind": "cover", "name": "芦苇垛"},
+    "B": {"kind": "floor", "name": "浮桥"},
+    "G": {"kind": "hazard", "name": "瘴气"}
+  },
+  "rows": [
+    "---..M~~..--",
+    "-.R..M~M...-",
+    "....BBBB.R..",
+    ".R...~~MG...",
+    "...MM~~..G..",
+    "--...M~..R.-"
+  ],
+  "tokens": [
+    {"at": "B3", "name": "调查员", "art": "detective", "side": "party"},
+    {"at": "C5", "name": "医师", "art": "cleric", "side": "party"},
+    {"at": "J4", "name": "沼泽巨兽", "art": "beast", "size": 2, "side": "hostile"}
+  ]
+}

@@ -1317,6 +1317,16 @@ class TestCLIAuditFixes(CLITestCase):
         self.assertIn("help", self.ok("room", "join", "--help", "--json").json)
         self.fails(EXIT_USAGE, "room", "join", "--unknown", "--json")
 
+    def test_tactical_map_from_stdin_and_move_by_name(self):
+        self.register_via_cli("制图师")
+        self.new_room("码头")
+        layout = (ROOT / "web/v3/media/tactical/harbor.json").read_text("utf-8")
+        sid = self.ok("scene", "tactical", "--data-stdin", "--json", stdin=layout).json["id"]
+        result = self.ok("scene", "move", sid, "逐风者", "B5", "--json").json
+        self.assertEqual((result["cost"], result["pending"]), (1, False))
+        shown = self.ok("scene", "show", sid, "--json").json
+        self.assertEqual(shown["tokens"][0]["at"], "B5")
+
     def test_scene_settings_without_changes_is_read_only(self):
         self.register_via_cli("制图师")
         rid = self.new_room("只读场景")

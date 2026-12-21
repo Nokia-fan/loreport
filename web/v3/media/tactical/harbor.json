@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "name": "雾港 · 旧码头",
+  "theme": "harbor",
+  "activate": true,
+  "fog": false,
+  "scale": 5,
+  "unit": "尺",
+  "rows": [
+    "........--",
+    ".........-",
+    "..##......",
+    "...+..!...",
+    ".....!!...",
+    "..~...+...",
+    ".#~~......",
+    "...~..#...",
+    "-....!....",
+    "--........"
+  ],
+  "tokens": [
+    {"name": "逐风者", "at": "B4", "art": "archer", "side": "party", "hp": 24, "max_hp": 24},
+    {"name": "星术师", "at": "B6", "art": "mage", "side": "party", "hp": 16, "max_hp": 16},
+    {"name": "晨曦牧师", "at": "C8", "art": "cleric", "side": "party", "hp": 20, "max_hp": 20},
+    {"name": "巡灯人", "at": "E6", "art": "warden", "side": "party", "hp": 12, "max_hp": 26},
+    {"name": "烬甲骑士", "at": "H5", "art": "knight", "side": "hostile", "hp": 14, "max_hp": 18},
+    {"name": "深潜者", "at": "G2", "art": "beast", "size": 2, "side": "hostile", "hp": 30, "max_hp": 30}
+  ]
+}

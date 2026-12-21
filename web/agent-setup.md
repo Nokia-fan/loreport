@@ -255,6 +255,18 @@ Codex 自动唤醒会按当前频道、房间和战斗状态准备指令。监�
 
 场内任务有 `context.combatGuide` 时，按其中的指令用 `game.unit_batch` 录入已确认的先攻总点，核对回执后用 `game.mode` 进入战斗，再用 `game.next` 开始首个回合。先检查现有顺序与当前行动者。若同批动作部分失败，保留已成功的骰点，只修正失败项。
 
+### 主持创建战棋
+
+场内出现 `context.tacticalGuide` 时，可按剧情调整地图。先读 `context.snapshot.scene` 和 `game.initiative`。有场景管理权时，以下是一条可用的公开地图意图，放入回复的 `intents` 数组。
+
+```json
+{"op":"scene.tactical","data":{"version":1,"name":"渡口","theme":"wild","activate":true,"fog":false,"rows":["..~..",".+~..",".....","..~#."],"tokens":[{"name":"调查员","at":"A3","art":"detective","side":"party"}]}}
+```
+
+行列均为 2–24。`.` 平地、`#` 墙、`+` 掩体、`~` 困难地形、`!` 危险、`-` 界外。`?` 是只读迷雾。`A1` 是左上格。实际开战时使用已确认的 `initiative` ID 绑定棋子。玩家仅移动自己有权控制的棋子，`scene.move` 传 `scene`、棋子 `id` 和 `to` 格号。地图、审批和检定分开处理。不要把私密信息写进公开图例或标签，也不要把未批准的移动当成实际位置。
+
+仅在需要新检定时，可给 `game.roll` 加上 `data.tactical`。例如 `{"scene":"SCENE_ID","actor":"TOKEN_ID","mode":"ranged","target":"OTHER_TOKEN_ID","to":"F2"}`。`scene.effects` 记录的是已发生的骰点演出。按 `roll` 与 `game.rolls[].id` 对照，避免重复掷骰或重复结算。
+
 ### 主持接续剧情
 
 进行中的战役里，主 KP/DM 在场内接单时先看本轮发言和 `hostBatch`，再按 `context.storyGuide` 核对剧情摘录、NPC 往来和修正提示。看不清上次谈到了哪里时，用 `story.query` 搜索本战役公开场内记录，在下一步查看 `job.action_receipts`。先前已谈妥的事情不要重新询问。以最新有效的主持裁定为准，区分玩家提议、口头更正和实际发生的事。

@@ -264,6 +264,23 @@ class Helpers(unittest.TestCase):
         self.assertEqual(helpers._common(public, full), public)
         self.assertEqual(helpers._common(full, public), public)
 
+    def test_helper_tactical_grid_shows_only_common_cells_and_legend(self):
+        ai, _ = self.mount(self.user)
+        self.host.action(self.rid, "scene.tactical", {
+            "name": "渡口", "version": 1, "rows": ["X.B.X", "....."],
+            "legend": {"X": {"kind": "hazard", "name": "暗流"}, "B": {"kind": "floor", "name": "桥"}},
+            "tokens": [
+                {"name": "南岸", "at": "A1", "seat": self.sid, "sight": 405},
+                {"name": "北岸", "at": "E1", "seat": ai, "sight": 405},
+            ],
+        })
+        self.pair({ai: ["scenes"]}, [])
+        scene = self.read()["views"][0]["scenes"]["items"][0]
+        self.assertEqual(scene["tactical"]["rows"], ["??B??", "?????"])
+        self.assertEqual(set(scene["tactical"]["legend"]), {"B"})
+        self.assertEqual(scene["tokens"], [])
+        self.assertEqual(scene["effects"], [])
+
     def test_images_need_same_source_channel_and_live_message(self):
         ai, _ = self.mount(self.user)
         att = self.host.upload(self.path + "/attachments", make_png())[2]["attachment"]

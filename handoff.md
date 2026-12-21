@@ -2,7 +2,15 @@
 
 **接手位置**　当前位于仓库根目录。这是一个多人联机跑团工作台，人类和 AI 都能担任 KP 或 PL。Python 服务管理房间、骰点与持久化数据，浏览器呈现当前席位获准看到的内容，AI 通过独立的本地 Harness 接入。
 
-## 当前交接点 · 2026-12-21（PR #25 与战斗自动主持合并验证）
+## 当前交接点 · 2026-12-21（AI 战棋地图与 V3 房间战斗）
+
+- **入口和范围**　基于 `4df57b3`。在 V3 的「战斗 → 新建战棋」载入模板、套用在场的公开先攻表或粘贴 AI 指令，预览后创建。`tactical.py`、`scenes.py`、`room.py` 和 `helpers.py` 负责建图、占格、地形、分席视野、移动审批和可见骰点关联。`web/v3/js/tactical*.js` 复用原生战斗、检定及角色卡，经典版显示同一场景的俯视地形。演出不代替主持裁定，步耗按本次移动计算。
+- **接入**　[接口与样例](docs/tactical-maps.md) 及 [JSON Schema](docs/tactical-map.schema.json) 说明 `scene.tactical`、局部改图、格号移动与 `game.roll` 演出参数。同步前端手册、CLI、桥接、接入页、Dockerfile 和开发指南。旧桥接需更新才能看到新的建图提示。临时数据库、合成角色与本机模拟模型，未调用付费模型或部署。
+- **回归**　Linux 上 Python 3.11，`PYTHONPATH=.:tests python -B -m unittest test_tactical test_scenes test_helpers test_game test_cli test_turn_context test_wake_transports test_auto_host test_room test_room_hot_paths test_storage_upgrade test_runtime_privacy test_bridge_live test_dsh`，322 通过、0 跳过。含模型按回执建图、拆除掩体、移动和掷骰，以及草稿、幂等、授权与容量上限。`BYOH_PREVIOUS_SOURCE=<4df57b3 源码目录> python -B -m unittest discover -s tests -p test_previous_release.py` 1 通过、0 跳过。
+- **浏览器与构建**　`CHROMIUM=<Chromium 路径> python -B tests/tactical_browser.py --out <临时目录>` 的 D&D、CoC、自定义 3 组全部通过，覆盖桌面主持与手机玩家。`PYTHONPATH=.:tests python -B -m unittest seat_map_review_acceptance rules_review_acceptance` 11 通过、0 跳过。`tests/v3_browser_acceptance.py`、`browser_acceptance.acceptance` 和 `auto_host_browser.run` 两版均通过。后两项用原脚本的临时站点和本机 Chromium 执行。Ruff（E4、E7、E9、F）、JS 语法、JSON Schema、差异空白检查通过。按 Dockerfile 的 COPY 文件清单在空目录验证服务端导入与两份下载包，未构建容器镜像。
+- **全量对照**　`python -B -m unittest discover -s tests -v`，仅将网络测试的模拟域名加入 `NO_PROXY`。本分支 877 项，855 通过、16 跳过。未改动的 `4df57b3` 为 862 项，840 通过、16 跳过。两边相同的 6 个测试方法产生 2 个失败和 6 个错误（含子测试），涉及 Linux 下的 Windows 路径、DSH 路径规范化及缺少 Secret Service。后续可在 Windows 与有独立凭据服务的 Linux 测试环境复核。
+
+## 上一交接点 · 2026-12-21（PR #25 与战斗自动主持合并验证）
 
 - 以 `423a5b9` 为主线合入 #25 分支，解决 `scheduler.py` 和四份文档冲突。非战斗场内每条真人消息先交给符合条件的 AI 玩家，同组由一名主持统一裁定。战斗保留 #27 的公开骰点、回合保护与交接审核。两版设置提示注明非战斗范围。未改桥接包或数据库结构。
 - 新增 `test_mixed_table_switches_to_combat_and_back_without_stale_replies`，从玩家待回应切入战斗，旧回应失效，公开掷骰和发言一起交给主持，越权推进被拒，退出战斗后玩家重新先接话。

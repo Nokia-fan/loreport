@@ -654,6 +654,69 @@ class LiveBridgeTests(unittest.TestCase):
         )
         self.assertFalse(any(e["text"] == "等待裁定" for e in events))
 
+    def test_loopback_model_builds_and_uses_a_tactical_scene(self):
+        prompts = []
+
+        class Mapper(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                prompt = json.loads(request["messages"][0]["content"])
+                prompts.append(prompt)
+                view = prompt["context"]["snapshot"]
+                if len(prompts) == 1:
+                    reply = {"text": "布置栈道", "continue": True, "intents": [
+                        {"op": "scene.tactical", "data": {
+                            "version": 1, "name": "栈道", "rows": ["..P...", "......", "......"],
+                            "legend": {"P": {"kind": "cover", "name": "木栅"}},
+                            "tokens": [{"initiative": view["game"]["initiative"][0]["id"],
+                                        "at": "A1", "art": "archer"},
+                                       {"name": "守卫", "at": "E1", "size": 2}],
+                            "fog": False, "activate": True,
+                        }},
+                    ]}
+                else:
+                    scene = view["scene"]
+                    actor, guard = scene["tokens"]
+                    sid = scene["id"]
+                    reply = {"text": "木栅倒下，弓手走上栈道。", "intents": [
+                        {"op": "scene.settings", "data": {"scene": sid, "tiles": {"C1": "."}}},
+                        {"op": "scene.move", "data": {"scene": sid, "id": actor["id"], "to": "C1"}},
+                        {"op": "game.roll", "data": {"expression": "1d20", "tactical": {
+                            "scene": sid, "actor": actor["id"], "mode": "ranged",
+                            "target": guard["id"], "to": guard["at"],
+                        }}},
+                    ]}
+                body = json.dumps({"choices": [{"message": {"content": json.dumps(reply)}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.human("seat.update", {"seat": self.seat, "role": "kp"})
+        self.human("game.unit", {"id": "archer", "name": "弓手"})
+        self.wake()
+        model = ThreadingHTTPServer(("127.0.0.1", 0), Mapper)
+        thread = threading.Thread(target=model.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(model.server_close)
+        self.addCleanup(model.shutdown)
+        adapter = HTTPAdapter(f"http://127.0.0.1:{model.server_port}/v1/chat/completions", "local-test")
+        for _ in range(2):
+            process_once(self.server, self.memory, adapter, self.owner["id"], self.policy)
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("scene.tactical", prompts[0]["context"]["tacticalGuide"])
+        self.assertEqual(prompts[1]["context"]["snapshot"]["scene"]["tactical"]["rows"][0], "..P...")
+        view = self.server.state()["view"]
+        scene, = view["scenes"]["items"]
+        self.assertEqual(scene["tactical"]["rows"][0], "......")
+        self.assertEqual(scene["tokens"][0]["at"], "C1")
+        roll, = view["game"]["rolls"]
+        self.assertEqual(scene["effects"][0]["roll"], roll["id"])
+
     def test_loopback_model_closing_intent_archives_after_prose(self):
         closing = "火种归位，调查结束。"
 

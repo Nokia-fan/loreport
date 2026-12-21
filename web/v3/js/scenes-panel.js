@@ -9,6 +9,7 @@
 import { api } from "./api.js";
 import { hasPerm, isRoomWritable } from "./contract.js";
 import { clear, el, openModal, toast } from "./dom.js";
+import { artNames, sideNames } from "./tactical-grid.js";
 
 const NODE_KIND_LABELS = {
   clue: "线索",
@@ -363,14 +364,16 @@ export function createScenesPanel({ roomId, act }) {
       const distUnits = ((Math.hypot(pt.x - tk.x, pt.y - tk.y) / (scene.grid_size || 50)) * (scene.scale || 1)).toFixed(1);
       const needsApproval = !isSceneAdmin(view) && Boolean(view.settings?.map_move_approval);
       try {
-        await act("scene.move", {
+        const result = await act("scene.move", {
           scene: scene.id,
           id: tk.id,
           x: pt.x,
           y: pt.y,
           path: [{ x: tk.x, y: tk.y }, pt],
         });
-        if (needsApproval) {
+        if (scene.tactical) {
+          toast((result.pending ? "已申请移动至 " : "已移动至 ") + result.to + " · 消耗 " + result.cost + " 格", "ok");
+        } else if (needsApproval) {
           toast(`已提交「${tk.name}」的移动申请（约 ${distUnits} ${scene.unit || "m"}），等待主持审批`, "info");
         } else {
           toast(`棋子「${tk.name}」移动约 ${distUnits} ${scene.unit || "m"}`, "ok");
@@ -431,6 +434,25 @@ export function createScenesPanel({ roomId, act }) {
   }
 
   function openTokenModal(scene, existing = null) {
+    const select = (options, value) => el("select", null, Object.entries(options).map(
+      ([key, label]) => el("option", { value: key, selected: value === key }, label)
+    ));
+    const at = el("input", { value: existing?.at || "", placeholder: "例如 B3", maxlength: "3" });
+    const size = el("input", { type: "number", min: "1", max: "4", value: existing?.size || 1 });
+    const art = select(artNames, existing?.art || "pin");
+    const side = select(sideNames, existing?.side || "neutral");
+    const units = currentView.game?.initiative || [];
+    const initiative = el("select", null,
+      el("option", { value: "" }, "未绑定先攻"),
+      units.map(u => el("option", { value: u.id, selected: existing?.initiative === u.id }, u.name)));
+    initiative.addEventListener("change", () => {
+      const unit = units.find(u => u.id === initiative.value);
+      if (unit) {
+        seatSel.value = unit.hidden ? "" : unit.seat || "";
+        if (!nameInput.value) nameInput.value = unit.name.slice(0, 80);
+      }
+    });
+    const field = (title, node) => el("label", { class: "field" }, el("span", { class: "field-label" }, title), node);
     const nameInput = el("input", { type: "text", value: existing?.name || "", placeholder: "棋子名称", maxlength: "80" });
     const xInput = el("input", { type: "number", value: String(existing?.x ?? 500), min: "0", max: "1000" });
     const yInput = el("input", { type: "number", value: String(existing?.y ?? 500), min: "0", max: "1000" });
@@ -451,7 +473,11 @@ export function createScenesPanel({ roomId, act }) {
       buildBody: (body) => {
         body.append(
           el("label", { class: "field" }, el("span", { class: "field-label" }, "棋子名称"), nameInput),
-          el("div", { class: "form-row" },
+          scene.tactical ? el("div", { class: "field" },
+            el("div", { class: "form-row" }, field("左上格号", at), field("占格边长", size)),
+            el("div", { class: "form-row" }, field("立绘", art), field("阵营", side)),
+            field("先攻单位", initiative)
+          ) : el("div", { class: "form-row" },
             el("label", { class: "field" }, el("span", { class: "field-label" }, "X (0-1000)"), xInput),
             el("label", { class: "field" }, el("span", { class: "field-label" }, "Y (0-1000)"), yInput)
           ),
@@ -506,6 +532,14 @@ export function createScenesPanel({ roomId, act }) {
               seat: seatSel.value || null,
             };
             if (existing) data.id = existing.id;
+            if (scene.tactical) {
+              delete data.x;
+              delete data.y;
+              Object.assign(data, {
+                at: at.value.trim(), size: Number(size.value), art: art.value,
+                side: side.value, initiative: initiative.value || null,
+              });
+            }
             try {
               await act("scene.token", data);
               toast(existing ? `已更新棋子「${name}」` : `已放置棋子「${name}」`, "ok");
@@ -592,6 +626,10 @@ export function createScenesPanel({ roomId, act }) {
     let saveBtnRef = null;
 
     const fileInput = el("input", { type: "file", accept: "image/png,image/jpeg,image/webp" });
+    if (scene.tactical) {
+      gridSel.disabled = gridSizeInput.disabled = fileInput.disabled = true;
+      uploadHint.textContent = "战棋底图与网格由地形布局决定。";
+    }
     fileInput.addEventListener("change", () => {
       const file = fileInput.files?.[0];
       if (!file) {

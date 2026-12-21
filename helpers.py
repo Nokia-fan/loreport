@@ -246,7 +246,21 @@ def _shared_scenes(state, seat, owner_scenes):
     for scene in projected["items"]:
         scene.pop("origin", None)
         scene.pop("relative", None)
-    return _common(projected, owner_scenes)
+    shared = _common(projected, owner_scenes)
+    # Grid rows have fixed coordinates. Intersect by cell, not by token order.
+    owners = {s["id"]: s for s in owner_scenes["items"]}
+    sources = {s["id"]: s for s in projected["items"]}
+    for scene in shared["items"]:
+        if "tactical" not in scene:
+            continue
+        left = sources[scene["id"]]["tactical"]["rows"]
+        right = owners[scene["id"]]["tactical"]["rows"]
+        rows = ["".join(x if x == y else "?" for x, y in zip(a, b)) for a, b in zip(left, right)]
+        board = scene["tactical"]
+        board["rows"] = rows
+        symbols = set("".join(rows))
+        board["legend"] = {k: v for k, v in board["legend"].items() if k in symbols}
+    return shared
 
 
 def _game_view(projected, sid, scopes):

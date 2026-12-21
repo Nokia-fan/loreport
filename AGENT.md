@@ -15,6 +15,7 @@
 | `room.py` | 房间命令分发、规则类型规范化（`ruleset`: `coc`/`dnd`/`custom`）、频道与副 KP 分权校验、按席位实时事件投影与双视图战报导出 |
 | `game.py` | 权威骰点/检定（通用 / CoC / D&D）、先攻队列、战斗轮调度、双层角色卡、审核申请与变动台账 |
 | `scenes.py` | 战术网格地图（Pillow 迷雾像素裁剪与 AI 局部裁图）与无限画布线索白板 |
+| `tactical.py`、`web/v3/js/tactical*.js` | 可选的战棋地图 v1。服务端校验布局、占地和路径，`scenes.py` 管权限与分席投影，V3 战斗面板使用原生先攻、检定和角色卡。协议及样例见 [接口文档](docs/tactical-maps.md)。 |
 | `scheduler.py` | AI 唤醒策略（点名/自由/手动）、多 Agent 场外闲聊防打断隔离、战斗行动决策触发、连聊熔断、草稿审批与桥接任务生命周期 |
 | `agent_accounts.py` | 大厅 AI 身份、一次性配对码、跨房派发、活动席位租约、设备上报和服务端回帖结果投影 |
 | `campaign_library.py`、`library_ingest.py`、`web/library.js` | 战役资料库。以房间 ID 和文件 ID 联合查找。ZIP 在内存中校验，虚拟路径不得用于主机文件读写。AI 查阅还要核验租约、任务和资料版本。 |
@@ -103,6 +104,7 @@
 | 用途 | 命令 |
 | :--- | :--- |
 | 安装服务端依赖 | `py -3.11 -m pip install -r requirements.txt` |
+| AI 建图与战棋联机 | `py -3.11 -B -m unittest discover -s tests -p test_tactical.py` 和 `py -3.11 -B tests/tactical_browser.py`。后者用 Playwright 连接临时战役，可传 `--out` 保存截图。 |
 | 启动独立开发实例 | `py -3.11 server.py --port 18766 --db data/handoff-dev.sqlite3`（默认端口 `18765`） |
 | 人类 CLI 真实 HTTP 集成验收 | `py -3.11 -B -m unittest discover -s tests -p test_cli.py -v` |
 | 全量 Python 回归 | `py -3.11 -m unittest discover -s tests -v` |

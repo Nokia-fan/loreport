@@ -223,6 +223,10 @@ py -3.11 -m loreport_cli action game.next --data '{}'
 
 ### 4. 战术地图与调查线索白板
 
+**在 V3 开一场战棋。** 主持人从「战斗 → 新建战棋」选择雾港旧码头、芦苇荡断桥或暮钟堡守夜厅。可以按先攻表布置公开单位，也可以粘贴 AI 生成的地图或整条建图指令，[预览布局](evidence/tactical/preview.webp) 后再发布。玩家在「战斗 → 展开战棋」点选角色和格子，预览移动路线、远程掩体和范围。检定、角色卡变更、移动审批和换人沿用房间规则。经典版在地图面板查看同一张图的俯视布局。
+
+AI 主持可用一条 `scene.tactical` 意图创建带地形和棋子的地图。详见 [接口与可运行样例](docs/tactical-maps.md) 和 [JSON Schema](docs/tactical-map.schema.json)。[桌面预览](evidence/tactical/desktop.webp) · [手机预览](evidence/tactical/phone.webp)
+
 切换到右侧「地图与线索」面板，支持「画布全屏」专注操作：
 
 - **战术网格地图**：

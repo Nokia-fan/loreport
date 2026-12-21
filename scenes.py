@@ -15,6 +15,8 @@ import json
 import math
 import uuid
 
+import tactical
+
 try:
     from PIL import Image, ImageDraw
 except ImportError:  # The rest of the application can start without Pillow.
@@ -43,8 +45,8 @@ def _number(value, low=0, high=1000):
     if (
         isinstance(value, bool)
         or not isinstance(value, (int, float))
-        or not math.isfinite(value)
         or not low <= value <= high
+        or not math.isfinite(value)
     ):
         raise ValueError("数值超出范围")
     return value
@@ -340,10 +342,11 @@ def apply(room, seat, op, data, emit):
         raise ValueError("无效的场景命令")
     action = op[6:]
     state = _state(room)
-    if action == "create":
+    if action in ("create", "tactical"):
         _require_manager(seat)
         _cap(state["items"])
-        kind = _enum(data.get("kind"), ("map", "board"))
+        board = tactical.build(data) if action == "tactical" else None
+        kind = "map" if board else _enum(data.get("kind"), ("map", "board"))
         scene = {
             "id": _id(),
             "name": _text(data.get("name", ""), 100, True),
@@ -370,8 +373,30 @@ def apply(room, seat, op, data, emit):
             )
         else:
             scene.update({"nodes": [], "edges": []})
+        if board:
+            # Validate into a detached scene. A bad last token must leave no partial map.
+            scene.update(
+                tactical=board,
+                grid_size=1000 / max(len(board["rows"]), len(board["rows"][0])),
+                unit=_text(data.get("unit", "m"), 12, True),
+                scale=_number(data.get("scale", 1), 0.001, 100000),
+                fog=data.get("fog", True),
+            )
+            units = _units(room)
+            for spec in data.get("tokens", []):
+                values = dict(spec)
+                uid = spec.get("initiative")
+                if uid is not None:
+                    unit = units.get(uid) if isinstance(uid, str) else None
+                    if not unit or not _unit_visible(unit, seat):
+                        raise ValueError("先攻单位无效，请使用本房间可见的 initiative ID")
+                    values.setdefault("name", unit["name"][:80])
+                    if not unit.get("hidden"):
+                        values.setdefault("seat", unit.get("seat"))
+                _map_apply(room, seat, scene, "token", values, emit)
         state["items"].append(scene)
-        if state["active"] is None:
+        activate = data.get("activate", state["active"] is None) if board else state["active"] is None
+        if activate:
             state["active"] = scene["id"]
         if scene["visibility"] == "all":
             emit("创建了场景", audience=None)
@@ -412,9 +437,20 @@ def apply(room, seat, op, data, emit):
                     raise ValueError("迷雾选项无效")
                 updates["fog"] = data["fog"]
             if "image" in data:
+                if "tactical" in scene and data["image"]:
+                    raise ValueError("战棋地图使用地形底图，不能替换为图片")
                 updates["image"] = _image_data(data["image"]) if data["image"] else None
+            if "tactical" in scene and (
+                updates.get("grid", "square") != "square"
+                or updates.get("grid_size", scene["grid_size"]) != scene["grid_size"]
+            ):
+                raise ValueError("战棋地图的方格尺寸由 rows 决定")
+        if "tiles" in data:
+            if "tactical" not in scene:
+                raise ValueError("仅战棋地图可以更新地形")
+            updates["tactical"] = tactical.change_tiles(scene, data["tiles"])
         scene.update(updates)
-        if scene["kind"] == "map" and any(k in updates for k in ("image", "fog")):
+        if scene["kind"] == "map" and any(k in updates for k in ("image", "fog", "tactical")):
             scene["revision"] = scene.get("revision", 0) + 1
     elif action == "delete":
         _require_manager(seat)
@@ -428,12 +464,87 @@ def apply(room, seat, op, data, emit):
                 if node.get("link") == scene["id"]:
                     node["link"] = None
     elif scene["kind"] == "map":
-        _map_apply(room, seat, scene, action, data, emit)
+        return _map_apply(room, seat, scene, action, data, emit) or {"ok": True}
     elif scene["kind"] == "board":
         _board_apply(room, seat, scene, action, data, emit)
     else:
         raise ValueError("未知场景类型")
     return {"ok": True}
+
+
+def _cell_visibility(scene, seat, eligible):
+    if _manager(seat) or not scene.get("fog", True):
+        return lambda pos: True
+    owned = [t for t in eligible if _own(t, seat)]
+    return lambda pos: _revealed(scene, seat, **tactical.center(scene, pos), tokens=owned)
+
+
+def _acting(room, seat, scene, token, units):
+    game = room.get("game", {})
+    if game.get("mode") != "combat":
+        return _own(token, seat)
+    if scene["id"] != _state(room)["active"]:
+        return False
+    if reaction := game.get("reaction"):
+        return reaction["seat"] == _seat_id(seat) and _own(token, seat)
+    current = units.get(game.get("current"))
+    if not current or game.get("ended") or not current.get("active", True):
+        return False
+    if (current.get("controller") or current.get("seat")) != _seat_id(seat):
+        return False
+    if token.get("initiative"):
+        return token["initiative"] == current["id"]
+    return _own(token, seat) and current.get("seat") == token["seat"]
+
+
+def prepare_effect(room, seat, spec, combat_admin):
+    """Validate the optional visual cue before rolling, without resolving any rules."""
+    tactical.fields(spec, {"scene", "actor", "to", "mode", "radius", "target"}, "战棋演出")
+    scene = _scene(room, spec.get("scene"))
+    if scene["id"] != _state(room)["active"] or "tactical" not in scene or not _visible(scene, seat):
+        raise PermissionError("当前战棋地图不可用")
+    units = _units(room)
+    eligible = [t for t in scene["tokens"] if _token_visible(t, seat, units)]
+    visible = _cell_visibility(scene, seat, eligible)
+    tokens = [t for t in eligible if _own(t, seat) or visible(tactical.point(scene, t))]
+    actor = _item(tokens, spec.get("actor"))
+    if not combat_admin and (seat.get("role") != "pl" or not _acting(room, seat, scene, actor, units)):
+        raise PermissionError("当前不能操作该棋子")
+    mode = _enum(spec.get("mode"), ("melee", "ranged", "area", "heal", "buff"))
+    pos = tactical.parse(spec.get("to"))
+    if not visible(pos) or tactical.kind(scene["tactical"], pos) == "void":
+        raise ValueError("目标格不可用")
+    effect = {"actor": actor["id"], "from": actor["at"], "mode": mode, "to": tactical.label(pos)}
+    if mode == "area":
+        radius = spec.get("radius", 1)
+        if type(radius) is not int or not 1 <= radius <= 4 or "target" in spec:
+            raise ValueError("范围演出需要 1 至 4 格半径，不指定单个目标")
+        effect["radius"] = radius
+    else:
+        target = _item(tokens, spec.get("target"))
+        if "radius" in spec or pos not in tactical.squares(tactical.point(scene, target), target["size"]):
+            raise ValueError("请重新确认棋子所在格")
+        effect["target"] = target["id"]
+    return scene, effect
+
+
+def _battle_path(room, seat, scene, token, units, dest):
+    if not _manager(seat) and not _acting(room, seat, scene, token, units):
+        raise PermissionError("请在当前战棋地图上移动本回合的棋子")
+    eligible = [t for t in scene["tokens"] if _token_visible(t, seat, units)]
+    visible = _cell_visibility(scene, seat, eligible)
+    blockers = set()
+    for other in eligible:
+        pos = tactical.point(scene, other)
+        if other is not token and (_own(other, seat) or visible(pos)):
+            blockers.update(tactical.squares(pos, other["size"]))
+    return tactical.route(scene, token, dest, visible, blockers)
+
+
+def _turn_stamp(room, token):
+    g = room.get("game", {})
+    return [room.get("scheduler", {}).get("turn"), g.get("mode"), g.get("round"),
+            g.get("current"), token["initiative"], token["size"]]
 
 
 def _map_apply(room, seat, scene, action, data, emit):
@@ -510,7 +621,7 @@ def _map_apply(room, seat, scene, action, data, emit):
         }
         if "seat" in data:
             owner = data["seat"]
-            if owner is not None and owner not in room.get("seats", {}):
+            if owner is not None and (not isinstance(owner, str) or owner not in room.get("seats", {})):
                 raise ValueError("席位不存在")
         else:
             owner = token.get("seat") if token else None
@@ -519,7 +630,7 @@ def _map_apply(room, seat, scene, action, data, emit):
         values["seat"] = owner
         initiative = data.get("initiative", token.get("initiative") if token else None)
         if initiative is not None and (
-            initiative not in units or not _unit_visible(units[initiative], seat)
+            not isinstance(initiative, str) or initiative not in units or not _unit_visible(units[initiative], seat)
         ):
             raise ValueError("先攻单位无效")
         values["initiative"] = initiative
@@ -532,6 +643,8 @@ def _map_apply(room, seat, scene, action, data, emit):
             raise ValueError("先攻单位必须对其控制席位可见")
         if owner and not _visible(values, room["seats"][owner]):
             raise ValueError("棋子必须对其控制席位可见")
+        if "tactical" in scene:
+            tactical.place(scene, data, token, values)
         if token:
             sight_changed = any(
                 token.get(k) != values.get(k)
@@ -555,13 +668,24 @@ def _map_apply(room, seat, scene, action, data, emit):
             not _manager(seat) and (seat.get("role") != "pl" or not _own(token, seat))
         ):
             raise PermissionError("不能移动该棋子")
-        x, y = _number(data.get("x")), _number(data.get("y"))
-        path = _path(data.get("path", [{"x": x, "y": y}]))
-        if path[-1] != {"x": x, "y": y}:
-            raise ValueError("路径终点不一致")
-        if not _manager(seat) and room.get("settings", {}).get(
-            "map_move_approval", False
-        ):
+        battle = "tactical" in scene
+        if battle:
+            if "to" in data:
+                if any(key in data for key in ("x", "y", "path")):
+                    raise ValueError("使用 to 指定格号时请省略 x、y 和 path")
+                dest = tactical.parse(data["to"])
+            else:
+                # Classic sends continuous coordinates and a straight line. Recompute every step.
+                dest = tactical.point(scene, {k: _number(data.get(k)) for k in ("x", "y")})
+            path, cost = _battle_path(room, seat, scene, token, units, dest)
+            x, y = path[-1]["x"], path[-1]["y"]
+        else:
+            x, y = _number(data.get("x")), _number(data.get("y"))
+            path = _path(data.get("path", [{"x": x, "y": y}]))
+            if path[-1] != {"x": x, "y": y}:
+                raise ValueError("路径终点不一致")
+        pending = not _manager(seat) and room.get("settings", {}).get("map_move_approval", False)
+        if pending:
             _cap(scene["proposals"])
             scene["proposals"].append(
                 {
@@ -570,6 +694,8 @@ def _map_apply(room, seat, scene, action, data, emit):
                     "token": token["id"],
                     "path": path,
                     "origin": {"x": token["x"], "y": token["y"]},
+                    **({"_turn": _turn_stamp(room, token), "cost": cost,
+                        "to": tactical.label(dest)} if battle else {}),
                 }
             )
             managers = [
@@ -581,8 +707,12 @@ def _map_apply(room, seat, scene, action, data, emit):
             moved = (token["x"], token["y"]) != (x, y)
             explored_changed = _explore_path(scene, token, path)
             token.update(x=x, y=y)
+            if battle:
+                token["at"] = tactical.label(dest)
             if explored_changed or (moved and token.get("sight", 0) > 0):
                 scene["revision"] = scene.get("revision", 0) + 1
+        if battle:
+            return {"ok": True, "to": tactical.label(dest), "cost": cost, "pending": pending}
     elif action == "approve":
         _require_manager(seat)
         proposal = _item(scene["proposals"], data.get("id"))
@@ -606,6 +736,14 @@ def _map_apply(room, seat, scene, action, data, emit):
             ):
                 raise ValueError("移动申请已失效")
             dest = proposal["path"][-1]
+            if "tactical" in scene:
+                if proposal.get("_turn") != _turn_stamp(room, token):
+                    raise ValueError("回合或棋子已变化，移动申请已失效")
+                pos = tactical.point(scene, dest)
+                path, cost = _battle_path(room, requester, scene, token, units, pos)
+                if path != proposal["path"] or cost != proposal["cost"]:
+                    raise ValueError("路径已变化，移动申请已失效")
+                token["at"] = tactical.label(pos)
             moved = (token["x"], token["y"]) != (dest["x"], dest["y"])
             explored_changed = _explore_path(scene, token, proposal["path"])
             token.update(dest)
@@ -778,7 +916,7 @@ def _board_apply(room, seat, scene, action, data, emit):
         raise ValueError("未知白板命令")
 
 
-def project(room, seat):
+def project(room, seat, *, visible_rolls=()):
     state = _state(room)
     game = room.get("game", {})
     units = _units(room)
@@ -812,6 +950,12 @@ def project(room, seat):
                 if _own(t, seat) or _revealed(scene, seat, t["x"], t["y"], eligible)
             ]
             base["tokens"] = copy.deepcopy(tokens)
+            if "tactical" in scene:
+                visible = _cell_visibility(scene, seat, eligible)
+                base["tactical"] = tactical.project(scene, visible)
+                base["effects"] = []
+                if scene.get("effects") and output["active"] == scene["id"]:
+                    base["effects"] = tactical.visible_effects(scene, tokens, visible, visible_rolls)
             base["marks"] = [
                 copy.deepcopy(m)
                 for m in scene["marks"]
@@ -821,7 +965,7 @@ def project(room, seat):
             ]
             eligible_ids = {t["id"] for t in eligible}
             base["proposals"] = [
-                copy.deepcopy(p)
+                copy.deepcopy({k: v for k, v in p.items() if k != "_turn"})
                 for p in scene["proposals"]
                 if p["token"] in eligible_ids
                 and (_manager(seat) or p["seat"] == _seat_id(seat))
@@ -946,6 +1090,8 @@ def image(room, seat, scene_id):
     im.thumbnail((1200, 1200))
     w, h = im.size
     draw = ImageDraw.Draw(im)
+    if "tactical" in scene:
+        tactical.paint(draw, scene, _cell_visibility(scene, seat, owned))
     for stroke in scene.get("strokes", []):
         draw.line(
             [(p["x"] / 1000 * w, p["y"] / 1000 * h) for p in stroke],

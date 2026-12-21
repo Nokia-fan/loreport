@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "幕间 scene.tactical v1 的 data",
+  "description": "另由服务端检查行宽一致、图例引用、席位及先攻权限、占格和碰撞。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "name", "rows"],
+  "properties": {
+    "version": {"const": 1},
+    "name": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "\\S"},
+    "theme": {"enum": ["harbor", "wild", "keep"], "default": "harbor"},
+    "activate": {"type": "boolean", "description": "省略时仅在没有当前场景的情况下激活。"},
+    "visibility": {"$ref": "#/$defs/visibility"},
+    "fog": {"type": "boolean", "default": true},
+    "diagonal": {"type": "boolean", "default": true},
+    "scale": {"type": "number", "minimum": 0.001, "maximum": 100000, "default": 1},
+    "unit": {"type": "string", "minLength": 1, "maxLength": 12, "pattern": "\\S", "default": "m"},
+    "rows": {
+      "type": "array", "minItems": 2, "maxItems": 24,
+      "items": {"type": "string", "minLength": 2, "maxLength": 24, "pattern": "^[.#+~!A-Z-]+$"}
+    },
+    "legend": {
+      "type": "object", "maxProperties": 8,
+      "propertyNames": {"pattern": "^[A-Z]$"},
+      "additionalProperties": {
+        "type": "object", "required": ["kind", "name"], "additionalProperties": false,
+        "properties": {
+          "kind": {"enum": ["floor", "wall", "cover", "difficult", "hazard", "void"]},
+          "name": {"type": "string", "minLength": 1, "maxLength": 32, "pattern": "\\S"}
+        }
+      }
+    },
+    "tokens": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/token"}}
+  },
+  "$defs": {
+    "visibility": {
+      "oneOf": [
+        {"const": "all"},
+        {"type": "array", "items": {"type": "string", "minLength": 1}}
+      ],
+      "default": "all"
+    },
+    "token": {
+      "type": "object", "additionalProperties": false, "required": ["at"],
+      "anyOf": [
+        {"required": ["name"]},
+        {"required": ["initiative"], "properties": {"initiative": {"type": "string", "minLength": 1}}}
+      ],
+      "properties": {
+        "at": {"type": "string", "pattern": "^[A-Xa-x]([1-9]|1[0-9]|2[0-4])$"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 80, "pattern": "\\S"},
+        "initiative": {"type": ["string", "null"]},
+        "seat": {"type": ["string", "null"]},
+        "size": {"type": "integer", "minimum": 1, "maximum": 4, "default": 1},
+        "art": {"enum": ["pin", "warden", "knight", "detective", "beast", "archer", "mage", "cleric"], "default": "pin"},
+        "side": {"enum": ["party", "hostile", "neutral"], "default": "neutral"},
+        "visibility": {"$ref": "#/$defs/visibility"},
+        "hp": {"type": "number", "minimum": -100000, "maximum": 100000, "default": 0},
+        "max_hp": {"type": "number", "minimum": 0, "maximum": 100000, "default": 0},
+        "status": {"type": "string", "maxLength": 100},
+        "sight": {"type": "number", "minimum": 0, "maximum": 1000, "default": 0}
+      }
+    }
+  }
+}

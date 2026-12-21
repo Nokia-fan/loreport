@@ -24,7 +24,7 @@ GROUPS = {
              "unit_remove order next focus end_turn reaction proxy spawn_template card_create "
              "card_rename card_delete card_visibility st card_sync card_import change request request_cancel "
              "review share import settle"),
-    "scene": "create activate settings delete fog fog_reset token move approve draw undo_draw mark ping remove node edge",
+    "scene": "create tactical activate settings delete fog fog_reset token move approve draw undo_draw mark ping remove node edge",
 }
 OPS = {f"{category}.{op}" for category, names in GROUPS.items() for op in names.split()}
 SENSITIVE = {"room.archive", "room.leave", "invite.rotate", "module.delete", "npc.delete", "timeline.edit",

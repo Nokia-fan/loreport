@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "name": "暮钟堡 · 守夜厅",
+  "theme": "keep",
+  "activate": true,
+  "fog": false,
+  "scale": 1.5,
+  "unit": "m",
+  "legend": {
+    "D": {"kind": "wall", "name": "上锁的侧门"},
+    "F": {"kind": "hazard", "name": "灼热符文"}
+  },
+  "rows": [
+    ".......",
+    ".#...#.",
+    "...F...",
+    "##...##",
+    "..+.+..",
+    "##.D.##",
+    ".......",
+    ".#...#.",
+    "......."
+  ],
+  "tokens": [
+    {"at": "C8", "name": "巡灯人", "art": "warden", "side": "party"},
+    {"at": "E8", "name": "星术师", "art": "mage", "side": "party"},
+    {"at": "D2", "name": "守夜骑士", "art": "knight", "side": "hostile"}
+  ]
+}

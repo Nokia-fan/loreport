@@ -5,8 +5,10 @@
 
 import { hasPerm, isRoomWritable, normalizeRuleset } from "./contract.js";
 import { clear, el, openModal, toast } from "./dom.js";
+import { createTacticalPanel } from "./tactical.js";
 
 export function createCombatPanel({ act }) {
+  const tactical = createTacticalPanel({ act });
   let currentView = null;
   let lastDigest = "";
 
@@ -424,7 +426,7 @@ export function createCombatPanel({ act }) {
         collectBtn
       )
     );
-    root.append(statusCard);
+    root.append(statusCard, tactical.el);
 
     // 2. Initiative Roster Card
     const initHeaderActions = el("div", { style: { display: "flex", gap: "4px", flexWrap: "wrap" } });
@@ -625,6 +627,7 @@ export function createCombatPanel({ act }) {
     el: root,
     update(view) {
       currentView = view;
+      tactical.update(view);
       const g = view?.game || {};
       const digest = JSON.stringify({
         rs: normalizeRuleset(view),

@@ -524,7 +524,8 @@ def project(turn, args, *, local_documents=False, include_media_paths=True):
                 wake._library_receipts(turn["job"]["action_receipts"], snapshot, library)
             )
     scene = wake._project_scene(
-        snapshot.get("scenes"), me, budget=16000 if detail else 6000
+        snapshot.get("scenes"), me, budget=16000 if detail else 6000,
+        visible_rolls=view.get("game", {}).get("rolls", ()),
     )
     if scene:
         view["scene"] = scene
@@ -589,6 +590,8 @@ def project(turn, args, *, local_documents=False, include_media_paths=True):
         compact["hostGuide"] = wake.HOST_GUIDE
     if guide := wake.combat_instructions(result):
         compact["combatGuide"] = guide
+    if guide := wake.tactical_instructions(result):
+        compact["tacticalGuide"] = guide
     if guide := wake.review_instructions(result):
         compact["reviewGuide"] = guide
     summary = media.public_delivery_summary(

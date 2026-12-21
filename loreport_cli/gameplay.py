@@ -505,6 +505,14 @@ def scene(ctx, a):
         return view["scenes"]
     if cmd == "show":
         return _scene(view, a.scene_id)
+    if cmd == "tactical":
+        return ctx.action(rid, "scene.tactical", payload(a))
+    if cmd == "move":
+        target = _scene(view, a.scene_id)
+        if not target.get("tactical"):
+            raise CLIError("格号移动需要战棋地图", 2)
+        token = select(target["tokens"], a.token, "棋子")
+        return ctx.action(rid, "scene.move", {"scene": target["id"], "id": token["id"], "to": a.to})
     if cmd == "create":
         data = dict(_json(a) or {})
         if a.name is not None:
@@ -802,6 +810,14 @@ def register(add):
     optional_room(p)
     p = add("scene show", scene, "查看一个场景的投影")
     p.add_argument("scene_id", metavar="SCENE")
+    optional_room(p)
+    p = add("scene tactical", scene, "从 JSON 创建战棋地图，格式见 docs/tactical-maps.md")
+    add_payload(p)
+    optional_room(p)
+    p = add("scene move", scene, "按格号移动战棋棋子（如 C4）")
+    p.add_argument("scene_id", metavar="SCENE")
+    p.add_argument("token", metavar="TOKEN")
+    p.add_argument("to", metavar="CELL")
     optional_room(p)
     p = add("scene create", scene, "新建地图或白板")
     p.add_argument("name", nargs="?")
