@@ -27,6 +27,24 @@ def api(page, base, path, body=None):
     return res.json()
 
 
+def on_field(page, at, unit=False):
+    return page.locator((".tac-unit" if unit else ".tac-tile") + f'[data-cell="{at}"]')
+
+
+def mode(page, name):
+    page.locator(f'[data-mode="{name}"]').click()
+
+
+def command(page, expected, trigger=None):
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/action")) as future:
+        (trigger or page.get_by_test_id("tactical-confirm")).click()
+    res = future.value
+    assert res.ok, (res.status, res.text()[:160])
+    sent = res.request.post_data_json
+    assert sent["id"] and sent["op"] == expected
+    return sent["data"], res.json()
+
+
 def exercise(browser, base, system, template, out):
     errors = []
     kp = browser.new_page(viewport={"width": 1440, "height": 900})
@@ -50,21 +68,6 @@ def exercise(browser, base, system, template, out):
             expect(page.locator(".tac-fx")).to_have_count(0)
             page.wait_for_timeout(350)
             page.screenshot(path=out / f"{system}-{kind}.png")
-
-    def on_field(page, at, unit=False):
-        return page.locator((".tac-unit" if unit else ".tac-tile") + f'[data-cell="{at}"]')
-
-    def mode(page, name):
-        page.locator(f'[data-mode="{name}"]').click()
-
-    def command(page, expected, trigger=None):
-        with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/action")) as future:
-            (trigger or page.get_by_test_id("tactical-confirm")).click()
-        res = future.value
-        assert res.ok, (res.status, res.text()[:160])
-        sent = res.request.post_data_json
-        assert sent["id"] and sent["op"] == expected
-        return sent["data"], res.json()
 
     api(pl, base, "join", {"invite": view()["invite"]})
     owner = view(pl)["me"]["id"]
@@ -209,6 +212,111 @@ def exercise(browser, base, system, template, out):
     print("PASS", system, template, flush=True)
 
 
+def exercise_control(browser, base):
+    errors = []
+    pages = [browser.new_page(viewport={"width": 1440, "height": 900}) for _ in range(3)]
+    kp, owner, proxy = pages
+    for page, name in zip(pages, ("主持战棋", "玩家甲", "代理乙")):
+        page.set_default_timeout(6500)
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        api(page, base, "register", {"name": name, "password": token_hex(16)})
+    rid = api(kp, base, "rooms", {"name": "代理战斗", "ruleset": "dnd"})["id"]
+    path = "rooms/" + rid
+
+    def view(page=kp):
+        return api(page, base, path)
+
+    def act(op, **data):
+        return api(kp, base, path + "/action", {"id": uuid4().hex, "op": op, "data": data})
+
+    for player in (owner, proxy):
+        api(player, base, "join", {"invite": view()["invite"]})
+    seat = view(owner)["me"]["id"]
+    act("game.unit", id="hero", name="弓手", score=20, seat=seat, controller=view(proxy)["me"]["id"])
+    act("game.unit", id="beast", name="怪物", score=10)
+    act("room.settings", map_move_approval=True)
+    sid = act("scene.tactical", version=1, name="哨站", theme="harbor", fog=False,
+              rows=["......"] * 6, tokens=[
+                  {"at": "B2", "initiative": "hero", "side": "party", "art": "archer"},
+                  {"at": "B5", "name": "随从", "seat": seat, "side": "party", "art": "mage"},
+                  {"at": "E2", "initiative": "beast", "side": "hostile", "art": "beast"},
+              ])["id"]
+    tokens = {t["at"]: t["id"] for t in view()["scenes"]["items"][0]["tokens"]}
+    act("game.mode", mode="combat")
+    act("game.next")
+    for page in pages:
+        page.goto(base + "v3/#room/" + rid)
+        choose_tool(page, "战斗")
+        page.get_by_test_id("tactical-open").click()
+        expect(page.locator(".tac-unit.is-current")).to_have_attribute("data-cell", "B2")
+
+    def move(page, source, dest):
+        mode(page, "inspect")
+        on_field(page, source, True).click()
+        mode(page, "move")
+        on_field(page, dest).click()
+        return page.get_by_test_id("tactical-confirm")
+
+    expect(move(owner, "B2", "B3")).to_be_disabled()
+    expect(move(proxy, "B2", "B3")).to_be_enabled()
+    sent, receipt = command(proxy, "scene.move")
+    assert sent["id"] == tokens["B2"] and receipt["pending"]
+    for page in pages:
+        expect(on_field(page, "B2", True)).to_be_visible()
+    command(kp, "scene.approve", kp.locator(".tac-queue").get_by_text("批准"))
+    for page in pages:
+        expect(page.locator(".tac-unit.is-current")).to_have_attribute("data-cell", "B3")
+    act("game.unit", id="hero", controller=None)
+    expect(move(owner, "B3", "C3")).to_be_enabled()
+    expect(move(owner, "B5", "C5")).to_be_disabled()
+    expect(move(proxy, "B3", "C3")).to_be_disabled()
+
+    for page in pages:
+        mode(page, "inspect")
+        on_field(page, "E2", True).click()
+        expect(page.locator(".tac-bio")).to_contain_text("怪物")
+        if page != kp:
+            expect(page.get_by_test_id("tactical-retire")).to_have_count(0)
+
+    posts = []
+    dialogs = []
+
+    def record(request):
+        if request.method == "POST" and request.url.endswith("/action"):
+            posts.append(request.post_data_json)
+
+    def decide(dialog):
+        dialogs.append(dialog.type)
+        if len(dialogs) == 1:
+            dialog.dismiss()
+        else:
+            dialog.accept()
+
+    kp.on("request", record)
+    kp.on("dialog", decide)
+    retire = kp.get_by_test_id("tactical-retire")
+    retire.click()
+    expect(on_field(kp, "E2", True)).to_be_visible()
+    assert [u["id"] for u in view()["game"]["initiative"]] == ["hero", "beast"]
+    assert dialogs == ["confirm"] and not posts
+    sent, _ = command(kp, "game.unit_remove", retire)
+    assert sent == {"id": "beast", "scene": sid, "token": tokens["E2"]}
+    for page in pages:
+        expect(on_field(page, "E2", True)).to_have_count(0)
+        expect(page.locator(".tac-unit.is-current")).to_have_attribute("data-cell", "B3")
+        state = view(page)
+        game = state["game"]
+        assert [u["id"] for u in game["initiative"]] == ["hero"]
+        assert game["current"] == "hero" and game["round"] == 1 and not game["ended"]
+        assert {t["at"]: t["id"] for t in state["scenes"]["items"][0]["tokens"]} == {
+            "B3": tokens["B2"], "B5": tokens["B5"]}
+    assert dialogs == ["confirm", "confirm"] and len(posts) == 1
+    for page in pages:
+        page.close()
+    assert not errors, errors
+    print("PASS tactical control and retirement", flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", type=Path, help="Optional screenshot directory")
@@ -221,5 +329,6 @@ if __name__ == "__main__":
         try:
             for pair in [("dnd", "harbor"), ("coc", "marsh"), ("custom", "keep")]:
                 exercise(chromium, address, *pair, args.out)
+            exercise_control(chromium, address)
         finally:
             chromium.close()

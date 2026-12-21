@@ -717,6 +717,54 @@ class LiveBridgeTests(unittest.TestCase):
         roll, = view["game"]["rolls"]
         self.assertEqual(scene["effects"][0]["roll"], roll["id"])
 
+    def test_tactical_failure_reaches_the_model_and_cannot_publish_false_success(self):
+        self.human("seat.update", {"seat": self.seat, "role": "kp"})
+        self.wake()
+        adapter = HTTPAdapter("http://127.0.0.1:8099/unused", "fake")
+        invalid = {"op": "scene.tactical", "data": {
+            "version": 1, "name": "临时试验", "rows": ["..", ".."],
+            "tokens": [{"name": "守卫", "at": "A1", "hidden": True}],
+        }}
+        wrong = {"op": "scene.create", "data": {"kind": "map", "rows": ["..", ".."], "name": "地图"}}
+        for step in range(3):
+            answer = {"text": "战场已经创建", "intents": [wrong if step == 0 else invalid],
+                      "continue": step < 2}
+            with patch.object(HTTPAdapter, "respond", autospec=True, return_value=answer) as respond:
+                process_once(self.server, self.memory, adapter, self.owner["id"], self.policy)
+            if step:
+                receipt, = respond.call_args.args[1]["action_receipts"]
+                self.assertFalse(receipt["ok"])
+                self.assertIn("scene.tactical", receipt["error"])
+                if step == 2:
+                    self.assertIn("hidden", receipt["error"])
+        final = self.server.state()["view"]
+        self.assertFalse(final["scenes"]["items"])
+        messages = [e["text"] for e in final["events"] if e.get("seat") == self.seat]
+        self.assertEqual(len(messages), 1)
+        self.assertIn("未通过校验", messages[0])
+        self.assertNotIn("战场已经创建", messages[0])
+
+    def test_invalid_tactical_create_and_missing_retirement_bindings_do_not_claim_success(self):
+        self.human("seat.update", {"seat": self.seat, "role": "kp"})
+        self.human("game.unit", {"id": "guard", "name": "守卫"})
+        self.human("scene.tactical", {
+            "name": "桥头", "version": 1, "rows": ["..", ".."],
+            "tokens": [{"at": "A1", "initiative": "guard"}],
+        })
+        adapter = HTTPAdapter("http://127.0.0.1:8099/unused", "fake")
+        for intent in ({"op": "game.unit_remove", "data": {"id": "guard"}},
+                       {"op": "scene.tactical"}):
+            self.wake()
+            with patch.object(HTTPAdapter, "respond", autospec=True, return_value={
+                "text": "操作已经完成", "intents": [intent],
+            }):
+                process_once(self.server, self.memory, adapter, self.owner["id"], self.policy)
+            view = self.server.state()["view"]
+            self.assertEqual(len(view["game"]["initiative"]), 1)
+            self.assertEqual(len(view["scenes"]["items"]), 1)
+            self.assertEqual(len(view["scenes"]["items"][0]["tokens"]), 1)
+            self.assertIn("未通过校验", view["events"][-1]["text"])
+
     def test_loopback_model_closing_intent_archives_after_prose(self):
         closing = "火种归位，调查结束。"
 

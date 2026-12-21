@@ -4305,6 +4305,21 @@ def process_once(
             if job["step"] >= MAX_STEPS - 1:
                 result["text"] = "本轮查阅次数已用完，请重新唤醒我。"
         receipts = deliver_intents(server, job, memory, result, intents)
+        # A proposed creation/retirement may be rejected or await human review.
+        # Never publish the model's pre-action success claim or store it as fact.
+        unconfirmed = [
+            row for intent, row in zip(intents, receipts)
+            if _map_change(intent) and (not row.get("ok") or row.get("result", {}).get("staged"))
+        ]
+        if unconfirmed and not querying:
+            result.pop("memory", None)
+            if not result.get("continue") or job["step"] >= MAX_STEPS - 1:
+                result["continue"] = False
+                result["text"] = (
+                    "有战棋操作未通过校验，请核对当前地图及先攻绑定。"
+                    if any(not row.get("ok") for row in unconfirmed)
+                    else "战棋操作已提交审核，尚未生效。"
+                )
         if any(r.get("op") == "game.next" and not r.get("ok") for r in receipts):
             # The generated text and memory predate the result. Do not announce
             # a rejected advance or retry other successful actions in this batch.
@@ -4464,6 +4479,18 @@ def _review_complete(receipt):
     )
 
 
+def _map_change(intent):
+    if not isinstance(intent, dict):
+        return False
+    op, data = intent.get("op"), intent.get("data")
+    if op in ("scene.tactical", "game.unit_remove"):
+        return True
+    return isinstance(data, dict) and (
+        (op == "scene.create" and ("rows" in data or "tactical" in data or data.get("kind") == "tactical"))
+        or (op == "scene.remove" and data.get("collection") == "tokens")
+    )
+
+
 def deliver_intents(server, job, memory, result, intents):
     from bridge import wake_transports as wake
 
@@ -4489,6 +4516,8 @@ def deliver_intents(server, job, memory, result, intents):
                 "没有此战斗指令。请复用成功骰点，先用 game.unit_batch 提交 units（先攻值字段 score），"
                 "核对成功后用 game.mode 设置 mode=combat，再用 game.next 开始首个回合。"
             )
+        elif op == "scene.create" and _map_change(intent):
+            receipt["error"] = "普通场景不接受战棋布局，请使用 scene.tactical 和 version:1。"
         elif op == "story.query":
             from bridge import story
 
@@ -4557,6 +4586,16 @@ def deliver_intents(server, job, memory, result, intents):
                     raise
                 print("intent rejected by server: " + str(exc), file=sys.stderr)
                 receipt["error"] = str(exc)
+                if exc.status == 400 and _map_change(intent):
+                    # Supply fixed protocol hints only, never relay an arbitrary HTTP body.
+                    if op == "scene.tactical":
+                        receipt["error"] = (
+                            "建图未通过校验。按 tacticalGuide 使用 scene.tactical 和 version:1，"
+                            "核对等宽 rows、scale、unit 和先攻 ID。内置地形不用 legend，"
+                            "自定义图例只用 A-Z。棋子不支持 hidden，绑定隐藏先攻单位来保密。"
+                        )
+                    else:
+                        receipt["error"] = "退场未通过校验。核对当前地图、棋子、先攻及其他地图绑定，勿重复成功的操作。"
                 if op == "game.review":
                     receipt["error"] = exc.review_reason or {
                         400: "审批未通过校验，请核对申请内容和当前角色卡",

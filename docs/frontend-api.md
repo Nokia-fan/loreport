@@ -379,7 +379,7 @@ AI 主持只在有效任务的 `GET /api/bridge/state` 收到有界目录和摘�
 | `game.unit_batch` | `combat`。`{units:[…]}` 含 1–50 个 `game.unit` 参数对象，整批成功才应用。现有表单把 `单位名,先攻值,隐藏` 行拆成对象。 |
 | `game.initiative_auto` | `combat`。`{ids,expression?}`，1–50 个不同的已有单位，默认 `1d20`。原子批量代掷并录入，隐藏单位用暗骰。现有页面传全部展示单位与固定 `1d20`。 |
 | `game.initiative_roll` | `combat`。`{id,roll}`，把可见骰点的总值录入单位并降序排列。暗骰只能录入隐藏单位。 |
-| `game.unit_remove` | `combat`。`{id}`，删除先攻单位；如果它是当前单位，清除 `current` 和 `proxy`。 |
+| `game.unit_remove` | 未关联战棋时用 `combat` 权限提交 `{id}` 移除先攻单位。关联战棋时还需 `map` 权限，传 `{id,scene,token,also?}`。首对 ID 为当前地图和棋子，其余绑定在 `also:[{scene,token}]` 中逐对确认。全部匹配后同一事务清理先攻和棋子。移除当前单位会清除 `current` 和 `proxy`。详见[棋子控制和退场](tactical-maps.md#棋子控制和退场)。 |
 | `game.order` | `combat`。`{ids}` 为全体先攻单位 ID 的完整全排列，含隐藏及退场单位。后续按分数排序的操作会重排。 |
 | `game.next` | `combat`。`{}`，需在战斗中且有可行动单位。前进到下一 `active` 单位，绕回时轮数加 1，正数状态轮数递减，到 0 标 `expired:true` 并通知。清代理、临时响应和结束标记。 |
 | `game.focus` | `combat`。`{id}`，战斗中点名 `active` 单位，清代理、临时响应和结束标记。 |
@@ -510,7 +510,7 @@ await act("game.card_sync", {
 - `scene.tactical` 只使用内置资源，拒绝外链。首个场景默认激活，也可显式指定 `activate`。`scene.settings` 可传 `tiles:{"C3":"."}` 更新地形，网格类型、格长和程序底图固定。`scene.token` 支持 `at,size,side,art`，管理员可调整位置和先攻绑定。
 - `game.roll` 可选 `data.tactical:{scene,actor,mode,to,target?,radius?}`。单体使用 `target` 棋子 ID，范围使用 `radius`。仅当前场景的合法行动者或战斗主持可附带演出。地图 `effects[]` 最多 8 条，含 `roll,actor,from,to,mode,target?,radius?`。只消费可见棋子、位置和已获授权的骰点交集，按 `roll` 去重，不重复结算。
 - `scene.move` 的 `data` 可传 `{scene,id,to:"C3"}`。`to` 与连续坐标及路径互斥。旧客户端在战棋图上给出的坐标按格吸附，服务端统一计算路径和占格。玩家开战后须在当前场景行动。移动返回 `{ok:true,to,cost,pending}`，`pending` 为真时必须等 `scene.approve`。服务端重验回合、路径与占地。
-- `scenes.items[].tactical` 含 `version,theme,rows,legend,diagonal`。迷雾下的未知格返回 `?`，图例只列可见符号。棋子额外含 `at,size,side,art`，申请额外含 `to,cost`。俯视 PNG 与 V3 菱形视图共享坐标和席位权限。战棋不创建第二份先攻表、角色卡或骰点记录。
+- `scenes.items[].tactical` 含 `version,theme,rows,legend,diagonal`。迷雾下的未知格返回 `?`，图例只列可见符号。棋子额外含 `at,size,side,art,canAct`。`canAct` 表示当前玩家可以用此棋子执行战棋行动，主持权限另外核验。代理不继承原玩家视野，已隐藏的棋子不会继续探索。申请额外含 `to,cost`。俯视 PNG 与 V3 菱形视图共享坐标和席位权限。战棋不创建第二份先攻表、角色卡或骰点记录。
 - 普通地图的命令和响应保持不变。完整 [字段结构](tactical-map.schema.json) 与 [示例、错误和重试](tactical-maps.md)。
 
 ### 投影与 PNG

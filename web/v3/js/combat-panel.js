@@ -5,7 +5,7 @@
 
 import { hasPerm, isRoomWritable, normalizeRuleset } from "./contract.js";
 import { clear, el, openModal, toast } from "./dom.js";
-import { createTacticalPanel } from "./tactical.js";
+import { confirmUnitRemoval, createTacticalPanel } from "./tactical.js";
 
 export function createCombatPanel({ act }) {
   const tactical = createTacticalPanel({ act });
@@ -522,7 +522,7 @@ export function createCombatPanel({ act }) {
                 ? el("button", {
                     type: "button",
                     class: "btn-xs btn-ghost",
-                    title: u.active === false ? "重新加入战斗" : "设为退场",
+                    title: u.active === false ? "重新加入战斗" : "暂停该单位的回合，保留棋子和先攻记录",
                     onClick: () => act("game.unit", { id: u.id, active: u.active === false }).catch((e) => toast(e.message, "error")),
                   }, u.active === false ? "加入" : "退场")
                 : null,
@@ -564,8 +564,8 @@ export function createCombatPanel({ act }) {
                     class: "btn-xs btn-danger",
                     title: "移除单位",
                     onClick: () => {
-                      if (!window.confirm(`确定从先攻表移除「${u.name}」吗？`)) return;
-                      act("game.unit_remove", { id: u.id }).catch((e) => toast(e.message, "error"));
+                      const data = confirmUnitRemoval(currentView, u);
+                      if (data) act("game.unit_remove", data).catch((e) => toast(e.message, "error"));
                     },
                   }, "✕")
                 : null

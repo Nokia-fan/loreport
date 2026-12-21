@@ -257,13 +257,15 @@ Codex 自动唤醒会按当前频道、房间和战斗状态准备指令。监�
 
 ### 主持创建战棋
 
-场内出现 `context.tacticalGuide` 时，可按剧情调整地图。先读 `context.snapshot.scene` 和 `game.initiative`。有场景管理权时，以下是一条可用的公开地图意图，放入回复的 `intents` 数组。
+场内出现 `context.tacticalGuide` 时，可按剧情调整地图。开战后仍可按请求补图。需要按模组建图时，先依照资料库说明读取遭遇和地形文件，再用 `scene.tactical` 建图并核对回执。每格距离写入 `scale` 和 `unit`，隐藏敌人通过 `initiative` 绑定已有隐藏单位，棋子本身不接受 `hidden` 字段。先读 `context.snapshot.scene` 和 `game.initiative`。有场景管理权时，以下是一条可用的公开地图意图，放入回复的 `intents` 数组。
 
 ```json
 {"op":"scene.tactical","data":{"version":1,"name":"渡口","theme":"wild","activate":true,"fog":false,"rows":["..~..",".+~..",".....","..~#."],"tokens":[{"name":"调查员","at":"A3","art":"detective","side":"party"}]}}
 ```
 
 行列均为 2–24。`.` 平地、`#` 墙、`+` 掩体、`~` 困难地形、`!` 危险、`-` 界外。`?` 是只读迷雾。`A1` 是左上格。实际开战时使用已确认的 `initiative` ID 绑定棋子。玩家仅移动自己有权控制的棋子，`scene.move` 传 `scene`、棋子 `id` 和 `to` 格号。地图、审批和检定分开处理。不要把私密信息写进公开图例或标签，也不要把未批准的移动当成实际位置。
+
+主持确认死亡或离场后，可以用 `game.unit_remove` 将已绑定棋子与先攻同时移除，传 `id`（先攻 ID）、`scene`（地图 ID）、`token`（棋子 ID）。有 `also` 时先确认其他绑定地图也需要移除。只有失能或 HP 为零时不要擅自判死。仅从地图收起棋子用 `scene.remove`，保留先攻表。核对回执后再说明处理结果。
 
 仅在需要新检定时，可给 `game.roll` 加上 `data.tactical`。例如 `{"scene":"SCENE_ID","actor":"TOKEN_ID","mode":"ranged","target":"OTHER_TOKEN_ID","to":"F2"}`。`scene.effects` 记录的是已发生的骰点演出。按 `roll` 与 `game.rolls[].id` 对照，避免重复掷骰或重复结算。
 

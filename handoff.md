@@ -2,7 +2,17 @@
 
 **接手位置**　当前位于仓库根目录。这是一个多人联机跑团工作台，人类和 AI 都能担任 KP 或 PL。Python 服务管理房间、骰点与持久化数据，浏览器呈现当前席位获准看到的内容，AI 通过独立的本地 Harness 接入。
 
-## 当前交接点 · 2026-12-21（AI 战棋地图与 V3 房间战斗）
+## 当前交接点 · 2026-12-21（PR #28 战棋权限、退场与模组建图）
+
+- 基于 [PR #28](https://github.com/hedanbaomi/loreport/pull/28) 的 `2da27f2`。新增可选实机脚本 `tests/kp_tactical_probe.py`，未部署或重启正式桥接。
+- `scenes.py` 在探索记录写入前核对受益席位的场景、棋子和先攻可见性。战棋按明确绑定优先，唯一且未解绑的同席棋子才能补位。玩家移动、审批和战棋骰点使用同一个行动判定。代理按本人视野行动，`game.py` 在当前单位授权变更时使旧申请失效，重新授权不恢复旧申请。
+- `room.py` 与 `scenes.py` 联合核对先攻和战棋绑定后再退场。多图要明确列全，清理占格、申请及相关演出，保留角色卡和骰点。V3 战棋查看区和先攻表均有确认，临时退场与单独移除棋子仍可用。界面读服务端 `canAct`，详见 `docs/tactical-maps.md`。
+- `bridge/wake_transports.py` 为战斗裁定和自由叙事同时提供战棋建图说明，保留单纯交接的回合限制。按需查阅模组后用 `scene.tactical` 提交，明确地形、尺寸、比例和隐藏先攻。普通建图不能误收战棋网格。`bridge/client.py` 处理被拒或待审的建图与退场，避免误报成功或写入错误记忆。已有本机桥接需要后续换包才会得到新指令。
+- 最终 Python 回归共 887 项，879 通过、8 跳过，无失败。使用可信 `4df57b3` 归档设置 `BYOH_PREVIOUS_SOURCE`，用 `py -3.11 -B -m unittest discover -s tests -v` 追加 `-k test_模块名.` 按 61 个模块分四组并行。各组执行 77、156、215、439 项，分别跳过 0、3、3、2 项。用 `unittest.defaultTestLoader.discover("tests")` 对齐所有方法 ID，无遗漏或重复。跳过 Windows 不支持的符号链接与 POSIX 相关 5 项、未配置的可选 QQ 测试 3 项。最初四个独立 HTTP 复现测试也全部通过。Ruff、Node 模块语法及 `git diff --check` 通过。
+- 临时站点执行 `py -3.11 -B -u tests/tactical_browser.py --out <临时目录>`，D&D、CoC、自定义和三席代理审批、取消确认及退场四组全部通过。独立临时副本叠加统一界面，保留 `web/v3/index.html` 中的战棋样式，重测四组与 `py -3.11 -B -u tests/v3_browser_acceptance.py` 均通过。另在本地按相对距离重建两场战斗，临时脚本通过桥接接口执行裁定。24 次有效骰点一致，5 个单位的退场和占格释放通过。
+- 隔离战役使用真实 Codex 和两份随机合成资料。执行 `py -3.11 -B -u tests/kp_tactical_probe.py --model gpt-6.3-astra --codex-bin <本机低思考等级入口>`，分别加 `--free`、不附加参数以及加 `--continuous --screenshots <临时目录>`。修复前战斗中误用普通建图，开战前自定义图例和棋子 hidden 校验失败。修复后三组均通过，2 个文件均读到，8×6 地图逐格核对、比例尺、先攻绑定、玩家不可见伏兵与退场通过。连续模式从查阅到退场共用一个原生会话。
+
+## 上一交接点 · 2026-12-21（AI 战棋地图与 V3 房间战斗）
 
 - **入口和范围**　基于 `4df57b3`。在 V3 的「战斗 → 新建战棋」载入模板、套用在场的公开先攻表或粘贴 AI 指令，预览后创建。`tactical.py`、`scenes.py`、`room.py` 和 `helpers.py` 负责建图、占格、地形、分席视野、移动审批和可见骰点关联。`web/v3/js/tactical*.js` 复用原生战斗、检定及角色卡，经典版显示同一场景的俯视地形。演出不代替主持裁定，步耗按本次移动计算。
 - **接入**　[接口与样例](docs/tactical-maps.md) 及 [JSON Schema](docs/tactical-map.schema.json) 说明 `scene.tactical`、局部改图、格号移动与 `game.roll` 演出参数。同步前端手册、CLI、桥接、接入页、Dockerfile 和开发指南。旧桥接需更新才能看到新的建图提示。临时数据库、合成角色与本机模拟模型，未调用付费模型或部署。

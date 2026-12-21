@@ -1096,11 +1096,17 @@ class Commands:
                         scheduler.on_public_roll(room, host_id, event)
                 return event
 
+            retirement = []
+            if op == "game.unit_remove":
+                game._require_gm(s, "combat")
+                retirement = scenes.prepare_retirement(room, s, d)
             cue = None
             if op == "game.roll" and "tactical" in d:
                 cue = scenes.prepare_effect(room, s, d["tactical"], can(s, "combat"))
             res = game.apply(room, s, op, payload, emit_roll if combat_roll else self.emit)
             g = room.get("game", {})
+            for board, token in retirement:
+                scenes.remove_token(board, token)
             if cue:
                 scene, effect = cue
                 effect["roll"] = g["rolls"][-1]["id"]

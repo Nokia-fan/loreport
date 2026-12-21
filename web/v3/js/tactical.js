@@ -14,6 +14,26 @@ const activeMap = view => view.scenes?.items?.find(s => s.id === view.scenes.act
 const box = (cls, ...children) => el("div", { class: "tac-" + cls }, children);
 const chip = text => el("span", { class: "tac-tag" }, text);
 
+// Recheck the binding on the server with all three IDs, even if the map
+// changes while the confirmation is open. No character sheet is deleted.
+export function confirmUnitRemoval(view, unit, token = null) {
+  const scene = activeMap(view);
+  const linked = hasPerm(view, "map") &&
+    (token || scene?.tokens.find(t => t.initiative === unit.id));
+  if (!linked) {
+    return window.confirm(`确定从先攻表移除「${unit.name}」吗？`) ? { id: unit.id } : null;
+  }
+  const others = view.scenes.items.filter(s => s.tactical && s.id !== scene.id)
+    .flatMap(s => s.tokens.filter(t => t.initiative === unit.id).map(t => ({ scene: s.id, token: t.id, name: s.name })));
+  const message = `将「${linked.name}」移出当前地图，并从先攻表移除「${unit.name}」？角色卡会保留。` +
+    (others.length ? `
+还会移除以下 ${others.length} 张地图中绑定同一先攻单位的棋子：${others.map(o => o.name).join("、")}` : "");
+  if (!window.confirm(message)) return null;
+  const data = { id: unit.id, scene: scene.id, token: linked.id };
+  if (others.length) data.also = others.map(({ scene, token }) => ({ scene, token }));
+  return data;
+}
+
 export function createTacticalPanel({ act }) {
   const root = el("div", { class: "tool-card", hidden: true });
   let dialog, current, digest;
@@ -74,7 +94,8 @@ function mountBattle(modal, act, id) {
   const confirm = button("", perform, { class: "tac-confirm", "data-testid": "tactical-confirm" });
   const record = box("record");
   const queue = box("queue");
-  const panel = box("panel", profile, modes, hint, options, confirm, result, record, queue);
+  const removal = box("removal");
+  const panel = box("panel", profile, modes, hint, options, confirm, result, record, queue, removal);
   main.append(panel);
   body.append(roster, main);
   let view, scene, game, system, grid, actor, target, routes, aim, dice;
@@ -84,15 +105,8 @@ function mountBattle(modal, act, id) {
   const manager = () => writable() && hasPerm(view, "map");
   const label = key => actions[key][system === "coc" ? 1 : 0];
   const unit = t => game.initiative.find(u => u.id === t?.initiative);
-  const myTurn = () => {
-    if (!actor || !writable()) return false;
-    if (game.reaction) return actor.seat === view.me.id && game.reaction.seat === view.me.id;
-    if (game.mode !== "combat") return actor.seat === view.me.id;
-    const u = game.initiative.find(u => u.id === game.current);
-    return !game.ended && scene.current === actor.id && (u?.controller || u?.seat) === view.me.id;
-  };
-  const canMove = () => !!actor && (manager() || (myTurn() && actor.seat === view.me.id));
-  const canRoll = () => !!actor && writable() && (hasPerm(view, "combat") || myTurn());
+  const canMove = () => !!actor && writable() && (manager() || actor.canAct);
+  const canRoll = () => !!actor && writable() && (hasPerm(view, "combat") || actor.canAct);
 
   async function submit(op, data) {
     if (pending || !card.isConnected) return;
@@ -153,6 +167,21 @@ function mountBattle(modal, act, id) {
       ));
     }
     profile.hidden = !actor;
+    removal.replaceChildren();
+    if (actor && manager()) {
+      const subject = actor;
+      const linked = hasPerm(view, "combat") && unit(subject);
+      const retire = button(linked ? "移出地图和先攻表" : "移出地图", () => {
+        if (pending || subject !== actor || !retire.isConnected) return;
+        if (linked) {
+          const data = confirmUnitRemoval(view, linked, subject);
+          if (data) submit("game.unit_remove", data);
+        } else if (window.confirm(`确定从当前地图移除「${subject.name}」？先攻表和角色卡会保留。`)) {
+          submit("scene.remove", { scene: id, collection: "tokens", id: subject.id });
+        }
+      }, { "data-testid": "tactical-retire" });
+      removal.append(retire);
+    }
     modes.replaceChildren(...Object.keys(actions).map(key =>
       button(label(key), () => setMode(key), { "data-mode": key, disabled: !actor && key !== "inspect" })));
     for (const node of roster.children) node.setAttribute("aria-pressed", String(node.dataset.id === actor?.id));
@@ -161,6 +190,7 @@ function mountBattle(modal, act, id) {
 
   function refresh() {
     if (!grid) return;
+    removal.hidden = mode !== "inspect" || !removal.childElementCount;
     for (const btn of modes.children) btn.setAttribute("aria-pressed", String(btn.dataset.mode === mode));
     const dest = target?.token;
     const info = dest && vitals(game, dest);

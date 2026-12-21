@@ -360,7 +360,7 @@ export function createScenesPanel({ roomId, act }) {
 
     if (mapTool === "move" && selectedTokenId) {
       const tk = (scene.tokens || []).find((t) => t.id === selectedTokenId);
-      if (!tk || !pt) return;
+      if (!tk || !pt || (scene.tactical && !isSceneAdmin(view) && !tk.canAct)) return;
       const distUnits = ((Math.hypot(pt.x - tk.x, pt.y - tk.y) / (scene.grid_size || 50)) * (scene.scale || 1)).toFixed(1);
       const needsApproval = !isSceneAdmin(view) && Boolean(view.settings?.map_move_approval);
       try {
@@ -1022,7 +1022,7 @@ export function createScenesPanel({ roomId, act }) {
 
   function renderSelectedTokenBar(scene, view) {
     const tk = (scene.tokens || []).find((t) => t.id === selectedTokenId);
-    if (!tk) {
+    if (!tk || (scene.tactical && !isSceneAdmin(view) && !tk.canAct)) {
       selectedTokenId = null;
       mapSelectedBar.hidden = true;
       return;
@@ -1192,7 +1192,7 @@ export function createScenesPanel({ roomId, act }) {
       for (const tk of scene.tokens || []) {
         const isSelected = tk.id === selectedTokenId;
         const isCurrent = tk.id === scene.current;
-        const canControl = admin || tk.seat === meId;
+        const canControl = admin || (scene.tactical ? tk.canAct : tk.seat === meId);
         const tokenEl = el(
           "div",
           {

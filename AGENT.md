@@ -44,6 +44,7 @@
 1. **席位可见性与服务端硬隔离**
    - 读取聊天附件时重新核对原消息和当前席位的可见范围。NPC 头像依赖当前可见的身份或历史发言。桥接只处理聊天附件，个人和全团桌面背景与头像不得混入模型输入。
    - 暗骰、隐藏先攻单位、未公开 NPC 卡、私聊旁听策略、秘密模组、战争迷雾 PNG 像素遮罩与白板私密线索，一律在服务端按当前席位与权限实时投影；前端展示与 AI 上下文只消费投影结果。
+   - 战棋的玩家行动资格由 `scenes.py` 按当前先攻、控制席位和可见性确定。移动、掷骰和审批共用该判定。联动退场需同时核验地图和战斗权限，逐对确认所有战棋绑定，禁止靠名字、单独的 HP 值或同席推断死亡。
    - 绝不信任消息正文中自称的身份；发言人与管理员校验基于服务端真实账号/席位 ID。
    - 严禁混用三类 ID：`user.id`（账户）、`seat.id`（房内席位）、事件整数 `id`（以及房间游标 `revision`）。
    - 控制终端消息与本地控制回执仅存 `RoomRuntime` 内存，严禁写入 SQLite、持久日志或战报导出。
@@ -133,6 +134,7 @@
 | 战役资料库 | `py -3.11 -B -m unittest discover -s tests -k library_ -k test_campaign_library.`、`py -3.11 -B tests/library_browser.py`，含导入安全、战役隔离、模型续轮和下载版 MCP 与 CLI。 |
 | 主持战役记忆 | `py -3.11 -B -m unittest discover -s tests -p "test_story*.py"`。仅在用户明确授权后运行真实模型验收 `py -3.11 -B tests/kp_story_probe.py --model MODEL`，验证旧记录检索、原线程续接、撤回修订和跨战役隔离。 |
 | 可选真实 Codex 自动主持 | `py -3.11 -B tests/kp_host_probe.py --model MODEL`。仅在用户明确授权调用真实模型时运行，需 psutil。三名临时玩家发言、同一请求重试、首轮推理中追加消息，核对两批输入和回帖。 |
+| 可选真实 Codex 战棋 | 仅在用户明确授权调用真实模型后运行 `py -3.11 -B tests/kp_tactical_probe.py --model MODEL --continuous`。临时站点使用两份随机合成资料，验证读库、建图、隐藏单位、先攻绑定和退场。加 `--free` 验证自由叙事阶段。可用 `--codex-bin` 指定本机 CLI，`--screenshots` 指定临时截图目录。 |
 | 可选真实 Codex 主持审卡 | `py -3.11 -B tests/kp_review_probe.py --model MODEL`。需明确授权调用真实模型。临时站点使用两份合成长卡，检查按文末标记选卡、审批回执、数值写入和保密。 |
 | 可选真实 Codex 主持查阅 | `py -3.11 -B tests/kp_library_probe.py --model MODEL --followup --chain`。需明确授权调用真实模型。临时站点使用合成剧情和随机编号，检查追问时查阅、跨文件引用、保密和最终发表。 |
 | 重房间混合压测（需 `psutil`） | `py -3.11 tests/room_load.py --mixed --seconds 20 --rooms 8 --seats 8` |

@@ -225,7 +225,9 @@ py -3.11 -m loreport_cli action game.next --data '{}'
 
 **在 V3 开一场战棋。** 主持人从「战斗 → 新建战棋」选择雾港旧码头、芦苇荡断桥或暮钟堡守夜厅。可以按先攻表布置公开单位，也可以粘贴 AI 生成的地图或整条建图指令，[预览布局](evidence/tactical/preview.webp) 后再发布。玩家在「战斗 → 展开战棋」点选角色和格子，预览移动路线、远程掩体和范围。检定、角色卡变更、移动审批和换人沿用房间规则。经典版在地图面板查看同一张图的俯视布局。
 
-AI 主持可用一条 `scene.tactical` 意图创建带地形和棋子的地图。详见 [接口与可运行样例](docs/tactical-maps.md) 和 [JSON Schema](docs/tactical-map.schema.json)。[桌面预览](evidence/tactical/desktop.webp) · [手机预览](evidence/tactical/phone.webp)
+**怪物退场**　临时跳过回合可点先攻表里的「退场」。确认死亡或离场后，主持在展开的战棋中选中该棋子，点「移出地图和先攻表」。系统会保留角色卡和掷骰记录。未绑定先攻的棋子可单独从地图移除。[代理控制与退场说明](docs/tactical-maps.md#棋子控制和退场)
+
+更新本机桥接后，可以在场内对 AI 主持说「按本章遭遇和地区资料创建战棋，绑定已有先攻，保留隐藏单位」。开战前后均可建图。主持会根据资料库正文整理地形与站位，使用 `scene.tactical` 提交。地图本身不会推进回合。详见 [接口与可运行样例](docs/tactical-maps.md) 和 [JSON Schema](docs/tactical-map.schema.json)。[桌面预览](evidence/tactical/desktop.webp) · [手机预览](evidence/tactical/phone.webp)
 
 切换到右侧「地图与线索」面板，支持「画布全屏」专注操作：
 

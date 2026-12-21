@@ -349,6 +349,8 @@
 .tac-modes { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 5px; }
 .tac-modes button { padding: 7px 0; font-size: 13px; }
 .tac-modes button:first-child { grid-column: span 2; }
+.tac-removal { border-top: 1px solid var(--edge); padding-top: 10px; }
+.tac-removal button { color: var(--red); padding: 7px 12px; font-size: 13px; }
 .tac-hint { display: flex; flex-wrap: wrap; gap: 3px 12px; font-size: 13px; overflow-wrap: anywhere; line-height: 1.48; color: #bcd1cc; }
 .tac-hint span:first-child { color: var(--gold); }
 .tac-dice, .tac-settle { display: grid; gap: 8px; }

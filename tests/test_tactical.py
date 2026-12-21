@@ -58,6 +58,9 @@ class TacticalTests(unittest.TestCase):
             self.assertEqual(view["tactical"]["rows"], example(name)["rows"])
             self.assertEqual(view["tokens"][-1]["size"], 1 if name == "keep" else 2)
             self.assertEqual(view["id"], sid)
+        with self.assertRaisesRegex(ValueError, "scene.tactical"):
+            self.act(self.kp, "scene.create", name="错误建图", kind="map", rows=["..", ".."])
+        self.assertEqual(len(self.room["scenes"]["items"]), 3)
         original = self.act(self.kp, "scene.create", name="旧地图", kind="map")
         self.assertNotIn("tactical", self.view())
         self.assertEqual(scenes.project(self.room, self.kp)["active"], sid)
@@ -218,6 +221,127 @@ class TacticalTests(unittest.TestCase):
             self.act(self.kp, "scene.approve", **self.map, id=late, decision="accept")
         self.assertEqual(self.view()["current"], two["id"])
 
+    def test_hiding_a_scout_stops_new_exploration_without_erasing_old_sight(self):
+        self.act(self.kp, "game.unit", id="scout", name="斥候", seat="p")
+        sid = self.create(
+            fog=True, rows=["...X"] * 4, legend={"X": {"name": "陷阱", "kind": "hazard"}},
+            tokens=[{"at": "A1", "initiative": "scout", "sight": 275},
+                    {"at": "D2", "name": "守卫"}],
+        )
+        tid = self.view(self.pl)["tokens"][0]["id"]
+        self.act(self.kp, "game.unit", id="scout", hidden=True)
+        before = self.view(self.pl)
+        self.assertEqual(before["tactical"]["rows"][:2], ["..??", ".???"])
+        self.act(self.kp, "scene.move", scene=sid, id=tid, to="D1")
+        after = self.view(self.pl)
+        self.assertEqual(after["tactical"], before["tactical"])
+        self.assertEqual(after["tactical"]["legend"], {})
+        self.assertEqual(after["tokens"], [])
+        image = Image.open(io.BytesIO(scenes.image(self.room, self.pl, sid)))
+        self.assertEqual(image.getpixel((875, 125)), (18, 21, 28))
+        self.act(self.kp, "game.unit", id="scout", hidden=False)
+        self.assertIn("X", self.view(self.pl)["tactical"]["legend"])
+
+    def test_controller_can_move_but_does_not_inherit_sight_or_keep_old_approval(self):
+        self.act(self.kp, "game.unit", id="hero", name="弓手", seat="p", controller="q")
+        self.create(fog=True, tokens=[{"at": "A1", "initiative": "hero", "sight": 275}])
+        self.act(self.kp, "game.mode", mode="combat")
+        self.act(self.kp, "game.next")
+        token = self.view(self.pl)["tokens"][0]
+        move = {**self.map, "id": token["id"], "to": "B1"}
+        self.assertFalse(token["canAct"])
+        self.assertEqual(self.view(self.other)["tokens"], [])
+        self.act(self.kp, "scene.fog", **self.map, mode="reveal", x=250, y=0, w=250, h=250)
+        for seat in self.pl, self.other:
+            with self.assertRaises(PermissionError):
+                self.act(seat, "scene.move", **move)
+        self.act(self.kp, "scene.settings", **self.map, fog=False)
+        self.assertTrue(self.view(self.other)["tokens"][0]["canAct"])
+        self.room["settings"]["map_move_approval"] = True
+        self.assertTrue(self.act(self.other, "scene.move", **move)["pending"])
+        proposal = self.view()["proposals"][0]
+        self.assertEqual(proposal["seat"], "q")
+        self.act(self.kp, "game.unit", id="hero", controller=None)
+        with self.assertRaises(ValueError):
+            self.act(self.kp, "scene.approve", **self.map, id=proposal["id"], decision="accept")
+        self.assertEqual(self.view()["tokens"][0]["at"], "A1")
+        self.assertTrue(self.view(self.pl)["tokens"][0]["canAct"])
+        self.assertFalse(self.view(self.other)["tokens"][0]["canAct"])
+        self.act(self.kp, "game.unit", id="hero", controller="q")
+        with self.assertRaises(ValueError):
+            self.act(self.kp, "scene.approve", **self.map, id=proposal["id"], decision="accept")
+        self.act(self.other, "scene.move", **move)
+        fresh = self.view()["proposals"][-1]
+        self.act(self.kp, "scene.approve", **self.map, id=fresh["id"], decision="accept")
+        self.assertEqual(self.view()["tokens"][0]["at"], "B1")
+
+    def test_only_one_unambiguous_token_can_substitute_for_an_unbound_unit(self):
+        self.act(self.kp, "game.unit", id="hero", name="战士", seat="p")
+        self.create(tokens=[{"at": "A1", "name": "甲", "seat": "p"}])
+        self.act(self.kp, "game.mode", mode="combat")
+        self.act(self.kp, "game.next")
+        first = self.view(self.pl)["tokens"][0]
+        self.assertTrue(first["canAct"])
+        self.act(self.kp, "scene.token", **self.map, name="乙", seat="p", at="D1")
+        self.assertIsNone(self.view(self.pl)["current"])
+        self.assertFalse(any(t["canAct"] for t in self.view(self.pl)["tokens"]))
+        self.act(self.kp, "scene.token", **self.map, id=first["id"], initiative="hero")
+        one, two = self.view(self.pl)["tokens"]
+        self.assertEqual(self.view(self.pl)["current"], one["id"])
+        for who, expected in ((one, True), (two, False)):
+            self.assertEqual(who["canAct"], expected)
+        with self.assertRaises(PermissionError):
+            self.act(self.pl, "scene.move", **self.map, id=two["id"], to="C1")
+        with self.assertRaises(PermissionError):
+            scenes.prepare_effect(self.room, self.pl, {
+                **self.map, "mode": "ranged", "actor": two["id"], "target": one["id"], "to": "A1",
+            }, False)
+        self.act(self.kp, "game.reaction", seat="q", reason="闪避")
+        self.assertFalse(any(t["canAct"] for t in self.view(self.pl)["tokens"]))
+
+    def test_map_only_removal_does_not_transfer_a_turn_to_a_loose_piece(self):
+        self.act(self.kp, "game.unit", id="hero", name="法师", seat="p")
+        self.create(tokens=[{"at": "A1", "initiative": "hero"},
+                            {"at": "B1", "name": "魔宠", "seat": "p"}])
+        self.act(self.kp, "game.mode", mode="combat")
+        self.act(self.kp, "game.next")
+        hero, pet = self.view(self.pl)["tokens"]
+        remove = {**self.map, "id": hero["id"], "collection": "tokens"}
+        with self.assertRaises(PermissionError):
+            self.act({**self.kp, "kind": "ai"}, "scene.remove", **remove)
+        self.act(self.kp, "scene.remove", **remove)
+        self.assertEqual(self.room["game"]["current"], "hero")
+        self.assertIsNone(self.view(self.pl)["current"])
+        self.assertFalse(self.view(self.pl)["tokens"][0]["canAct"])
+        with self.assertRaises(PermissionError):
+            self.act(self.pl, "scene.move", **self.map, id=pet["id"], to="C1")
+        self.act(self.kp, "scene.token", **self.map, name="法师", seat="p", at="A1", initiative="hero")
+        self.assertTrue(self.view(self.pl)["tokens"][-1]["canAct"])
+
+    def test_module_map_recipe_available_while_ruling_but_not_while_advancing(self):
+        from test_turn_context import sample
+
+        turn = sample()
+        turn["job"].update(channel="ic", combatHost="ruling", hostBatch=[])
+        snapshot = turn["context"]["snapshot"]
+        snapshot.update(me=self.kp, library={"version": "1", "index": [], "count": 2})
+        for value in (turn_context.project(turn, {}), json.loads(wake_transports._prompt(turn))):
+            guide = value["context"]["tacticalGuide"]
+            self.assertIn("library.query", guide)
+            self.assertIn("scene.tactical", guide)
+            self.assertIn('"scale":5', guide)
+            self.assertIn("hidden", guide)
+            self.assertIn("context.tacticalGuide", wake_transports._codex_instructions(value))
+            self.assertIn("Do not end", value["context"]["combatGuide"])
+        turn["job"]["combatHost"] = "advance"
+        for value in (turn_context.project(turn, {}), json.loads(wake_transports._prompt(turn))):
+            self.assertNotIn("tacticalGuide", value["context"])
+        turn["job"].pop("combatHost")
+        for change in (dict(me=self.pl), dict(me={**self.mapper, "permissions": ["combat"]}),
+                       dict(me=self.kp, archived=True), dict(me=self.kp, kind="lounge")):
+            scoped = {"job": turn["job"], "context": {"snapshot": {**snapshot, **change}}}
+            self.assertFalse(wake_transports.tactical_instructions(scoped))
+
     def test_model_receives_only_seat_projection(self):
         from test_turn_context import sample
 
@@ -271,6 +395,148 @@ class TacticalBridgeTests(unittest.TestCase):
         self.site = WakeMentionTests()
         self.addCleanup(self.site.doCleanups)
         self.site.setUp()
+
+    def test_retirement_is_atomic_scoped_and_requires_both_permissions(self):
+        from test_auto_host import player
+
+        t = self.site
+        url = "/api/rooms/" + t.rid
+        guest = player(t.user, t.rid)
+        sid = guest.api(url)["me"]["id"]
+        t.act("game.unit", id="beast", name="守卫", score=10)
+        t.act("game.unit", id="hero", name="英雄", seat=sid, score=20)
+        data = dict(version=1, name="庭院", rows=["...."] * 4, fog=False,
+                    tokens=[{"at": "A1", "initiative": "hero"},
+                            {"at": "D1", "initiative": "beast", "hp": 0, "max_hp": 8}])
+        first = t.act("scene.tactical", **data)["id"]
+        other = t.act("scene.tactical", **data, activate=False)["id"]
+        t.act("game.mode", mode="combat")
+        t.act("game.next")
+
+        def projection():
+            state = t.user.api(url)
+            return state["game"]["initiative"], state["scenes"]
+
+        initial = projection()
+        boards = initial[1]["items"]
+        body = dict(id="beast", scene=first, token=boards[0]["tokens"][1]["id"])
+        second = dict(scene=other, token=boards[1]["tokens"][1]["id"])
+        complete = {**body, "also": [second]}
+        owner = t.user.api(url)
+        gm_scene = wake_transports._project_scene(owner["scenes"], owner["me"])
+        self.assertEqual(gm_scene["tokens"][1]["also"], [second])
+        player_view = guest.api(url)
+        pl_scene = wake_transports._project_scene(player_view["scenes"], player_view["me"])
+        self.assertNotIn("also", pl_scene["tokens"][1])
+        self.assertNotIn("tokens", wake_transports._project_scene(
+            owner["scenes"], owner["me"], public_only=True))
+        for invalid in [
+            {"id": "beast"}, body, {**body, "also": [body]},
+            {**complete, "token": boards[0]["tokens"][0]["id"]},
+            {**complete, "also": [dict(second, token="wrong")]},
+            {**complete, "also": [None]},
+        ]:
+            with self.subTest(invalid=invalid), self.assertRaises(HTTPError) as err:
+                t.act("game.unit_remove", **invalid)
+            self.assertEqual(err.exception.code, 400)
+            self.assertEqual(projection(), initial)
+        for permissions in [["map"], ["combat"]]:
+            t.act("seat.update", seat=sid, role="assistant", permissions=permissions)
+            with self.assertRaises(HTTPError) as denied:
+                guest.action(t.rid, "game.unit_remove", complete)
+            self.assertEqual(denied.exception.code, 403)
+            self.assertEqual(projection(), initial)
+        t.act("seat.update", seat=sid, role="assistant", permissions=["map", "combat"])
+        guest.action(t.rid, "game.unit_remove", complete)
+        roster, scenes_view = projection()
+        self.assertEqual([u["id"] for u in roster], ["hero"])
+        for item in scenes_view["items"]:
+            self.assertEqual([u["initiative"] for u in item["tokens"]], ["hero"])
+            self.assertEqual(item["current"], item["tokens"][0]["id"])
+            t.act("scene.token", scene=item["id"], name="替补", at="D1")
+
+    def test_ai_ruling_removes_confirmed_monster_once_but_preserves_live_player(self):
+        from test_auto_host import player
+
+        t = self.site
+        url = "/api/rooms/" + t.rid
+        guest = player(t.user, t.rid)
+        sid = guest.api(url)["me"]["id"]
+        bot = t.act("seat.add", role="kp", name="裁判")
+        lease = t.connect(bot)
+        t.act("game.unit", id="hero", name="冒险者", seat=sid, score=20)
+        t.act("game.unit", id="beast", name="守卫", score=12)
+        board = t.act("scene.tactical", name="岗哨", version=1, rows=["...."] * 4,
+                      fog=False, tokens=[{"at": "A1", "initiative": "hero"},
+                                         {"at": "D1", "initiative": "beast", "hp": 0}])["id"]
+        t.act("game.mode", mode="combat")
+        t.act("game.next")
+        hero, beast = guest.api(url)["scenes"]["items"][0]["tokens"]
+        request = {"expression": "1d20", "tactical": dict(
+            actor=hero["id"], target=beast["id"], to="D1", scene=board, mode="ranged")}
+        guest.action(t.rid, "game.roll", request)
+        guest.action(t.rid, "chat.send", dict(
+            text="主持确认守卫退场。", channel="ic", mentions=[bot["seat"]]))
+        job, = t.jobs(lease)
+        self.assertEqual(job["combatHost"], "ruling")
+        snap = t.user.api("/api/bridge/state", token=lease)["view"]
+        self.assertTrue(snap["scenes"]["items"][0]["effects"])
+        ctx = {"job": job, "context": {"snapshot": snap}}
+        for prompt in (turn_context.project(ctx, {}), json.loads(wake_transports._prompt(ctx))):
+            self.assertIn("game.unit_remove", prompt["context"]["tacticalGuide"])
+            self.assertIn("Do not end", prompt["context"]["combatGuide"])
+        for op, data in [
+            ("game.unit_remove", dict(id="hero", scene=board, token=hero["id"])),
+            ("scene.remove", dict(scene=board, collection="tokens", id=hero["id"])),
+            ("game.next", {}),
+        ]:
+            with self.assertRaises(HTTPError) as denied:
+                t.bridge(lease, op, job["id"], **data)
+            self.assertEqual(denied.exception.code, 403)
+        body = {"op": "game.unit_remove", "id": uid(), "job": job["id"],
+                "data": dict(id="beast", scene=board, token=beast["id"])}
+        result = t.user.api("/api/bridge/action", body, token=lease)
+        self.assertEqual(result, t.user.api("/api/bridge/action", body, token=lease))
+        t.reply(lease, job["id"], "已退场")
+        for user in (guest, t.user):
+            snap = user.api(url)
+            scene = snap["scenes"]["items"][0]
+            self.assertEqual(scene["effects"], [])
+            self.assertEqual([piece["id"] for piece in scene["tokens"]], [hero["id"]])
+            self.assertEqual([u["id"] for u in snap["game"]["initiative"]], ["hero"])
+            self.assertEqual(snap["game"]["current"], "hero")
+            self.assertFalse(snap["game"]["ended"])
+            self.assertEqual(len(snap["game"]["rolls"]), 1)
+            self.assertEqual(sum(e["text"] == "先攻单位已移除" for e in snap["events"]), 1)
+        guest.action(t.rid, "scene.move", dict(scene=board, id=hero["id"], to="D1"))
+        self.assertEqual(guest.api(url)["scenes"]["items"][0]["tokens"][0]["at"], "D1")
+
+    def test_removing_the_acting_unit_keeps_the_next_turn_and_character_sheet(self):
+        t = self.site
+        url = "/api/rooms/" + t.rid
+        t.act("game.card_create", id="foe-card", npc=True, name="卫兵")
+        t.act("game.unit_batch", units=[
+            dict(id="first", name="甲", score=20),
+            dict(id="guard", name="卫兵", card="foe-card", score=10),
+            dict(id="next", name="乙", score=5),
+        ])
+        board = t.act("scene.tactical", name="广场", version=1, rows=["...."] * 4,
+                      fog=False, tokens=[{"at": "B2", "initiative": "guard", "size": 2}])["id"]
+        t.act("game.mode", mode="combat")
+        t.act("game.next")
+        t.act("game.next")
+        t.act("game.proxy", id="guard")
+        token = t.user.api(url)["scenes"]["items"][0]["tokens"][0]
+        t.act("game.unit_remove", id="guard", scene=board, token=token["id"])
+        snap = t.user.api(url)
+        self.assertIsNone(snap["game"]["current"])
+        self.assertIsNone(snap["game"]["proxy"])
+        self.assertEqual([c["id"] for c in snap["game"]["cards"]], ["foe-card"])
+        self.assertEqual(snap["scenes"]["items"][0]["tokens"], [])
+        t.act("scene.token", scene=board, name="替补", at="B2", size=2)
+        t.act("game.next")
+        turn = t.user.api(url)["game"]
+        self.assertEqual((turn["round"], turn["current"]), (1, "next"))
 
     def test_draft_cannot_publish_unapproved_map(self):
         site = self.site

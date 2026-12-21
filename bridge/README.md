@@ -114,9 +114,11 @@ python BUNDLE persona --exchange EXCHANGE_PATH --clear
 
 ### 战棋地图与移动
 
-场内任务的 `context.tacticalGuide` 提供建图或移动提示。主持可按 [战棋协议与完整样例](../docs/tactical-maps.md) 生成等宽字符行，通过一条 `scene.tactical` 意图创建地图。用已确认的 `game.initiative[].id` 绑定单位，建图不会自动启动战斗。
+开战前与战斗裁定中的场内任务均按权限提供 `context.tacticalGuide`。单纯交接回合时不提供建图指令。需要依据战役资料库建图时，先在同一查询轮读取本章与地形资料，再提交建图，并核对动作回执。建图使用 `scene.tactical`，普通 `scene.create` 不接受战棋布局。内置符号无需自定义图例，棋子通过先攻 ID 继承隐藏状态。失败回执会提供固定的校验提示，未确认的操作不能当作成功发布。主持可按 [战棋协议与完整样例](../docs/tactical-maps.md) 生成等宽字符行，通过一条 `scene.tactical` 意图创建地图。用已确认的 `game.initiative[].id` 绑定单位，建图不会自动启动战斗。
 
 `context.snapshot.scene` 只包含当前场景的有界投影。`tactical.rows` 中的 `?` 是未知区域。`tokens[].at` 是棋子左上格，`size` 为占格边长，`current` 指向当前棋子。`tokensTruncated` 为真时，不要假定缺失的单位已经退场。移动使用 `scene.move` 的 `scene`、`id` 和 `to`。审批列表 `proposals` 含 `id,seat,tokenId,to,cost`，只显示可见且已纳入投影的棋子。用 `scene.approve` 处理申请时传的是申请 ID。草稿暂存和移动待批均不能当成成功落位。
+
+玩家战棋操作以本席棋子的 `canAct` 为准。主持确认死亡或撤离后，可用 `game.unit_remove` 同时移除先攻与棋子，传 `id`（先攻 ID）、`scene` 和 `token`。若投影中该棋子带 `also`，必须确认所有关联地图均需退场后才可原样附带该列表。单独移除棋子用 `scene.remove`。未核实死亡、仅暂时失能或 HP 为零时不能擅自删除。
 
 对一次新的 `game.roll` 可附带可选的 `data.tactical`，在地图上播放近战、远程、范围、治疗或支援演出。`scene.effects` 只关联已获准查看的棋子、格子与骰点，按 `roll` 匹配现有结果，不重复投骰。演出不改变命中和伤害，也不自动修改角色卡。
 

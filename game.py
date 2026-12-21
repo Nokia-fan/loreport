@@ -1834,6 +1834,10 @@ def apply(room, seat, op, data, emit):
             raise ValueError("代理席位不存在")
         if unit["card"] and unit["card"] not in g["cards"]:
             raise ValueError("角色卡不存在")
+        # Regranting the same seat during a turn must not resurrect old move requests.
+        if (existing and g.get("current") == uid
+                and any(existing.get(k) != unit[k] for k in ("controller", "seat", "hidden", "active"))):
+            g["controlRevision"] = g.get("controlRevision", 0) + 1
         score_changed = existing is None or unit["score"] != existing["score"]
         if (
             existing
