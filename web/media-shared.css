@@ -1,6 +1,5 @@
 /* ==========================================================================
    Loreport Shared Media Styles — Chat Images, Lightbox, Avatars, Portrayal & Backdrops
-   Adapts cleanly across Classic (/), Desk V3 (/v3/), and My AI.
    ========================================================================== */
 
 .lp-dialog,
@@ -52,23 +51,7 @@
   display: none !important;
 }
 
-.lp-dialog[data-variant="classic"] {
-  --m-bg: var(--c-canvas, #faf9f5);
-  --m-surface: var(--c-surface-soft, #f5f0e8);
-  --m-card: var(--c-surface-elevated, #ffffff);
-  --m-input: #ffffff;
-  --m-hover: var(--c-surface-card, #efe9de);
-  --m-ink: var(--c-ink, #141413);
-  --m-ink-2: var(--c-body, #3d3d3a);
-  --m-muted: var(--c-muted, #6c6a64);
-  --m-border: var(--c-hairline, #e6dfd8);
-  --m-accent: var(--c-primary, #cc785c);
-  --m-accent-strong: var(--c-primary-active, #a9583e);
-  --m-accent-soft: rgba(204, 120, 92, 0.14);
-  --m-accent-ink: #ffffff;
-}
-
-.lp-dialog[data-variant="v3"] {
+.lp-dialog {
   --m-bg: var(--white, #fffefa);
   --m-surface: var(--paper, #f6f5ed);
   --m-card: var(--white, #fffefa);
@@ -1156,8 +1139,7 @@ dialog.lp-dialog.lp-lightbox::backdrop {
   );
 }
 
-[data-theme="dark"] .lp-backdrop-scrim,
-.room-main-terminal .lp-backdrop-scrim {
+[data-theme="dark"] .lp-backdrop-scrim {
   background: linear-gradient(
     180deg,
     rgba(13, 17, 24, 0.76) 0%,

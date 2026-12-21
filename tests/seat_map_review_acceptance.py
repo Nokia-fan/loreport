@@ -81,7 +81,7 @@ class SeatMapAcceptance(unittest.TestCase):
         self.base = self.enterContext(local_server()).rstrip("/")
 
     def mount_fixture(self, viewport: int = 500):
-        """Serve a blank page carrying the real V3 stylesheet."""
+        """Serve a blank page carrying the real table stylesheet."""
         self.page.route(
             "**/fixture",
             lambda route: route.fulfill(

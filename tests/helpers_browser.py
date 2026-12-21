@@ -1,4 +1,4 @@
-"""Classic and V3 shared My AI panels against a local throwaway site."""
+"""My AI on desktop and mobile against a local throwaway site."""
 
 import hashlib
 import re
@@ -21,11 +21,10 @@ def exercise(base, browser):
     rid = req.post(base + "api/rooms", data={"name": "雾港"}).json()["id"]
     ai = req.post(base + "api/agents", data={"name": "小雨", "requestId": str(uuid4())}).json()
     sid = req.post(base + "api/agents/" + ai["id"] + "/room", data={"room": rid}).json()["activeSeat"]
-    for route, width in (("", 1240), ("v3/", 360)):
+    for width in (1240, 360):
         page.set_viewport_size({"width": width, "height": 850})
-        page.goto(base + route)
-        if route == "v3/":
-            page.get_by_role("link", name="我的 AI").click()
+        page.goto(base)
+        page.get_by_role("link", name="我的 AI").click()
         panel = page.locator(".helper-panel")
         panel.locator("summary").click()
 
@@ -74,7 +73,7 @@ def exercise(base, browser):
         expect(panel.get_by_text("新增辅助 Agent")).to_be_visible()
         assert not req.get(base + "api/helpers").json()["helpers"]
         assert not errors, errors
-        print(route or "classic", width, "passed")
+        print(width, "passed")
     context.close()
 
 

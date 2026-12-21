@@ -45,7 +45,6 @@ export function createStageTimeline({
   onMentionCount,
   emptyState,
   compactComposer = false,
-  variant = "v3",
   onAuthInvalid = null,
   onRefreshView = null,
 }) {
@@ -340,7 +339,7 @@ export function createStageTimeline({
 
   const attachBar = createComposerAttachmentsBar({
     queue: attachQueue,
-    onOpenLightbox: (list, idx, btn) => openImageLightbox(list, idx, { triggerEl: btn, variant }),
+    onOpenLightbox: (list, idx, btn) => openImageLightbox(list, idx, { triggerEl: btn }),
     testIdPrefix: "composer",
   });
 
@@ -364,7 +363,6 @@ export function createStageTimeline({
       canManage,
       canManageCards: hasPerm(currentView, "cards"),
       client: media,
-      variant,
       triggerEl,
       onAuthInvalid,
       onSaveNpc: (payload) => act("npc.save", payload),
@@ -574,8 +572,9 @@ export function createStageTimeline({
     });
   }
 
+  let controlDialog;
   function openControlRequestModal() {
-    if (!activeChannel.startsWith("terminal/")) return;
+    if (!composerWritable || !activeChannel.startsWith("terminal/")) return;
     const seatId = activeChannel.slice("terminal/".length);
     const opSelect = el(
       "select",
@@ -588,8 +587,9 @@ export function createStageTimeline({
     const contentInput = el("textarea", { rows: "4", placeholder: "内容（写入操作时填写）" });
     const revInput = el("input", { type: "text", placeholder: "版本号（回滚/更新时可选）" });
 
-    openModal({
+    const dialog = openModal({
       title: "发送 AI 终端控制请求",
+      onClose: () => { controlDialog = null; },
       buildBody: (body) => {
         body.append(
           el("label", { class: "field" }, el("span", { class: "field-label" }, "操作类型"), opSelect),
@@ -611,16 +611,19 @@ export function createStageTimeline({
               if (revInput.value.trim()) data.revision = revInput.value.trim();
               try {
                 await act("control.request", data);
+                if (controlDialog !== dialog) return;
                 toast("控制请求已发送至终端", "ok");
                 close();
               } catch (err) {
-                toast(err.message || "发送控制请求失败", "error");
+                if (controlDialog === dialog) toast(err.message || "发送控制请求失败", "error");
               }
             },
           }, "提交请求")
         );
       },
     });
+    controlDialog = dialog;
+    controlDialog.channel = activeChannel;
   }
 
   function buildEventNode(ev) {
@@ -788,7 +791,7 @@ export function createStageTimeline({
     } else {
       const text = ev.text || "";
       const attGrid = renderMessageAttachments(ev.attachments, {
-        onOpenLightbox: (list, idx, btn) => openImageLightbox(list, idx, { triggerEl: btn, variant }),
+        onOpenLightbox: (list, idx, btn) => openImageLightbox(list, idx, { triggerEl: btn }),
         onImageLoad: () => {
           if (isNearBottom) scrollToBottom(false);
         },
@@ -972,6 +975,7 @@ export function createStageTimeline({
       }
     }
     terminalReqBtn.hidden = !writable || !activeChannel.startsWith("terminal/");
+    if (controlDialog && (!writable || activeChannel !== controlDialog.channel)) controlDialog.close();
 
     // NPC portrayal control: sync after channel `writable` is known so read-only
     // listening hosts in DM threads do not see an interactive portrayal bar.

@@ -139,7 +139,6 @@ export function mountClub({ page, bar, nav, user, rooms, current, visitRoom, onA
     const region = el("section", { class: "cards-desk", "aria-label": "我的角色卡" });
     body.append(region);
     return mountPersonalCards(region, {
-      variant: "v3",
       actionId: () => uid("vault"),
       notify: (message, kind) =>
         toast(message, kind === "success" ? "ok" : kind === "error" || kind === "warn" ? kind : "info"),

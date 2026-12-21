@@ -33,7 +33,7 @@ def check(base, browser):
     for page in [player, peer]:
         post(page, "join", {"invite": view(host)["invite"]})
     sid = view(player)["me"]["id"]
-    room = "v3/#room/" + rid
+    room = "#room/" + rid
     for page in [host, player, peer]:
         page.goto(base + room)
         expect(page.get_by_test_id("composer-input")).to_be_visible()
@@ -65,7 +65,7 @@ def check(base, browser):
     act(host, "chat.send", channel="ic", text="提醒消失", mentions=[sid])
     expect(inbox).to_be_visible()
     expect(inbox).to_be_hidden(timeout=6000)
-    print("V3 structured + typed mentions, isolation, reload, jump, draft and visible read passed", flush=True)
+    print("structured + typed mentions, isolation, reload, jump, draft and visible read passed", flush=True)
 
     # A message below the viewport must not pull a reader off an older page.
     act(host, "chat.send", channel="ic", text="历史航线\n" * 90)
@@ -147,7 +147,7 @@ def check(base, browser):
     assert card["core"] == {"WIS": 12, "AC": 15, "HP": 18, "HP_MAX": 23}
     assert "私密尾页" in card["archive"]["导入档案"]
     assert "私密尾页" not in json.dumps(view(peer), ensure_ascii=False)
-    print("V3 long card, feedback, live queue, privacy and mobile approval passed", flush=True)
+    print("long card, feedback, live queue, privacy and mobile approval passed", flush=True)
     change = act(player, "game.change", change={"kind": "core", "key": " HP ", "action": "delta", "value": -3})
     delta = row(host, change["requestId"])
     expect(delta.locator(".review-stats")).to_contain_text("18 → 15")
@@ -171,24 +171,26 @@ def check(base, browser):
     assert result.value.request.post_data_json["data"] == {"ids": batch, "approve": True}
     expect(bulk).to_have_count(0)
     assert view(player)["game"]["cards"][0]["core"]["DEX"] == 13
-    print("V3 cancel and confirm batch review passed", flush=True)
+    print("cancel and confirm batch review passed", flush=True)
 
-    # Classic uses the same private queue and event projection.
+    # Check host mentions and archive feedback on a desktop after a reload.
     host.set_viewport_size({"width": 1620, "height": 930})
-    host.goto(base + "#room/" + rid)
-    expect(host.locator("[data-game]")).to_be_visible()
+    host.reload()
+    expect(host.get_by_test_id("composer-input")).to_be_visible()
+    host.get_by_role("button", name="场内", exact=True).click()
     act(player, "chat.send", channel="ooc", text="@主持人 请看申请")
     expect(host.locator(".mention-inbox")).to_be_visible()
     host.locator(".mention-inbox").click()
     expect(host.locator(".is-mentioned:focus")).to_contain_text("请看申请")
     req = act(player, "game.change", change={"kind": "archive", "key": "旧船", "value": "档案" * 90 + "尾注"})
+    host.get_by_role("navigation", name="桌上工具").get_by_role("button", name="角色", exact=True).click()
     item = row(host, req["requestId"])
     expect(item.locator(".review-content")).to_contain_text("尾注")
     item.get_by_label("打回意见").fill("请补船名")
     item.get_by_role("button", name="打回", exact=True).click()
     expect(item).to_have_count(0)
     assert view(player)["game"]["requests"][-1]["feedback"] == "请补船名"
-    print("Classic", "mention and human review passed", flush=True)
+    print("Host mention and human review passed", flush=True)
     assert not errors, errors
 
 

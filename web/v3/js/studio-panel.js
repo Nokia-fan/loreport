@@ -128,7 +128,6 @@ export function createStudioPanel({
   getActiveChannel,
   audioControl,
   onLeaveRoom,
-  variant = "v3",
   onAuthInvalid = null,
   onOpenBackdrop = null,
   onRefreshView = null,
@@ -687,7 +686,6 @@ export function createStudioPanel({
                           currentUrl: s.avatar || null,
                           fallbackText: s.name,
                           kind: "human",
-                          variant,
                           triggerEl: event.currentTarget,
                           onAuthInvalid,
                           onUpload: (file, { requestId }) => media.uploadMyAvatar(file, { requestId }),
@@ -805,7 +803,6 @@ export function createStudioPanel({
                         currentUrl: s.avatar || null,
                         fallbackText: s.name,
                         kind: "ai",
-                        variant,
                         triggerEl: event.currentTarget,
                         onAuthInvalid,
                         onUpload: (file, { requestId }) =>
@@ -880,7 +877,6 @@ export function createStudioPanel({
         canManage: canNpc,
         canManageCards: canCards,
         client: media,
-        variant,
         triggerEl,
         onAuthInvalid,
         onSaveNpc: (payload) => act("npc.save", payload),
@@ -946,7 +942,6 @@ export function createStudioPanel({
                   currentUrl: matchedNpc?.avatar || null,
                   fallbackText: m.name,
                   kind: "npc",
-                  variant,
                   triggerEl: event.currentTarget,
                   onAuthInvalid,
                   onUpload: async (file, { requestId }) => {
@@ -1467,7 +1462,6 @@ export function createStudioPanel({
               activeDialog = openBackdropDialog({
                 roomName: currentView?.name || "当前战役",
                 desktopBackground: currentView?.desktopBackground,
-                variant,
                 triggerEl: event.currentTarget,
                 onAuthInvalid,
                 onUpload: (file, opts) => media.uploadRoomBackground(rid, file, opts),

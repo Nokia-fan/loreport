@@ -94,42 +94,42 @@
 .agent-desk { max-width:1000px; margin:0 auto; }
 .agent-desk h2 { margin:0 0 30px; }
 .cards-desk { max-width:1120px; margin:0 auto; min-width:0; }
-.vault-shell[data-variant="v3"] .vault-header {
+.vault-shell .vault-header {
   padding-bottom:18px; border-bottom:1px solid var(--hairline);
 }
-.vault-shell[data-variant="v3"] .vault-title {
+.vault-shell .vault-title {
   color:var(--pine); letter-spacing:.02em;
 }
-.vault-shell[data-variant="v3"] .vault-card {
+.vault-shell .vault-card {
   border-color:#cdd3c7; border-radius:16px; box-shadow:0 3px 0 #133b3211;
 }
-.vault-shell[data-variant="v3"] .vault-card:hover {
+.vault-shell .vault-card:hover {
   border-color:#87a297; box-shadow:0 5px 0 #133b321a;
 }
-.vault-shell[data-variant="v3"] .vault-empty {
+.vault-shell .vault-empty {
   border-color:var(--border-default); border-radius:16px; background:var(--white);
 }
-.vault-shell[data-variant="v3"] .vault-btn { min-height:38px; border-radius:10px; }
-.vault-shell[data-variant="v3"] .vault-btn-sm { min-height:34px; border-radius:8px; }
-.vault-dialog[data-variant="v3"] {
+.vault-shell .vault-btn { min-height:38px; border-radius:10px; }
+.vault-shell .vault-btn-sm { min-height:34px; border-radius:8px; }
+.vault-dialog {
   border-color:var(--border-default); border-radius:20px; box-shadow:0 22px 76px #09332e36;
 }
-.vault-dialog[data-variant="v3"] .vault-dialog-title {
+.vault-dialog .vault-dialog-title {
   font-family:var(--face); letter-spacing:.025em; color:var(--pine);
 }
-.vault-dialog[data-variant="v3"] input.vault-core-num-input {
+.vault-dialog input.vault-core-num-input {
   width:64px; flex:none; padding:3px 6px; font-size:12.5px; border-radius:6px;
 }
-.vault-shell[data-variant="v3"] input.vault-input-sm,
-.vault-dialog[data-variant="v3"] input.vault-input-sm {
+.vault-shell input.vault-input-sm,
+.vault-dialog input.vault-input-sm {
   padding:6px 9px; font-size:12.5px;
 }
-.vault-shell[data-variant="v3"] input.vault-search-input,
-.vault-dialog[data-variant="v3"] input.vault-search-input {
+.vault-shell input.vault-search-input,
+.vault-dialog input.vault-search-input {
   min-width:0;
 }
-.vault-shell[data-variant="v3"] select.vault-status-select,
-.vault-dialog[data-variant="v3"] select.vault-select-sm {
+.vault-shell select.vault-status-select,
+.vault-dialog select.vault-select-sm {
   width:auto;
 }
 .lobby-agent-create,.lobby-agent-head,.lobby-agent-move,.lobby-agent-controls,.lobby-agent-buttons {

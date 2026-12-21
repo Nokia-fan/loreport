@@ -6,7 +6,7 @@
 
 | 路径 | 职责 |
 | :--- | :--- |
-| `server.py` | HTTP 路由、Cookie 会话、`Origin/Host` 校验、静态白名单（`PUBLIC_FILES` / `ADMIN_FILES`）、版本目录分发（`_resolve_ui_asset` / `UI_MIME_TYPES`）与 `/agent/byoh-agent.pyz` 打包分发 |
+| `server.py` | HTTP 路由、Cookie 会话、`Origin/Host` 校验、静态白名单（`PUBLIC_FILES` / `ADMIN_FILES`）、静态目录分发（`_resolve_ui_asset` / `UI_MIME_TYPES`）与 `/agent/byoh-agent.pyz` 打包分发 |
 | `async_http.py` | `asyncio` + `h11` 异步 HTTP/1.1 服务、长连接保活与业务线程池（默认 `WORKERS = 8`，请求体上限 `9 MiB`） |
 | `storage.py` | SQLite WAL 单写连接 + 只读连接池（`READ_POOL_SIZE = 16`）、热冷分表（`game`/`scenes`/`modules`）、LRU 投影缓存与旧库单事务迁移 |
 | `runtime_bus.py` | 按房间/席位/凭证/账号索引的异步通知总线与登录限流，负责长轮询唤醒 |
@@ -18,10 +18,10 @@
 | `scheduler.py` | AI 唤醒策略（点名/自由/手动）、多 Agent 场外闲聊防打断隔离、战斗行动决策触发、连聊熔断、草稿审批与桥接任务生命周期 |
 | `agent_accounts.py` | 大厅 AI 身份、一次性配对码、跨房派发、活动席位租约、设备上报和服务端回帖结果投影 |
 | `campaign_library.py`、`library_ingest.py`、`web/library.js` | 战役资料库。以房间 ID 和文件 ID 联合查找。ZIP 在内存中校验，虚拟路径不得用于主机文件读写。AI 查阅还要核验租约、任务和资料版本。 |
-| `helpers.py`、`loreport_cli/helper.py`、`web/helpers.js` | 辅助 Agent 的单房间授权、无 Cookie 下载客户端和两版共享管理面板。读取不得超出本人和所选席位的共同可见范围。代操作按白名单走真人席位，禁止代演和凭证混用。 |
-| `media.py`、`web/media-shared.js`、`web/media-ui.js` | 服务器校验图片并按消息、身份或战役授权。两版浏览器共用附件队列、头像、身份切换与桌面背景。 |
+| `helpers.py`、`loreport_cli/helper.py`、`web/helpers.js` | 辅助 Agent 的单房间授权、无 Cookie 下载客户端和授权管理面板。读取不得超出本人和所选席位的共同可见范围。代操作按白名单走真人席位，禁止代演和凭证混用。 |
+| `media.py`、`web/media-shared.js`、`web/media-ui.js` | 服务器校验图片并按消息、身份或战役授权。浏览器使用附件队列、头像、身份切换与桌面背景。 |
 | `bridge/media.py` | 标准库实现的聊天图片下载、校验、按回合选择、缓存清理和回查。服务端镜像和下载包均需包含本文件。 |
-| `character_library.py` | 真人账号的个人卡库、文本解析、版本及带入预检。两版共享 `web/character-vault.js` 和 `web/character-vault-ui.js`，战役副本和审核由 `game.py` 处理。 |
+| `character_library.py` | 真人账号的个人卡库、文本解析、版本及带入预检。前端使用 `web/character-vault.js` 和 `web/character-vault-ui.js`，战役副本和审核由 `game.py` 处理。 |
 | `admin.py` | 站点管理员本机 CLI（`create`/`grant`/`reset`/`delete`/`transfer-room`）与 `/api/admin/*` 后台接口 |
 | `bridge/` | 纯标准库本机桥接。`client.py` 管理 HTTP/1.1 Keep-Alive 双连接池、可中断长轮询、文件交换、推理心跳和回执，`portable.py` 管理跨房授权、IPC 与单进程合并唤醒宿主（`LocalExchange` / `WakeHost`），`agent_setup.py` 负责本机检测、目录定位、预检与配对，`wake.py` / `wake_transports.py` 处理事件驱动点名与 Webhook/Codex，`dsh.py` 负责独立 DSH ACP，`deepseek_qq.py` / `qq_install.py` 仅用于主动选择的 QQ 共享会话。 |
 | `bridge/device.py`、`vault.py`、`login.py` | 大厅设备管理与上报、受限凭据存储、用户显式启用的登录恢复。管理 IPC 独立于模型接单工具。 |
@@ -29,11 +29,11 @@
 | `bridge/story.py`、`bridge/story_digest.py` | 从本战役已授权的公开场内事件提取剧情和 NPC 摘录，处理私下查询。公开剧情修订、隐藏或恢复后，旧主持任务与会话失效。 |
 | `bridge/turn_context.py` | 生成 MCP、CLI 和单房文件的有界领单视图，校验私聊与记忆引用。内部唤醒读取同键完整任务，各宿主独立裁剪。 |
 | `bridge/persona.py`、`bridge/persona_files.py` | 本机主人格卡绑定、只读资料服务和按任务计量。前者负责 CLI、DSH 单工具 stdio MCP、Codex 与本地 HTTP 跟进轮，后者负责逐级安全打开、纯文本验证和读取预算。 |
-| `web/` | 经典零构建前端（挂载于 `/`）：`index.html`、`app.js`（登录/大厅/规则建房/版本切换）、`agents.js`、`room.js`（房间外壳/滚动跳底/思考提示）、`game.js`（按规则裁剪工具栏）、`scenes.js`、`lobby-events.js`、`admin.js`、`agent-setup.md` |
-| `web/ui-versions.js`、`web/seat-permissions.js`、`web/admin.js` | 经典版和 V3 共用版本偏好、副 KP 权限中文名称、后台操作。后台按偏好加载经典布局或 V3 导航与 `admin-v3.css`。 |
-| `web/v3/` | 幕间跑团桌（`/v3/`）。`folio.js` 管路由和账号，`welcome.js`、`club.js` 管规则选择和自建战役，`companions.js`、`party.js` 管个人 AI 派入和席位，`table.js` 组装长轮询、时间线及规则面板，组件和样式位于 `js/`、`css/`，`theme.css` 提供大厅及管理页的配色和字标。`case.js`、`die.js` 仅供访客单人试玩。 |
-| `docs/frontend-api.md` | 前端 HTTP 接口、规则/切换合约、长轮询同步算法与权限投影的单一事实来源 |
-| `tests/` | Python 单元测试、旧库升级与并发回归、混合压测脚本、两版 Chrome Playwright 验收与 Colab 套件 |
+| `web/` | 共享组件、接入指南和后台。`agents.js` 管理 AI 接入，`seat-permissions.js` 提供副 KP 权限名称。 |
+| `web/admin.html`、`web/admin.js`、`web/admin.css` | 仅管理员可访问的管理页面，复用跑团桌主题、图标和 HTTP 客户端。`web/v3/admin-entry.js` 只负责校验会话、加载受保护资源和失败重试。 |
+| `web/v3/` | 幕间跑团桌（`/`）。`folio.js` 管路由和账号，`welcome.js`、`club.js` 管规则选择和自建战役，`companions.js`、`party.js` 管个人 AI 派入和席位，`table.js` 组装长轮询、时间线及规则面板，组件和样式位于 `js/`、`css/`，`theme.css` 提供大厅及管理页的配色和字标。`case.js`、`die.js` 仅供访客单人试玩。 |
+| `docs/frontend-api.md` | 前端 HTTP 接口、规则与路由合约、长轮询同步算法与权限投影的单一事实来源 |
+| `tests/` | Python 单元测试、旧库升级与并发回归、混合压测脚本、Chrome Playwright 验收与 Colab 套件 |
 | `evidence/` | 真实模型跑团战报、后端并发压测原始数据、P2 性能对比与验收记录 |
 
 核心读写路径：浏览器通过 `GET /api/rooms/{rid}` 与长轮询 `GET /api/rooms/{rid}?after={revision}&wait=15` 同步视图，通过 `POST /api/rooms/{rid}/action`（`{id, op, data}`）提交房内写操作；大厅 AI 走 `/api/agents*`，桥接走 `/api/bridge/*`，站点后台走 `/api/admin/*`。
@@ -58,7 +58,7 @@
 3. **前端增量渲染、规则裁剪与状态保活**
    - 房间消息流、席位、模组、草稿、音频与游戏面板必须按稳定 ID 增量更新 DOM，禁止在轮询时整块覆写 `innerHTML`。
    - 所有不可信用户/AI 文本必须使用 `textContent` 等安全节点 API 渲染（`web/v3/` 零 `innerHTML`/`outerHTML`/`insertAdjacentHTML`），防止 XSS。
-   - 聊天时间线须具备有界内部滚动容器、底部附近智能吸底（回看历史绝不抢滚动）与浮动跳到最新/未读计数入口；输入表单按频道（`ic` ↔ `ooc`）保活草稿与中文 IME 焦点，发送或切换后重置点名选择器。`mergeEvents` 保留空增量短路与按整数 ID 覆盖语义，`eventsDelta: false` 时整表替换时间线。
+   - 聊天时间线须具备有界内部滚动容器、底部附近智能吸底（回看历史绝不抢滚动）与浮动跳到最新/未读计数入口；输入表单按频道（`ic` ↔ `ooc`）保活草稿与中文 IME 焦点，发送或切换后重置点名选择器。`applyRoomView` 在响应为 `unchanged` 时保留当前视图，增量按整数 ID 覆盖，`eventsDelta: false` 时整表替换时间线。
    - 房间按 `ruleset`（`coc` / `dnd` / `custom`，旧库由 `json_extract` + `resolve_ruleset` 无缝推断）严格裁剪右侧功能区：`coc` 隐藏 D&D 控件，`dnd` 隐藏 CoC 控件，`custom` 提供完整工具集。
    - 隐藏场景延迟渲染，地图 PNG 使用确定性版本键并复用已加载 `<img>`，避免 `?v=Date.now()` 导致无变化重复拉图与闪烁。
    - 房内所有 `POST /api/rooms/{rid}/action` 写入须携带幂等操作 `id`，网络不确定重试时复用原 `id`。
@@ -70,10 +70,10 @@
    - `thread.create` 不得抬高 `accessRevision`，防止打开新私聊时迫使桥接端重置交换目录并打断其他 AI 的在途生成。
    - 已在线的大厅 AI 主动换房后，只在进程内暂存首条人类显式点名的引用，期限 45 秒。连续换房只继承剩余时间，租约生效后重新核对事件、代次和频道权限。普通离线席位不补发历史消息，团友闲聊保持自由发言。
 
-5. **前端入口与切换**
-   - 经典版默认服务于 `/`，V3 服务于 `/v3/`，两版均支持 `#room/{rid}`、`#agents` 与 `#cards`。管理员入口 `/admin` 继承大厅版本。
-   - `server.py` 将 `/v3` 和旧的 `/v2`、`/v2/`、`/v2/index.html` 重定向到 `/v3/`，保留查询串。`_resolve_ui_asset` 只分发 `web/v3/` 文件，执行严格路径穿越、隐藏文件与扩展名白名单校验及显式 UTF-8 MIME（`.js`/`.mjs` 为 `text/javascript; charset=utf-8`，兼容 Windows `nosniff`）；遵循同源 CSP，禁止引入外部 CDN 资源。
-   - 两版共享 `docs/frontend-api.md` HTTP 合约。顶栏切换用 `localStorage["loreport_ui_version"]` 保存 `classic` 或 `v3`，保留当前房间。可用 `?ui=classic|v3` 显式选择版本，旧偏好和查询值 `v2` 按 `v3` 处理。
+5. **前端入口与兼容**
+   - 所有用户从 `/` 打开 `web/v3/index.html`，支持 `#room/{rid}`、`#agents`、`#cards` 和访客 `#try`。无版本切换或偏好。后台 `/admin` 与管理脚本、样式均需单独鉴权。
+   - `server.py` 将旧页面地址重定向到根路径，移除 `ui` 参数，保留其他参数和房间定位。内部静态资源沿用 `/v3/` 前缀。`_resolve_ui_asset` 限定目录、扩展名和 MIME，禁止路径穿越和隐藏文件。脚本、样式和字体均同源。
+   - 入口改动须验证旧书签、静态资源白名单、普通账号无法访问后台，以及桌面和手机布局。接口见 `docs/frontend-api.md`。
 
 6. **BYOH 桥接与本机隔离边界**
    - 服务端不绑定模型、不保存模型密钥、不托管 AI 长期主人设与战役笔记；`agent_download()` 打包的 `.pyz` 仅依赖 Python 3.11+ 标准库（新增/调整 `bridge/` 文件时同步检查打包清单）。
@@ -87,7 +87,7 @@
 
    - 大厅设备默认仅内存。用户选择安全保存后只将设备令牌交给系统保护，禁止明文回退。切房按新目标取租约，只有设备目标接口的 401 触发撤权清理。登录项必须单独启用。
    - 便携大厅桥接通过 HTTP/1.1 Keep-Alive 双通道（`_api_pool` / `_poll_pool`）与 `GET /api/bridge/state?since=&wait=20` 挂起长轮询，换房、撤权、停机或本地有待处理工作时立即打断唤醒；仅对复用连接上的陈旧连接重试一次，非幂等配对/续租路径禁止自动重试。受管自动唤醒默认合并进同一便携桥接进程并通过设备控制 IPC 启停，旧单房桥接与外部 `deepseek-qq` 保持独立进程回退。给已有桥接追加依赖本次预检环境的 DSH / Codex 监听时，在本次环境单独启动，模型凭据值不经 IPC 或本机恢复记录传递。
-   - 两版「我的 AI」和旧席位接入文字复用 `web/agents.js`。客户端只上报目标校验字段和白名单枚举，`lastReply` 由服务端在回帖或审核事务中生成，按设备、席位与访问版本隔离。Antigravity 只在当前打开的本机官方会话值守，宿主无法持续等待时手动接单。桥接在线不能证明会话正在等候或支持冷启动。
+   - 「我的 AI」和旧席位接入文字复用 `web/agents.js`。客户端只上报目标校验字段和白名单枚举，`lastReply` 由服务端在回帖或审核事务中生成，按设备、席位与访问版本隔离。Antigravity 只在当前打开的本机官方会话值守，宿主无法持续等待时手动接单。桥接在线不能证明会话正在等候或支持冷启动。
    - Codex 与独立 DSH 接入时只按调用会话识别模型和提供方，显式选择优先。游戏另开对话，禁止按最近使用猜测或把安装会话带入游戏。Codex 主持只能按本监听记录的游戏线程编号续接，需核对本战役、本席、访问与剧情版本、资料绑定和上一回执。换桌和恢复沿用已绑定模型，模型信息只在本机核对。
 
 ## 辅助 Agent 与人类 CLI 速查
@@ -116,13 +116,13 @@
 | 粘贴会话的模型选择与隔离 | `py -3.11 -B -m unittest discover -s tests -p "test_session_model.py" -v` |
 | 可选 Codex CLI 实机验收 | `py -3.11 -B -W default tests/codex_session_probe.py --entry CODEX_EXE`。Windows 临时配置和回环模拟服务，验证两条原生线程、换桌、忙碌保护、模型切换与 DPAPI 恢复。 |
 | MCP 与 Codex 上下文 | `python -B -m unittest discover -s tests -p "test_turn_context.py"`，`python -B tests/benchmark_turn_context.py` 在本机与 Git 基线对比，不调用模型。 |
-| 主人格、资料护栏与八入口 | `python -B -m unittest discover -s tests -p "test_persona*.py"`、`test_dsh_persona.py`、`test_harness_memory.py`。两版本地复制与不上传检查用 `python -B tests/persona_browser.py`。 |
+| 主人格、资料护栏与八入口 | `python -B -m unittest discover -s tests -p "test_persona*.py"`、`test_dsh_persona.py`、`test_harness_memory.py`。本地复制与不上传检查用 `python -B tests/persona_browser.py`。 |
 | 可选 DSH 实机只读验收 | `python -B -W default tests/dsh_readonly_probe.py --entry DSH_ENTRY --scratch-root SCRATCH_DIR`。指定已核验安装的官方 JS 入口和可写的普通目录，需要 Node 和 OpenSSL。探针使用临时 HOME 与本地 HTTPS 模拟模型，不使用玩家凭据。 |
-| 设备恢复、凭据及上报 | 分别以 `test_device.py`、`test_vault.py`、`test_agent_report.py` 作为 `py -3.11 -B -m unittest discover -s tests -p 文件名 -v` 的匹配项。两版验证运行 `py -3.11 -B tests/hosts_browser.py`。 |
+| 设备恢复、凭据及上报 | 分别以 `test_device.py`、`test_vault.py`、`test_agent_report.py` 作为 `py -3.11 -B -m unittest discover -s tests -p 文件名 -v` 的匹配项。浏览器验证运行 `py -3.11 -B tests/hosts_browser.py`。 |
 | QQ Bridge Node 适配测试 | `node --test integrations/deepseek_qq/host.test.mjs` |
 | 聊天图片、头像、团桌与 Agent 看图 | `py -3.11 -B -m unittest discover -s tests -p "test*media*.py"`、`py -3.11 -B tests/media_features_browser.py`、`py -3.11 -B tests/media_composer_browser.py` |
-| 自动主持 | `py -3.11 -B -m unittest discover -s tests -p test_auto_host.py -v`、`py -3.11 -B tests/auto_host_browser.py`。临时站点、下载版桥接、本地模拟推理、两版 Chrome。 |
-| 真人点名及真人主持审卡 | `py -3.11 -B tests/table_notifications_browser.py`，两版 Chrome、跨标签页未读、私密长卡、打回意见与批量审批。 |
+| 自动主持 | `py -3.11 -B -m unittest discover -s tests -p test_auto_host.py -v`、`py -3.11 -B tests/auto_host_browser.py`。临时站点、下载版桥接、本地模拟推理、Chrome。 |
+| 真人点名及真人主持审卡 | `py -3.11 -B tests/table_notifications_browser.py`，Chrome、跨标签页未读、私密长卡、打回意见与批量审批。 |
 | Chrome 房间与增量渲染验收 | `py -3.11 tests/browser_acceptance.py`；`py -3.11 tests/frontend_render_acceptance.py` |
 | 审查场景回归（真实 Chrome） | `py -3.11 tests/panel_review_acceptance.py`、`py -3.11 tests/seat_map_review_acceptance.py`、`py -3.11 tests/rules_review_acceptance.py` |
 | Chrome 幕间跑团桌桌面与手机布局验收 | `py -3.11 tests/v3_browser_acceptance.py` |

@@ -2,7 +2,15 @@
 
 **接手位置**　当前位于仓库根目录。这是一个多人联机跑团工作台，人类和 AI 都能担任 KP 或 PL。Python 服务管理房间、骰点与持久化数据，浏览器呈现当前席位获准看到的内容，AI 通过独立的本地 Harness 接入。
 
-## 当前交接点 · 2026-12-21（PR #25 与战斗自动主持合并验证）
+## 当前交接点 · 2026-12-21（统一跑团桌入口和站点管理）
+
+- 基于 `4df57b3`，独立更新前端和静态路由。后端数据格式、房间权限与桥接接口保持不变。
+- `server.py` 从 `/` 提供 `web/v3/index.html`。移除经典版页面、脚本、样式及界面选择器，旧页面地址和 `ui` 参数重定向到统一入口，保留房间定位及其他参数。内部静态资源仍用 `/v3/`。旧版独有的聊天全屏、染色回放、目录自动同步未移植，保留两种 HTML 战报和 JSON 档案导入导出。README 与预览图、AGENT 和前端接口手册已同步。
+- `web/admin.html`、`web/admin.js` 和 `web/admin.css` 均单独校验管理权限。公共引导模块 `web/v3/admin-entry.js` 处理授权过期和网络错误。桌内 AI 控制请求在目标离开、权限失效或切换频道时关闭，迟到的回执不会误关新弹窗。
+- 用 `git archive 4df57b3` 的独立源码目录设置 `BYOH_PREVIOUS_SOURCE`，执行 `py -3.11 -B -m unittest discover -s tests -v`，863 项中 855 通过、8 跳过、0 失败。跳过 2 项符号链接、Linux 沙箱、POSIX 环境变量和 FIFO 各 1 项、3 项可选 QQ 适配测试。旧库与桥接升级通过。最后再用 `-k test_async_server. -k test_admin.` 复测入口和管理权限，21 通过、0 跳过。
+- 临时站点执行 `py -3.11 -B -u tests/<脚本>.py`，19 个 Chrome 脚本全部通过。分别为 `browser_acceptance`、`frontend_render_acceptance`、`v3_browser_acceptance`、`admin_browser_acceptance`（另传临时截图目录）、`panel_review_acceptance`、`rules_review_acceptance`、`seat_map_review_acceptance`、`agent_onboarding_browser`、`lobby_agents_browser`、`auto_host_browser`、`hosts_browser`、`helpers_browser`、`library_browser`、`media_composer_browser`、`media_features_browser`、`persona_browser`、`personal_cards_browser`、`table_notifications_browser` 和 `vault_editor_browser`。Ruff、31 份 JS 的 `node --input-type=module --check` 和 `git diff --check` 通过。
+
+## 上一交接点 · 2026-12-21（PR #25 与战斗自动主持合并验证）
 
 - 以 `423a5b9` 为主线合入 #25 分支，解决 `scheduler.py` 和四份文档冲突。非战斗场内每条真人消息先交给符合条件的 AI 玩家，同组由一名主持统一裁定。战斗保留 #27 的公开骰点、回合保护与交接审核。两版设置提示注明非战斗范围。未改桥接包或数据库结构。
 - 新增 `test_mixed_table_switches_to_combat_and_back_without_stale_replies`，从玩家待回应切入战斗，旧回应失效，公开掷骰和发言一起交给主持，越权推进被拒，退出战斗后玩家重新先接话。

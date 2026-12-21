@@ -82,7 +82,6 @@ export function bringAgent({ current, rooms, target, onMove, onAuthInvalid } = {
               fallbackText: agent.name || "",
               kind: "ai",
               allowReset: true,
-              variant: "v3",
               triggerEl: editAvatar,
               onAuthInvalid,
               onUpload: (file, opts) => mediaClient.uploadAgentAvatar(agent.id, file, opts),

@@ -250,7 +250,6 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
   const stage = createStageTimeline({
     roomId,
     act,
-    variant: "v3",
     onAuthInvalid: safeAuthInvalid,
     onRefreshView: refreshRoomView,
     onOpenQuickDice: () => select("dice"),
@@ -331,7 +330,6 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
     activeBackdropDialog = openBackdropDialog({
       roomName: view.name || "当前战役",
       desktopBackground: view.desktopBackground,
-      variant: "v3",
       host: page,
       triggerEl,
       onAuthInvalid: safeAuthInvalid,
@@ -395,7 +393,6 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
     sheet: createSheetPanel({
       act,
       roomId,
-      variant: "v3",
       onAuthInvalid: safeAuthInvalid,
       onRefreshView: refreshRoomView,
       actionId: () => uid("vault-import"),
@@ -410,7 +407,6 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
       act,
       roomId,
       user,
-      variant: "v3",
       onAuthInvalid: safeAuthInvalid,
       onRefreshView: refreshRoomView,
       onOpenBackdrop: () => openBackdrop(backdropBtn),

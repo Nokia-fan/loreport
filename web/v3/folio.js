@@ -1,6 +1,4 @@
 import { api } from "/v3/js/api.js";
-import { createUiSwitcher } from "/v3/js/contract.js";
-import { handleUiQueryOverride, parseRoomIdFromLocation } from "/ui-versions.js";
 import { closeModal } from "/v3/js/dom.js";
 import { guardVaultHashNavigation } from "/character-vault-ui.js";
 import { mediaClient, sanitizeMediaUrl } from "/media-shared.js";
@@ -191,7 +189,6 @@ function profile(user, { accountBtn, current } = {}) {
         fallbackText: user.name || "",
         kind: "human",
         allowReset: true,
-        variant: "v3",
         host: page,
         triggerEl: changeBtn,
         onAuthInvalid: handleAuthExpired,
@@ -241,7 +238,7 @@ function profile(user, { accountBtn, current } = {}) {
     el("div", { class: "profile-head" }, avatarNode, el("p", { class: "profile-name" }, user.name)),
     el("div", { class: "profile-avatar-actions" }, changeBtn, resetBtn),
   );
-  if (user.isAdmin) area.append(el("a", { class: "text-link", href: "/admin?ui=v3" }, "站点管理", glyph("go")));
+  if (user.isAdmin) area.append(el("a", { class: "text-link", href: "/admin" }, "站点管理", glyph("go")));
   area.append(action("退出登录", logOut, "outline", "enter"));
   dialog.showModal();
 }
@@ -277,22 +274,22 @@ async function show(intent = "") {
     const session = await api.getMe();
     if (!current()) return;
     const { user, settings = {}, rooms } = session;
-    const roomId = parseRoomIdFromLocation();
     const url = new URL(location.href);
+    const roomHash = url.hash.match(/^#\/?room\/([^/?#]+)/);
+    const roomId = roomHash ? decodeURIComponent(roomHash[1]) : url.searchParams.get("room")?.trim();
     if (url.searchParams.has("room")) {
       url.searchParams.delete("room");
       if (roomId) url.hash = "room/" + encodeURIComponent(roomId);
       history.replaceState(null, "", url);
     }
-    const versions = createUiSwitcher("v3", { roomId });
     const start = brand();
     const help = action(el("span", null, "玩法说明"), guide, "quiet help-key", "book");
     help.setAttribute("aria-label", "玩法说明");
-    const nav = el("div", { class: "nav-tools" }, versions, help);
+    const nav = el("div", { class: "nav-tools" }, help);
     bar.append(start, nav);
     const mode = user ? (roomId ? "table" : "club") : "guest";
     document.body.dataset.view = mode;
-    document.title = "幕间 · Loreport 在线跑团";
+    document.title = (settings.siteName || "幕间") + " · Loreport 在线跑团";
     if (!user) {
       const showLogin = (next) => signIn(settings || {}, current, next);
       const play = action("登录", () => showLogin(), "solid login");
@@ -361,28 +358,26 @@ async function show(intent = "") {
   }
 }
 
-if (!handleUiQueryOverride("v3")) {
-  document.querySelector(".skip").onclick = (e) => {
-    e.preventDefault();
-    page.focus();
-  };
-  window.addEventListener("hashchange", (event) => {
-    if (guardVaultHashNavigation(event)) void show();
-  });
-  window.addEventListener("pagehide", () => {
-    navigation++;
-    cleanup?.();
-    cleanup = null;
-    closeAllMediaDialogs();
-    closeModal();
-    page.replaceChildren();
-    bar.replaceChildren();
-  });
-  window.addEventListener("pageshow", (e) => {
-    if (e.persisted) show();
-  });
-  accounts?.addEventListener("message", (e) => {
-    if (e.data === "change") show();
-  });
-  show();
-}
+document.querySelector(".skip").onclick = (e) => {
+  e.preventDefault();
+  page.focus();
+};
+window.addEventListener("hashchange", (event) => {
+  if (guardVaultHashNavigation(event)) void show();
+});
+window.addEventListener("pagehide", () => {
+  navigation++;
+  cleanup?.();
+  cleanup = null;
+  closeAllMediaDialogs();
+  closeModal();
+  page.replaceChildren();
+  bar.replaceChildren();
+});
+window.addEventListener("pageshow", (e) => {
+  if (e.persisted) show();
+});
+accounts?.addEventListener("message", (e) => {
+  if (e.data === "change") show();
+});
+show();

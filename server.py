@@ -9,7 +9,6 @@ import html
 import io
 import ipaddress
 import json
-import mimetypes
 import os
 import re
 import time
@@ -47,28 +46,16 @@ from storage import (
 WEB = Path(__file__).resolve().parent / "web"
 PUBLIC_FILES = frozenset(
     {
-        "index.html",
-        "app.js",
         "agents.js",
         "helpers.js",
         "helpers.css",
         "library.js",
         "mentions.js",
         "host-wake.js",
-        "ui-versions.js",
         "seat-permissions.js",
         "card-review.js",
         "table-alerts.css",
         "library.css",
-        "style.css",
-        "room.js",
-        "room.css",
-        "game.js",
-        "game.css",
-        "scenes.js",
-        "scenes.css",
-        "lobby-events.js",
-        "loreport-icon.svg",
         "character-vault.js",
         "character-vault-ui.js",
         "character-vault.css",
@@ -78,12 +65,14 @@ PUBLIC_FILES = frozenset(
     }
 )
 ADMIN_FILES = {
-    "/admin": "index.html",
-    "/admin/": "index.html",
+    "/admin": "admin.html",
+    "/admin/": "admin.html",
     "/admin.js": "admin.js",
     "/admin.css": "admin.css",
-    "/admin-v3.css": "admin-v3.css",
 }
+LEGACY_UI_PATHS = frozenset({
+    "/index.html", "/v2", "/v2/", "/v2/index.html", "/v3", "/v3/", "/v3/index.html",
+})
 UI_MIME_TYPES = {
     ".html": "text/html; charset=utf-8",
     ".css": "text/css; charset=utf-8",
@@ -196,9 +185,17 @@ def _etag_matches(header_value, etag):
     return False
 
 
-def _resolve_ui_asset(version, sub):
-    if not sub:
-        sub = "index.html"
+def _ui_redirect(path, query):
+    # Keep unrelated parameters byte-for-byte. A redirect without a fragment
+    # inherits the caller's #room, #cards or #agents deep link.
+    clean = "&".join(part for part in query.split("&") if unquote(part.partition("=")[0]) != "ui")
+    if path in LEGACY_UI_PATHS or query != clean:
+        target = "/admin" if path in ("/admin", "/admin/") else "/"
+        return target + ("?" + clean if clean and "\r" not in clean and "\n" not in clean else "")
+    return None
+
+
+def _resolve_ui_asset(sub):
     if "\\" in sub or "\x00" in sub or sub.startswith("/") or "//" in sub:
         raise LookupError()
     parts = sub.split("/")
@@ -207,7 +204,7 @@ def _resolve_ui_asset(version, sub):
     mime = UI_MIME_TYPES.get(Path(sub).suffix.lower())
     if not mime:
         raise LookupError()
-    root = (WEB / version).resolve()
+    root = (WEB / "v3").resolve()
     if not root.is_dir():
         raise LookupError()
     file = (root / sub).resolve()
@@ -1195,36 +1192,27 @@ class Handler:
         if not path.startswith("/api/"):
             if post:
                 raise LookupError()
-            if path in ("/v2", "/v2/", "/v2/index.html", "/v3"):
-                query = urlsplit(self.path).query
-                location = "/v3/" + (
-                    "?" + query
-                    if query and "\r" not in query and "\n" not in query
-                    else ""
-                )
-                return self.send(
-                    302, b"", "text/plain; charset=utf-8", {"Location": location}
-                )
-            if path.startswith("/v3/"):
-                _, version, sub = path.split("/", 2)
-                file, mime = _resolve_ui_asset(version, sub)
-                return self.send(200, file.read_bytes(), mime)
             if path in ADMIN_FILES:
                 with app.db.transaction() as con:
                     admin.require_admin(app.user(con, session))
-                rel = ADMIN_FILES[path]
-            else:
-                rel = "index.html" if path == "/" else path[1:]
+            if path in LEGACY_UI_PATHS or path in ("/", "/admin", "/admin/"):
+                if location := _ui_redirect(path, urlsplit(self.path).query):
+                    return self.send(
+                        302, b"", "text/plain; charset=utf-8", {"Location": location}
+                    )
+            if path == "/" or path.startswith("/v3/"):
+                sub = "index.html" if path == "/" else path.removeprefix("/v3/")
+                file, mime = _resolve_ui_asset(sub)
+                return self.send(200, file.read_bytes(), mime)
+            rel = ADMIN_FILES.get(path)
+            if rel is None:
+                rel = path.removeprefix("/")
                 if rel not in PUBLIC_FILES:
                     raise LookupError()
             file = (WEB / rel).resolve()
             if not file.is_relative_to(WEB) or not file.is_file():
                 raise LookupError()
-            return self.send(
-                200,
-                file.read_bytes(),
-                mimetypes.guess_type(rel)[0] or "application/octet-stream",
-            )
+            return self.send(200, file.read_bytes(), UI_MIME_TYPES[file.suffix])
         library = LIBRARY_ROUTE.fullmatch(path)
         if library:
             if post != bool(library[2]):

@@ -2,29 +2,23 @@
 
 from base64 import b64encode
 
-from browser_acceptance import launch_browser, local_server
+from browser_acceptance import launch_browser, local_server, register
 from media_features_browser import (
     api_post,
     make_avatar_png,
-    register_classic,
 )
 from playwright.sync_api import expect, sync_playwright
 
 
-def composer(page, base, room, variant):
-    path = "?ui=classic" if variant == "classic" else f"{variant}/"
-    page.goto(f"{base}{path}#room/{room}")
-    if variant == "classic":
-        text = page.locator('[data-form="chat"] textarea')
-        send = page.locator('[data-form="chat"] button[type="submit"]')
-        def channel(name):
-            return page.locator(f'button[data-channel="{name}"]')
-    else:
-        text = page.get_by_test_id("composer-input")
-        send = page.get_by_test_id("composer-send")
-        def channel(name):
-            labels = {"ic": "场内", "ooc": "场外"}
-            return page.get_by_role("button", name=labels[name], exact=True)
+def composer(page, base, room):
+    page.goto(f"{base}#room/{room}")
+    text = page.get_by_test_id("composer-input")
+    send = page.get_by_test_id("composer-send")
+
+    def channel(name):
+        labels = {"ic": "场内", "ooc": "场外"}
+        return page.get_by_role("button", name=labels[name], exact=True)
+
     expect(text).to_be_visible()
     return text, send, channel
 
@@ -36,19 +30,19 @@ def wait_for_ready_image(page, image):
     expect(page.get_by_test_id("composer-attach-item")).to_have_attribute("data-status", "ready")
 
 
-def run_cases(browser, base, variant, scenario):
-    viewport = {"width": 390, "height": 844} if variant == "v3" else {"width": 1440, "height": 900}
+def run_cases(browser, base, device, scenario):
+    viewport = {"width": 390, "height": 844} if device == "mobile" else {"width": 1440, "height": 900}
     with browser.new_context(viewport=viewport) as context:
         page = context.new_page()
         page.set_default_timeout(5000)
-        register_classic(page, base, f"{variant}-{scenario}")
+        register(page, base, f"{device}-{scenario}")
         room = api_post(page, f"{base}api/rooms", {"name": "Composer review", "ruleset": "coc"}).json()["id"]
-        text, send, channel = composer(page, base, room, variant)
+        text, send, channel = composer(page, base, room)
         image = make_avatar_png((30, 40, 50), (100, 120, 140))
         action_url = f"**/api/rooms/{room}/action"
         room_url = f"{base}api/rooms/{room}"
         if scenario == "retry":
-            sent_text = "" if variant == "v3" else "Sent once with a clue"
+            sent_text = "" if device == "mobile" else "Sent once with a clue"
             ids = []
 
             def commit_and_drop_response(route):
@@ -134,16 +128,25 @@ def run_cases(browser, base, variant, scenario):
             assert len(sent) == 1 and len(sent[0]["attachments"]) == 1
         elif scenario == "readonly":
             text.fill("IC draft")
-            channel("system").click()
+            # Archiving makes IC read-only without discarding either channel's draft.
+            archive = api_post(page, room_url + "/action", {
+                "id": "archive", "op": "room.archive", "data": {"archived": True},
+            })
+            assert archive.ok
+            expect(text).to_be_disabled()
             channel("ooc").click()
             expect(text).to_have_value("")
             text.fill("OOC draft")
-            channel("system").click()
             channel("ic").click()
+            expect(text).to_be_disabled()
+            unarchive = api_post(page, room_url + "/action", {
+                "id": "unarchive", "op": "room.archive", "data": {"archived": False},
+            })
+            assert unarchive.ok
+            expect(text).to_be_enabled()
             expect(text).to_have_value("IC draft")
-            assert not page.evaluate(
-                "(room) => sessionStorage.getItem('loreport_draft:' + room + ':system')", room
-            )
+            channel("ooc").click()
+            expect(text).to_have_value("OOC draft")
         elif scenario == "discard":
             with page.expect_response(f"**/api/rooms/{room}/attachments") as uploaded:
                 wait_for_ready_image(page, image)
@@ -160,7 +163,7 @@ def run_cases(browser, base, variant, scenario):
                 page, f"{room_url}/action", {"id": "combat", "op": "game.mode", "data": {"mode": "combat"}},
             )
             assert mode.ok, mode.text()
-            composer(page, base, room, variant)
+            composer(page, base, room)
             portrayal = page.get_by_test_id("composer-portrayal-select")
             expect(portrayal).to_be_hidden()
             for op, data in (
@@ -190,21 +193,21 @@ def run_cases(browser, base, variant, scenario):
 
 
 def main():
-    cases = [("classic", "readonly"), ("v3", "edit_text_only")]
-    for variant in ("classic", "v3"):
-        cases.extend((variant, scenario) for scenario in ("retry", "edit", "validate", "combat", "discard"))
+    cases = [("desktop", "readonly"), ("mobile", "edit_text_only")]
+    for device in ("desktop", "mobile"):
+        cases.extend((device, scenario) for scenario in ("retry", "edit", "validate", "combat", "discard"))
     failures = []
     with local_server() as base, sync_playwright() as playwright:
         browser = launch_browser(playwright)
         try:
-            for variant, scenario in cases:
+            for device, scenario in cases:
                 try:
-                    run_cases(browser, base, variant, scenario)
+                    run_cases(browser, base, device, scenario)
                 except AssertionError as exc:
-                    failures.append(f"{variant} {scenario}: {exc}")
-                    print(f"FAIL {variant} {scenario}: {exc}", flush=True)
+                    failures.append(f"{device} {scenario}: {exc}")
+                    print(f"FAIL {device} {scenario}: {exc}", flush=True)
                 else:
-                    print(f"PASS {variant} {scenario}", flush=True)
+                    print(f"PASS {device} {scenario}", flush=True)
         finally:
             browser.close()
     assert not failures, "\n".join(failures)

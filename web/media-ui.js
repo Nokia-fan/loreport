@@ -1,7 +1,7 @@
 /**
  * Loreport Shared Media Layer — Safe DOM UI Components
  *
- * Shared across Classic (/), Desk V3 (/v3/), and My AI (/agents.js).
+ * Shared by the table, lobby, and My AI.
  * All user-controlled strings are set exclusively via textContent / DOM properties.
  */
 
@@ -68,16 +68,10 @@ function dom(tag, props = null, ...children) {
   return node;
 }
 
-export function detectUiVariant() {
-  if (typeof document === "undefined") return "classic";
-  if (document.body?.id === "desk") return "v3";
-  return "classic";
-}
-
 function resolveDialogHost(explicitHost) {
   if (explicitHost && explicitHost.isConnected) return explicitHost;
-  const v3Main = document.querySelector("#desk #main");
-  if (v3Main && v3Main.isConnected) return v3Main;
+  const main = document.querySelector("#desk #main");
+  if (main && main.isConnected) return main;
   return document.body;
 }
 
@@ -637,7 +631,7 @@ let activeLightboxDialog = null;
 export function openImageLightbox(
   attachments,
   startIndex = 0,
-  { triggerEl = null, variant = detectUiVariant(), host = null } = {}
+  { triggerEl = null, host = null } = {}
 ) {
   const list = normalizeAttachments(attachments);
   if (!list.length) return null;
@@ -716,7 +710,6 @@ export function openImageLightbox(
     "dialog",
     {
       class: "lp-dialog lp-lightbox",
-      "data-variant": variant,
       "data-testid": "image-lightbox",
       "aria-label": "查看大图",
     },
@@ -824,7 +817,6 @@ export function openAvatarDialog({
   onSaved = null,
   onAuthInvalid = null,
   triggerEl = null,
-  variant = detectUiVariant(),
   host = null,
 } = {}) {
   let selectedFile = null;
@@ -900,7 +892,6 @@ export function openAvatarDialog({
     "dialog",
     {
       class: "lp-dialog lp-avatar-dialog",
-      "data-variant": variant,
       "data-testid": "avatar-dialog",
       "aria-labelledby": "lp-avatar-dialog-title",
     },
@@ -1286,7 +1277,6 @@ export function openNpcManagerDialog({
   onAuthInvalid = null,
   client = defaultMediaClient,
   triggerEl = null,
-  variant = detectUiVariant(),
   host = null,
 } = {}) {
   let list = Array.isArray(npcs) ? npcs.map((n) => ({ ...n })) : [];
@@ -1325,7 +1315,6 @@ export function openNpcManagerDialog({
     "dialog",
     {
       class: "lp-dialog lp-npc-dialog",
-      "data-variant": variant,
       "data-testid": "npc-manager-dialog",
       "aria-labelledby": "lp-npc-dialog-title",
     },
@@ -1426,7 +1415,6 @@ export function openNpcManagerDialog({
       fallbackText: npc.name,
       kind: "npc",
       host,
-      variant,
       triggerEl: btnEl,
       onAuthInvalid,
       onUpload: async (file, { requestId }) => {
@@ -1651,7 +1639,6 @@ export function openBackdropDialog({
   onChanged = null,
   onAuthInvalid = null,
   triggerEl = null,
-  variant = detectUiVariant(),
   host = null,
 } = {}) {
   let state = normalizeDesktopBackground(desktopBackground);
@@ -1686,7 +1673,6 @@ export function openBackdropDialog({
     "dialog",
     {
       class: "lp-dialog lp-backdrop-dialog",
-      "data-variant": variant,
       "data-testid": "backdrop-dialog",
       "aria-labelledby": "lp-backdrop-dialog-title",
     },
