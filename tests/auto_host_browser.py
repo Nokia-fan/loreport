@@ -20,6 +20,15 @@ def run(base, browser, version):
     page.goto(base + (version + "/" if version != "classic" else "") + "?ui=" + version + "#room/" + rid)
     if version == "v3":
         page.get_by_role("navigation", name="桌上工具").get_by_role("button", name="团务").click()
+        expect(page.get_by_label("其他公频连发上限")).to_have_value("4")
+        expect(page.get_by_label("私聊 AI 连发上限")).to_have_value("3")
+    else:
+        page.get_by_role("button", name="房间设置").click()
+        expect(page.locator("input[name=publicLimit]")).to_have_value("4")
+        expect(page.locator("input[name=privateLimit]")).to_have_value("3")
+    expect(page.get_by_text("本桌有 1 名 AI 玩家。非战斗场内每条真人消息单独计算", exact=False)).to_be_visible()
+    if version == "classic":
+        page.keyboard.press("Escape")
 
     def edit():
         if version == "classic":

@@ -31,6 +31,39 @@ class MoveMentionTests(unittest.TestCase):
         token = self.redeem(self.pair(agent)["code"])["token"]
         return agent, token, self.enter(token, self.target(token))
 
+    def test_auto_host_waits_for_moving_player_and_rejects_late_transfer(self):
+        for late in (False, True):
+            with self.subTest(late=late):
+                agent, token, _ = self.online_agent("Echo" + str(late))
+                rid = self.make_room()
+                kp = self.owner.action(rid, "seat.add", {"name": "主持", "role": "kp"})
+                credential = kp["credential"]
+                manifest = self.owner.api("/api/bridge/identify", {"credential": credential})
+                host = self.owner.api("/api/bridge/connect", {
+                    "credential": credential, "manifest": manifest,
+                })["lease"]
+                sid = self.action(agent, "room", room=rid)["activeSeat"]
+                trigger = self.owner.action(rid, "chat.send", {
+                    "channel": "ic", "text": "请先查看", "mentions": [sid, kp["seat"]],
+                })
+                self.assertIn("connecting", [r["status"] for r in trigger["agentMentions"]])
+                self.assertFalse(self.state(host)["jobs"])
+                if late:
+                    import time
+                    with patch("scheduler.time.time", return_value=time.time() + AGENT_MOVE_TTL + 1):
+                        turn, = self.state(host)["jobs"]
+                        self.reply(host, turn["id"], "已裁定")
+                lease = self.enter(token, self.target(token))
+                if not late:
+                    job, = self.state(lease)["jobs"]
+                    self.assertEqual(job["event"]["id"], trigger["id"])
+                    self.assertFalse(self.state(host)["jobs"])
+                    self.reply(lease, job["id"], "已查看")
+                    turn, = self.state(host)["jobs"]
+                    self.reply(host, turn["id"], "已裁定")
+                self.assertFalse(self.state(lease)["jobs"])
+                self.assertFalse(self.state(host)["jobs"])
+
     def test_move_defers_first_mention_and_repeated_write_is_idempotent(self):
         agent, token, old_lease = self.online_agent()
         rid = self.make_room()

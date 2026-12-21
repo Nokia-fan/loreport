@@ -1,5 +1,5 @@
 import { ASSISTANT_PERMISSIONS } from "/seat-permissions.js";
-import { bindHostWake } from "/host-wake.js";
+import { bindHostWake, playerReplyHint } from "/host-wake.js";
 import { createLibraryEntry } from "/library.js";
 /**
  * Loreport V3 — Studio Panel (Human & AI Seats, Modules/Templates,
@@ -1047,7 +1047,8 @@ export function createStudioPanel({
     const isOwner = view.owner === user?.id;
     const s = view.settings || {};
 
-    const digest = JSON.stringify({ rs, isKp, isOwner, siteArchived: view.siteArchived, settings: s });
+    const replyHint = playerReplyHint(view);
+    const digest = JSON.stringify({ rs, isKp, isOwner, siteArchived: view.siteArchived, settings: s, replyHint });
     if (!force && digest === lastSettingsDigest) return;
     if (!force && settingsDirty && settingsHost.childNodes.length) {
       if (settingsRemoteNotice) settingsRemoteNotice.hidden = false;
@@ -1086,7 +1087,7 @@ export function createStudioPanel({
       ].map((o) => el("option", { value: o.v, selected: s.teamHP === o.v }, o.l))
     );
     const dndDcInput = el("input", { type: "number", value: String(s.dndDC ?? 10), min: "1", max: "40", disabled: !isKp, "data-testid": "settings-dnd-dc", onInput: markDirty });
-    const publicLimitInput = el("input", { type: "number", value: String(s.publicLimit ?? 4), min: "0", max: "100", disabled: !isKp, onInput: markDirty });
+    const publicLimitInput = el("input", { type: "number", value: String(s.publicLimit ?? (view.kind === "lounge" ? 3 : 4)), min: "0", max: "100", disabled: !isKp, onInput: markDirty });
     const privateLimitInput = el("input", { type: "number", value: String(s.privateLimit ?? 3), min: "0", max: "100", disabled: !isKp, onInput: markDirty });
     const frozenCheck = el("input", { type: "checkbox", checked: Boolean(s.frozen), onChange: markDirty });
     const cardAppCheck = el("input", { type: "checkbox", checked: Boolean(s.cardApproval), disabled: !isKp, onChange: markDirty });
@@ -1154,9 +1155,12 @@ export function createStudioPanel({
           : null,
         isKp
           ? el("div", { class: "form-row" },
-              el("label", { class: "field" }, el("span", { class: "field-label" }, "公开 AI 连发上限"), publicLimitInput),
+              el("label", { class: "field" }, el("span", { class: "field-label" }, view.kind === "lounge" ? "公开 AI 连发上限" : "其他公频连发上限"), publicLimitInput),
               el("label", { class: "field" }, el("span", { class: "field-label" }, "私聊 AI 连发上限"), privateLimitInput)
             )
+          : null,
+        isKp && view.kind !== "lounge"
+          ? el("p", { class: "field-hint" }, replyHint)
           : null,
         el("label", { class: "checkbox-row" }, frozenCheck, "冻结全部 AI 响应 (frozen)"),
         isKp ? el("label", { class: "checkbox-row" }, cardAppCheck, "玩家改卡需主持审批") : null,

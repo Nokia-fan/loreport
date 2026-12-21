@@ -133,6 +133,8 @@ class WakeMentionTests(unittest.TestCase):
         self.assertEqual(rejected.exception.code, 403)
 
     def test_human_mention_replaces_unconsumed_ai_mention(self):
+        # Reserve the speaker, its tool send, and the AI-to-AI mention.
+        self.act("room.settings", publicLimit=3)
         source, target = self.seat("Speaker"), self.seat("Echo")
         speaker, echo = self.connect(source), self.connect(target)
         self.act("ai.wake", seat=source["seat"])
@@ -325,18 +327,22 @@ class WakeMentionTests(unittest.TestCase):
         self.act("room.settings", publicLimit=2)
 
         seed = self.send("我们在钟楼下汇合。", "ic")
-        jobs_all = [self.jobs(lease) for lease in (lease_a, lease_b, lease_g)]
+        # Every eligible player can respond, even with a smaller legacy
+        # public limit. A later arrival is idle for the OOC isolation check.
+        idle = self.connect(self.seat("Later", wake="free"))
+        leases = (lease_a, lease_b, lease_g, idle)
+        jobs_all = [self.jobs(lease) for lease in leases]
         active_pairs = [
             (lease, jobs[0])
-            for lease, jobs in zip((lease_a, lease_b, lease_g), jobs_all)
+            for lease, jobs in zip(leases, jobs_all)
             if jobs
         ]
         idle_leases = [
             lease
-            for lease, jobs in zip((lease_a, lease_b, lease_g), jobs_all)
+            for lease, jobs in zip(leases, jobs_all)
             if not jobs
         ]
-        self.assertEqual(len(active_pairs), 2)
+        self.assertEqual(len(active_pairs), 3)
         self.assertEqual(len(idle_leases), 1)
         for _, job in active_pairs:
             self.assertEqual(job["channel"], "ic")
@@ -358,7 +364,7 @@ class WakeMentionTests(unittest.TestCase):
         for idx, (lease, job) in enumerate(active_pairs, start=1):
             receipt = self.reply(lease, job["id"], f"场内回复 {idx}")
             self.assertIn("eventId", receipt)
-        for lease in (lease_a, lease_b, lease_g):
+        for lease in leases:
             self.assertEqual(self.jobs(lease), [])
 
     def test_ooc_mention_queues_behind_active_multi_agent_ic_job_without_cancelling(self):

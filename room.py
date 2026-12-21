@@ -983,7 +983,7 @@ class Commands:
                             "status": "not_sent", "reason": "already_waiting" if remaining else "offline"
                         }
                     continue
-                connecting[sid] = candidate
+                connecting[sid] = remaining
             if sid in named:
                 eligible[sid] = "mention"
             elif private and sid in room["threads"][channel[3:]]["members"]:
@@ -1003,7 +1003,7 @@ class Commands:
         delivered, deferred = scheduler.on_event(room, event, eligible, connecting=connecting)
         for sid, job in deferred.items():
             remaining = runtime.queue_move_mention(
-                agent_move_key(room, connecting[sid]), job, access_revision
+                agent_move_key(room, room["seats"][sid]), job, access_revision
             )
             if remaining:
                 delivered[sid]["expiresInMs"] = remaining

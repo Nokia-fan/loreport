@@ -23,3 +23,8 @@ export function bindHostWake(view, seat, role, wake, hint) {
   });
   refresh();
 }
+
+export function playerReplyHint(view) {
+  const count = (view.seats || []).filter((s) => s.kind === "ai" && s.role === "pl").length;
+  return `本桌有 ${count} 名 AI 玩家。非战斗场内每条真人消息单独计算，符合唤醒条件的玩家各可回应一次，自动主持最后接一次。其他公频连发上限设为 0 时也会关闭自动接话。`;
+}

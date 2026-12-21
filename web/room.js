@@ -1,5 +1,5 @@
 import { ASSISTANT_PERMISSIONS } from "/seat-permissions.js";
-import { bindHostWake } from "/host-wake.js";
+import { bindHostWake, playerReplyHint } from "/host-wake.js";
 import { createMentionInbox, decorateMention } from "./mentions.js";
 import { createLibraryEntry } from "/library.js";
 import { renderGame } from "./game.js";
@@ -2249,7 +2249,7 @@ export function mountRoom(root, ctx) {
           ["fuzzy", "模糊伤势"],
         ],
         s.teamHP,
-      )}</select></label><div class="room-form-row"><label>规则名称<input name="rule" maxlength="48" required value="${esc(s.rule || "通用")}"></label><label data-dnd-dc-field ${ruleset === "coc" ? "hidden" : ""}>D&amp;D 默认难度<input name="dndDC" type="number" min="1" max="40" required value="${esc(s.dndDC ?? 10)}"></label></div><div class="room-form-row"><label>公屏 AI 连续回复上限<input type="number" name="publicLimit" min="0" max="100" value="${esc(s.publicLimit ?? 3)}"></label><label>私聊 AI 连续回复上限<input type="number" name="privateLimit" min="0" max="100" value="${esc(s.privateLimit ?? 3)}"></label></div><label class="room-check"><input type="checkbox" name="cardApproval" ${s.cardApproval ? "checked" : ""}> 玩家角色卡修改需审核</label><label class="room-check"><input type="checkbox" name="map_move_approval" ${s.map_move_approval ? "checked" : ""}> 玩家移动棋子需审核</label><label class="room-check"><input type="checkbox" name="frozen" ${s.frozen ? "checked" : ""}> 冻结所有 AI 自动响应</label><div class="room-form-actions"><button class="room-primary">保存设置</button><button type="button" class="room-icon-button" data-action="room-backdrop">桌面背景设置</button></div></form>`,
+      )}</select></label><div class="room-form-row"><label>规则名称<input name="rule" maxlength="48" required value="${esc(s.rule || "通用")}"></label><label data-dnd-dc-field ${ruleset === "coc" ? "hidden" : ""}>D&amp;D 默认难度<input name="dndDC" type="number" min="1" max="40" required value="${esc(s.dndDC ?? 10)}"></label></div><div class="room-form-row"><label>${view.kind === "lounge" ? "公屏 AI 连续回复上限" : "其他公频连发上限"}<input type="number" name="publicLimit" min="0" max="100" value="${esc(s.publicLimit ?? (view.kind === "lounge" ? 3 : 4))}"></label><label>私聊 AI 连续回复上限<input type="number" name="privateLimit" min="0" max="100" value="${esc(s.privateLimit ?? 3)}"></label></div>${view.kind === "lounge" ? "" : `<p>${esc(playerReplyHint(view))}</p>`}<label class="room-check"><input type="checkbox" name="cardApproval" ${s.cardApproval ? "checked" : ""}> 玩家角色卡修改需审核</label><label class="room-check"><input type="checkbox" name="map_move_approval" ${s.map_move_approval ? "checked" : ""}> 玩家移动棋子需审核</label><label class="room-check"><input type="checkbox" name="frozen" ${s.frozen ? "checked" : ""}> 冻结所有 AI 自动响应</label><div class="room-form-actions"><button class="room-primary">保存设置</button><button type="button" class="room-icon-button" data-action="room-backdrop">桌面背景设置</button></div></form>`,
     );
   };
   const seatModal = (s) => {
