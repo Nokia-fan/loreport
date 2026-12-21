@@ -2,7 +2,12 @@
 
 **接手位置**　当前位于仓库根目录。这是一个多人联机跑团工作台，人类和 AI 都能担任 KP 或 PL。Python 服务管理房间、骰点与持久化数据，浏览器呈现当前席位获准看到的内容，AI 通过独立的本地 Harness 接入。
 
-## 当前交接点 · 2026-12-21（PR #28 战棋权限、退场与模组建图）
+## 当前交接点 · 2026-12-21（PR #28 保护行动棋子与桥接摘要）
+
+- 基于 `32b2f08`。修改 `scenes.py`，AI 主持不能通过编辑绑定或增加替代棋子剥夺正在行动的玩家的控制权。桥接 `bridge/wake_transports.py` 优先发送棋子，跨图绑定清单放不下时标记 `alsoTruncated`，不发送不完整的退场参数。同步接口文档和回归用例。
+- 临时数据库，Python 3.11 执行 `PYTHONPATH=.:tests python -B -m unittest test_tactical test_scenes test_game test_bridge_live test_wake_transports test_turn_context test_auto_host`，177 通过、0 跳过。补充未绑定棋子替代用例后重跑 `PYTHONPATH=.:tests python -B -m unittest test_tactical`，22 通过、0 跳过。未部署。
+
+## 上一交接点 · 2026-12-21（PR #28 战棋权限、退场与模组建图）
 
 - 同步 [PR #29](https://github.com/hedanbaomi/loreport/pull/29) 合并后的主线 `97445e5`，保留统一根入口与战棋样式。处理 README、接口说明、交接记录和 `web/v3/index.html` 的冲突。战棋浏览器验收与实机脚本从根地址进入房间。用合并候选的干净归档执行 `py -3.11 -B -m unittest discover -s tests -v -k test_tactical. -k test_scenes. -k test_async_server. -k test_admin. -k test_invalid_tactical_create -k test_tactical_failure_reaches -k test_loopback_model_builds_and_uses_a_tactical_scene -k test_tactical_map_from_stdin_and_move_by_name -k test_helper_tactical_grid_shows_only_common_cells_and_legend`，56 通过、0 跳过。执行 `py -3.11 -B -u tests/tactical_browser.py --out <临时目录>`，四组通过，`py -3.11 -B -u tests/v3_browser_acceptance.py` 的桌面与手机流程均通过。
 

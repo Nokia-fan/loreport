@@ -370,6 +370,36 @@ class TacticalTests(unittest.TestCase):
         self.assertIsNone(project(snapshot, self.other))
         self.assertIsNone(project(snapshot, self.kp, public_only=True))
 
+    def test_ai_cannot_displace_a_fallback_actor(self):
+        self.act(self.kp, "game.unit", id="hero", name="旅人", seat="p")
+        self.create(tokens=[{"at": "A1", "seat": "p", "name": "旅人"}])
+        self.act(self.kp, "game.mode", mode="combat")
+        self.act(self.kp, "game.next")
+        ai = {**self.kp, "kind": "ai"}
+        for extra in ({"seat": "p"}, {"initiative": "hero"}):
+            with self.assertRaises(PermissionError):
+                self.act(ai, "scene.token", **self.map, name="替身", at="B1", **extra)
+        actor, = self.view(self.pl)["tokens"]
+        self.assertTrue(actor["canAct"])
+        self.act(ai, "scene.token", **self.map, id=actor["id"], status="祝福")
+        self.assertEqual(self.view(self.pl)["tokens"][0]["status"], "祝福")
+
+    def test_many_bindings_never_displace_the_current_actor(self):
+        self.act(self.kp, "game.unit", id="hero", name="旅人", seat="p")
+        for _ in range(70):
+            self.create(tokens=[{"at": "A1", "initiative": "hero"}])
+        self.act(self.kp, "game.mode", mode="combat")
+        self.act(self.kp, "game.next")
+        snapshot = scenes.project(self.room, self.kp)
+        compact = wake_transports._project_scene(snapshot, self.kp, budget=6000)
+        self.assertLessEqual(len(wake_transports._encode(compact)), 6000)
+        actor, = compact["tokens"]
+        self.assertEqual(actor["id"], compact["current"])
+        self.assertTrue(actor["alsoTruncated"])
+        self.assertNotIn("also", actor)
+        detail = wake_transports._project_scene(snapshot, self.kp, budget=16000)
+        self.assertEqual(len(detail["tokens"][0]["also"]), 69)
+
     def test_maximum_map_respects_model_byte_budget_and_keeps_priority_tokens(self):
         tokens = [{"name": "旅人", "at": tactical.label((i % 24, i // 24))} for i in range(64)]
         tokens[-2]["seat"] = "p"
@@ -486,6 +516,8 @@ class TacticalBridgeTests(unittest.TestCase):
             self.assertIn("game.unit_remove", prompt["context"]["tacticalGuide"])
             self.assertIn("Do not end", prompt["context"]["combatGuide"])
         for op, data in [
+            ("scene.token", dict(scene=board, id=hero["id"], initiative=None)),
+            ("scene.token", dict(scene=board, id=hero["id"], seat=None)),
             ("game.unit_remove", dict(id="hero", scene=board, token=hero["id"])),
             ("scene.remove", dict(scene=board, collection="tokens", id=hero["id"])),
             ("game.next", {}),

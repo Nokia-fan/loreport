@@ -506,6 +506,16 @@ def _turn_token(scene, unit):
     return candidates[0] if len(candidates) == 1 else None
 
 
+def _protected_actor(room, seat, scene, units):
+    game = room.get("game", {})
+    current = units.get(game.get("current"))
+    if ("tactical" in scene and seat.get("kind") == "ai" and current
+            and game.get("mode") == "combat" and not game.get("ended")
+            and (current.get("controller") or current.get("seat")) not in (None, seat["id"])):
+        return _turn_token(scene, current)
+    return None
+
+
 def _acting(room, seat, scene, token, units):
     """Player actions on a visible tactical token. Delegation grants no extra sight."""
     if seat.get("role") != "pl":
@@ -728,6 +738,18 @@ def _map_apply(room, seat, scene, action, data, emit):
             raise ValueError("棋子必须对其控制席位可见")
         if "tactical" in scene:
             tactical.place(scene, data, token, values)
+            protected = _protected_actor(room, seat, scene, units)
+            if protected and scene["id"] == _state(room)["active"]:
+                if token and token["id"] == protected:
+                    if any(token.get(k) != values[k] for k in ("seat", "initiative", "visibility")):
+                        raise PermissionError("主持裁定不能改变当前玩家棋子的控制或可见性")
+                else:
+                    # A second loose piece or a new explicit binding can displace a fallback actor.
+                    candidate = {**(token or {"id": None}), **values}
+                    pieces = [t for t in scene["tokens"] if t is not token] + [candidate]
+                    current = units[room["game"]["current"]]
+                    if _turn_token({**scene, "tokens": pieces}, current) != protected:
+                        raise PermissionError("主持裁定不能替换当前玩家棋子")
         if token:
             sight_changed = any(
                 token.get(k) != values.get(k)
@@ -885,12 +907,7 @@ def _map_apply(room, seat, scene, action, data, emit):
         if collection == "tokens":
             if not _token_visible(item, seat, units):
                 raise PermissionError("棋子不可见")
-            game = room.get("game", {})
-            current = units.get(game.get("current"))
-            if ("tactical" in scene and seat.get("kind") == "ai" and current
-                    and game.get("mode") == "combat" and not game.get("ended")
-                    and (current.get("controller") or current.get("seat")) not in (None, seat["id"])
-                    and _turn_token(scene, current) == item["id"]):
+            if item["id"] == _protected_actor(room, seat, scene, units):
                 raise PermissionError("主持裁定不能移除当前玩家棋子")
             _detach(scene, item, units)
             remove_token(scene, item)

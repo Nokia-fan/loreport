@@ -934,7 +934,7 @@ def _project_scene(scenes, me, *, budget=6000, public_only=False, visible_rolls=
             row = _fields(token, token_fields)
             if other_bindings and isinstance(row.get("initiative"), str):
                 if linked := other_bindings.get(row["initiative"]):
-                    row["also"] = linked
+                    row["alsoTruncated"] = True
             size = len(_encode(row)) + (1 if tokens else len(',"tokens":[]'))
             if size <= remaining:
                 tokens.append(row)
@@ -945,6 +945,15 @@ def _project_scene(scenes, me, *, budget=6000, public_only=False, visible_rolls=
             if len(tokens) == len(source):
                 out.pop("tokensTruncated", None)
             remaining = max(0, budget - len(_encode(out)))
+            # Reserve core token data first. Never give a partial retirement list.
+            for row in tokens:
+                if row.get("alsoTruncated"):
+                    linked = other_bindings[row["initiative"]]
+                    extra = len(_encode({"also": linked})) - len(_encode({"alsoTruncated": True}))
+                    if extra <= remaining:
+                        del row["alsoTruncated"]
+                        row["also"] = linked
+                        remaining -= extra
             visible = {t.get("id") for t in tokens}
             rolls = {r["id"] for r in visible_rolls if isinstance(r, dict) and "id" in r}
             cues = active.get("effects")
@@ -1197,6 +1206,7 @@ def tactical_instructions(turn):
                     '"token":"TOKEN_ID"}. Use token.initiative for UNIT_ID. Verify the receipt. '
                     'If the token lists also, include that exact list as data.also only for a confirmed '
                     'exit across those maps. Do not guess missing bindings or retry partial removals. '
+                    'If alsoTruncated is true, do not retire this unit until all bindings are available. '
                     'Never infer death from zero HP, unconsciousness or incapacitation alone. '
                     'Do not remove the acting player or advance their turn.'
                 )
