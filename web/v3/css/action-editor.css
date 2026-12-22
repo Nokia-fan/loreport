@@ -1,0 +1,55 @@
+.action-editor, .action-editor-row {
+  display: grid;
+  min-width: 0;
+  gap: 10px;
+  margin-block: 10px;
+}
+.action-editor-row {
+  grid-template-columns: repeat(auto-fit, minmax(min(135px, 100%), 1fr));
+  align-items: end;
+  padding: 12px;
+  border: 1px solid var(--v-border, #8886);
+  border-radius: 8px;
+  margin: 0;
+}
+.action-editor-row label:not([hidden]) {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  font-size: 13px;
+}
+.action-editor-notes { grid-column: 1 / -1; }
+.action-editor :is(input:not([type=checkbox]), select, textarea, button) {
+  box-sizing: border-box;
+  min-width: 0;
+  width: 100%;
+  padding: 7px;
+  color: inherit;
+  background: var(--v-input, transparent);
+  border: 1px solid var(--v-border, #8888);
+  border-radius: 6px;
+  font: inherit;
+}
+.action-editor textarea { resize: vertical; }
+.action-editor input[type=checkbox] { justify-self: start; margin: 5px 0; }
+.action-editor button { cursor: pointer; font-size: 13px; }
+.action-editor button:hover { border-color: currentColor; }
+.action-editor > button { width: fit-content; }
+.action-editor-advanced {
+  grid-column: 1 / -1;
+  min-width: 0;
+  font-size: 13px;
+}
+.action-editor-advanced > summary {
+  cursor: pointer;
+  padding: 6px 0;
+}
+.action-editor-advanced > div {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(145px, 100%), 1fr));
+  gap: 10px;
+  align-items: end;
+  margin-block: 6px;
+}
+.action-editor-advanced small { grid-column: 1 / -1; }
+.action-editor-row label[hidden] { display: none; }

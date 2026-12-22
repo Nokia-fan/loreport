@@ -15,6 +15,7 @@
 !loreport_cli/errors.py
 !loreport_cli/transport.py
 !loreport_cli/helper.py
+!loreport_cli/encounter.py
 !character_library.py
 !media.py
 !room.py
@@ -22,6 +23,13 @@
 !scheduler.py
 !game.py
 !scenes.py
+!tactical.py
+!tactical_assets.py
+!battle_rules.py
+!encounters.py
+!battle_effects.py
+!encounter_reviews.py
+!encounter_runtime.py
 !web/
 !web/**
 !bridge/
@@ -33,6 +41,10 @@
 !bridge/wake.py
 !bridge/wake_transports.py
 !bridge/turn_context.py
+!bridge/encounter_guide.py
+!bridge/player_cards.py
+!bridge/story.py
+!bridge/story_digest.py
 !bridge/persona.py
 !bridge/persona_files.py
 !bridge/dsh.py

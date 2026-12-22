@@ -2,8 +2,12 @@
 import { hasPerm, isRoomWritable, normalizeRuleset } from "./contract.js";
 import { el, openModal, toast } from "./dom.js";
 import { mountBoard, figure } from "./tactical-board.js";
-import { sideNames, vitals } from "./tactical-grid.js";
+import { canUploadArt, openArtLibrary } from "./tactical-assets.js";
+import { personalTheme, sideNames, vitals } from "./tactical-grid.js";
 import { button, cardControls, designMap, diceControls } from "./tactical-controls.js";
+
+import { waitingControl } from "./encounter-rolls.js";
+import { activeEffects, actionReceipt, actionText, manualOnly, rulings } from "./encounter-actions.js";
 
 const systems = { dnd: "D&D", coc: "CoC", custom: "自定义" };
 const actions = {
@@ -36,7 +40,7 @@ export function confirmUnitRemoval(view, unit, token = null) {
 
 export function createTacticalPanel({ act }) {
   const root = el("div", { class: "tool-card", hidden: true });
-  let dialog, current, digest;
+  let dialog, current, digest, library;
   function open() {
     const scene = activeMap(current);
     const modal = openModal({
@@ -56,22 +60,27 @@ export function createTacticalPanel({ act }) {
       current = view;
       const scene = activeMap(view);
       const create = hasPerm(view, "map") && isRoomWritable(view);
-      const key = JSON.stringify([scene?.id, scene?.name, scene?.tokens.length, create]);
+      const upload = canUploadArt(view);
+      const key = JSON.stringify([scene?.id, scene?.name, scene?.tokens.length, create, upload]);
       if (key !== digest) {
         digest = key;
-        root.hidden = !scene && !create;
+        root.hidden = !scene && !create && !upload;
         if (root.hidden) root.replaceChildren();
         else {
-          const heading = el("div", { class: "tool-card-head" },
+          const heading = el("div", { class: "tool-card-head tac-heading" },
             el("h3", { class: "tool-card-title" }, "战棋地图"),
+            upload ? button("战棋素材", () => { library = openArtLibrary(current, act); },
+              { class: "btn-xs", "data-testid": "tactical-assets" }) : null,
             create ? button("新建战棋", () => designMap(current, act),
               { class: "btn-xs", "data-testid": "tactical-design" }) : null);
           root.replaceChildren(heading, scene ?
             button("展开战棋 · " + scene.name + "（" + scene.tokens.length + "）", open,
               { class: "btn-room-accent btn-sm", "data-testid": "tactical-open" }) :
-            el("span", { class: "field-hint" }, "从先攻表布阵，或粘贴 AI 生成的战棋地图。"));
+            el("span", { class: "field-hint" }, create ? "从先攻表布阵，或粘贴 AI 生成的战棋地图。" :
+              "可先上传背景、棋子和地形图片，供本团主持布图。"));
         }
       }
+      library?.(view);
       dialog?.update(view, scene);
     },
   };
@@ -95,18 +104,47 @@ function mountBattle(modal, act, id) {
   const record = box("record");
   const queue = box("queue");
   const removal = box("removal");
-  const panel = box("panel", profile, modes, hint, options, confirm, result, record, queue, removal);
+  const skills = box("skills");
+  const rulingsBox = box("rulings");
+  const panel = box("panel", profile, skills, modes, hint, options, confirm, result, rulingsBox, record, queue, removal);
   main.append(panel);
   body.append(roster, main);
   let view, scene, game, system, grid, actor, target, routes, aim, dice;
   let mode = "inspect", digest, turnKey, settleKey, pending = false;
-  let seen;
+  let seen, actionIndex;
+  const encounter = () => game.encounters?.active;
+  function acting() {
+    const active = encounter();
+    if (!writable() || !actor || active?.waiting || active?.scene !== id || active.current !== actor.id ||
+        game.mode !== "combat" || game.ended) return null;
+    return active.actors.find(t => t.token === actor.id && t.canAct);
+  }
+  function renderSkills() {
+    const available = acting();
+    skills.replaceChildren();
+    if (!available?.actions.length) return;
+    const picker = el("select", { "aria-label": "角色动作", "data-testid": "encounter-action" },
+      el("option", { value: "" }, "选择角色动作…"),
+      available.actions.map((a, index) => {
+        const used = available.used?.includes(a.slot || "action");
+        return el("option", { value: index, disabled: used },
+          a.name + (used ? " · 已用" : game.reaction || manualOnly(a) ? " · 交主持" : ""));
+      }));
+    picker.value = mode === "skill" ? String(actionIndex) : "";
+    picker.addEventListener("change", () => {
+      actionIndex = Number(picker.value);
+      setMode(picker.value ? "skill" : "inspect");
+    });
+    skills.append(picker);
+  }
   const writable = () => isRoomWritable(view) && view.me.role !== "observer";
   const manager = () => writable() && hasPerm(view, "map");
   const label = key => actions[key][system === "coc" ? 1 : 0];
   const unit = t => game.initiative.find(u => u.id === t?.initiative);
-  const canMove = () => !!actor && writable() && (manager() || actor.canAct);
-  const canRoll = () => !!actor && writable() && (hasPerm(view, "combat") || actor.canAct);
+  const controlled = (t, types) => encounter()?.effects?.some(e => e.target === t?.id && types.includes(e.type));
+  const canMove = () => !encounter()?.waiting && !!actor && !controlled(actor, ["stasis", "immobile", "restrained"]) &&
+    writable() && (manager() || actor.canAct);
+  const canRoll = () => !encounter()?.waiting && !!actor && writable() && (hasPerm(view, "combat") || actor.canAct);
 
   async function submit(op, data) {
     if (pending || !card.isConnected) return;
@@ -147,7 +185,9 @@ function mountBattle(modal, act, id) {
     target = null;
     result.textContent = "";
     routes = mode === "move" ? grid.routes(actor) : null;
-    dice = mode !== "move" && mode !== "inspect" ? diceControls(system, mode, refresh) : null;
+    if (mode === "skill" && acting()?.actions[actionIndex]?.range === 0) target = grid.cells.get(actor.at);
+    if (mode !== "skill" && skills.firstChild) skills.firstChild.value = "";
+    dice = mode !== "move" && mode !== "inspect" && mode !== "skill" ? diceControls(system, mode, refresh) : null;
     options.replaceChildren(...(dice ? [dice.el] : []));
     refresh();
   }
@@ -182,6 +222,7 @@ function mountBattle(modal, act, id) {
       }, { "data-testid": "tactical-retire" });
       removal.append(retire);
     }
+    renderSkills();
     modes.replaceChildren(...Object.keys(actions).map(key =>
       button(label(key), () => setMode(key), { "data-mode": key, disabled: !actor && key !== "inspect" })));
     for (const node of roster.children) node.setAttribute("aria-pressed", String(node.dataset.id === actor?.id));
@@ -194,7 +235,8 @@ function mountBattle(modal, act, id) {
     for (const btn of modes.children) btn.setAttribute("aria-pressed", String(btn.dataset.mode === mode));
     const dest = target?.token;
     const info = dest && vitals(game, dest);
-    aim = dice ? grid.aim(actor, target, dice.radius()) : null;
+    aim = dice || mode === "skill" ? grid.aim(actor, target, dice?.radius(),
+      mode === "skill" ? acting()?.actions[actionIndex]?.area : null) : null;
     board.preview(actor, target, routes, aim);
     const lines = [];
     let valid = false;
@@ -213,6 +255,31 @@ function mountBattle(modal, act, id) {
         if (danger) lines.push("途经危险地形，请主持裁定。");
       } else lines.push(target ? cell + " · 无法到达" : "点选蓝色可达格，预览移动路径。");
       confirm.textContent = !manager() && view.settings?.map_move_approval ? "申请移动" : "确认移动";
+    } else if (mode === "skill") {
+      const available = acting();
+      const a = available?.actions[actionIndex];
+      if (a) {
+        const checkCover = !a.area && aim?.cover && !controlled(dest, ["cover"]) &&
+          (a.kind === "damage" || a.check === "dnd" || (a.check === "save" && /敏捷|dex/i.test(a.attribute)));
+        lines.push(actionText(a, scene.unit));
+        if (a.notes) lines.push(a.notes);
+        if (a.area ? target : dest) {
+          const distance = +(aim.length * scene.scale).toFixed(3);
+          if (a.area) lines.push("范围内可见目标 · " + (aim.affected.map(t => t.name).join("、") || "无"));
+          lines.push((a.area ? target.id : dest.name) + " · " + distance + " " + scene.unit);
+          if (a.range != null && distance > a.range) lines.push("超出动作距离");
+          else if (aim.blocked || (a.area && ["fog", "void", "wall", "cover"].includes(target.kind))) lines.push("射线被阻挡");
+          else if (dest && !a.area && a.effect?.maxSize && dest.size > a.effect.maxSize) lines.push("目标体型超过上限");
+          else if (a.area && a.kind === "damage" && !aim.affected.length) lines.push("请选择至少包含一个目标的区域。");
+          else {
+            if (checkCover) lines.push("途经掩体 · 交主持核对修正");
+            valid = !available.used?.includes(game.reaction ? "reaction" : (a.slot || "action"));
+          }
+        } else if (a.area) lines.push(a.area.shape === "square" ? "点选方形区域的左上格。" : "点选区域中心格。");
+        else lines.push("点选棋子或上方头像作为目标。");
+        confirm.textContent = (game.reaction || manualOnly(a) || checkCover
+          ? "交主持裁定" : "使用") + " · " + a.name;
+      } else lines.push("当前无法使用此动作。");
     } else {
       const privateOnly = scene.visibility !== "all" || scene.fog ||
         [actor, ...(aim?.affected || [])].some(t => t && (t.visibility !== "all" || unit(t)?.hidden));
@@ -254,6 +321,17 @@ function mountBattle(modal, act, id) {
       if (!reply) return;
       setMode("inspect");
       result.textContent = (reply.pending ? "已申请移动至 " : "已移动至 ") + reply.to + " · " + reply.cost + " 格";
+    } else if (mode === "skill") {
+      const active = encounter();
+      const skill = acting()?.actions[actionIndex];
+      if (!skill || (!skill.area && !target.token)) return;
+      const reply = await submit("game.encounter_act", {
+        id: active.id, scene: id, actor: actor.id, ...(skill.area ? {} : { target: target.token.id }), to: target.id,
+        action: actionIndex, turn: active.turn,
+      });
+      if (!reply || !card.isConnected) return;
+      setMode("inspect");
+      result.textContent = actionReceipt(reply);
     } else if (aim) {
       const action = mode, who = actor.id;
       let data;
@@ -286,6 +364,8 @@ function mountBattle(modal, act, id) {
     ].filter(Boolean).join(" · ");
     turns.replaceChildren();
     if (!writable()) return;
+    const wait = waitingControl(game.encounters?.starting || encounter(), admin && hasPerm(view, "cards") && manager(), submit);
+    if (wait) { turns.append(wait); return; }
     if (reaction) {
       if (admin || reaction.seat === view.me.id) turns.append(
         button("结束响应", () => submit("game.reaction", { complete: true })));
@@ -307,14 +387,14 @@ function mountBattle(modal, act, id) {
     view = next;
     game = view.game;
     system = normalizeRuleset(view);
-    const key = JSON.stringify([map, system, game.initiative, game.current,
+    const key = JSON.stringify([map, personalTheme(view, map), system, game.initiative, game.current,
       game.cards.map(({ id, name, avatar, core, resources, statuses, hp, hpMax, condition }) =>
         [id, name, avatar, core, resources, statuses, hp, hpMax, condition]),
       view.seats.map(s => [s.id, s.avatar, s.name]), game.mode, game.round,
-      game.ended, game.reaction, view.me.permissions, view.me.role, view.settings?.map_move_approval, writable()]);
+      game.ended, game.reaction, game.encounters?.active, view.me.permissions, view.me.role, view.settings?.map_move_approval, writable()]);
     if (key === digest) return;
     digest = key;
-    const incoming = JSON.stringify([map.current, game.mode, game.round, game.reaction, system]);
+    const incoming = JSON.stringify([map.current, game.mode, game.round, game.reaction, system, encounter()?.turn, encounter()?.id, encounter()?.waiting]);
     const changed = turnKey !== incoming;
     turnKey = incoming;
     scene = map;
@@ -322,13 +402,13 @@ function mountBattle(modal, act, id) {
     renderTurns();
     grid = board.update(scene, view);
     const find = id => scene.tokens.find(t => t.id === id);
-    const active = game.reaction ? scene.tokens.find(t => t.seat === game.reaction.seat) : find(map.current);
+    const active = game.reaction ? find(encounter()?.current) || scene.tokens.find(t => t.seat === game.reaction.seat) : find(map.current);
     const before = actor;
     actor = (!changed && find(actor?.id)) || active || scene.tokens.find(t => t.seat === view.me.id) || scene.tokens[0];
     const priorTarget = target?.token?.id;
     target = target && grid.cells.get(target.id);
     // Never retarget a single-target check to a different occupant after a live update.
-    if (dice && mode !== "area" && priorTarget && target?.token?.id !== priorTarget) {
+    if ((dice || mode === "skill") && mode !== "area" && !(mode === "skill" && acting()?.actions[actionIndex]?.area) && priorTarget && target?.token?.id !== priorTarget) {
       target = null;
       result.textContent = "目标位置已变，请重新选择。";
     }
@@ -340,13 +420,16 @@ function mountBattle(modal, act, id) {
       const life = vitals(game, t);
       return button([figure(t, view), box("mini", el("b", null, t.name), el("small", null, t.at + (life.text ? " · " + life.text : "")))],
         () => {
-          if (dice) pick(grid.cells.get(t.at));
+          if (dice || mode === "skill") pick(grid.cells.get(t.at));
           else { select(t); board.focus(); }
         }, {
           "data-id": t.id, "data-side": t.side, title: t.name,
           class: t.id === scene.current ? "is-current" : "",
         });
     }));
+    const decisions = writable() && encounter()?.scene === id && rulings(encounter(), scene, submit);
+    const effects = encounter()?.scene === id && activeEffects(encounter(), scene, !encounter().waiting && manager() && hasPerm(view, "cards") && hasPerm(view, "combat"), submit);
+    rulingsBox.replaceChildren(...[decisions, effects].filter(Boolean));
     queue.replaceChildren(...scene.proposals.map(p => {
       const end = grid.fromXY(p.path.at(-1));
       const decide = decision => submit("scene.approve", { scene: id, id: p.id, decision });

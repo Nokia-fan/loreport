@@ -96,7 +96,38 @@ class TacticalTests(unittest.TestCase):
         self.assertEqual(set(schema["properties"]), tactical.MAP_FIELDS)
         fields = schema["$defs"]["token"]["properties"]
         self.assertEqual(set(fields), tactical.TOKEN_FIELDS)
-        self.assertEqual(fields["art"]["enum"], list(tactical.ART))
+        self.assertEqual(fields["art"]["oneOf"][0]["enum"], list(tactical.ART))
+        self.assertEqual(schema["properties"]["theme"]["oneOf"][0]["enum"], list(tactical.THEMES))
+        entry = schema["properties"]["legend"]["additionalProperties"]["properties"]["art"]
+        self.assertEqual(entry["oneOf"][0]["enum"], list(tactical.PROPS))
+        for definition in (fields["art"], schema["properties"]["theme"], entry):
+            self.assertEqual(definition["oneOf"][1], {"$ref": "#/$defs/roomAsset"})
+
+    def test_art_examples_keep_rendering_independent_from_rules(self):
+        kinds = set()
+        figures = set()
+        for name in ("hall", "street"):
+            spec = example(name)
+            self.create(**spec)
+            board = self.view(self.pl)["tactical"]
+            self.assertEqual(board["theme"], name)
+            self.assertEqual(board["legend"], spec["legend"])
+            for y, row in enumerate(board["rows"]):
+                for x, symbol in enumerate(row):
+                    if symbol in board["legend"]:
+                        entry = board["legend"][symbol]
+                        self.assertEqual(tactical.kind(board, (x, y)), entry["kind"])
+                        kinds.add(entry["art"])
+            figures.update(t["art"] for t in self.view(self.pl)["tokens"])
+        self.assertEqual(kinds, set(tactical.PROPS))
+        self.assertTrue({"civilian", "nurse", "officer", "cultist"} <= figures)
+        root = Path(__file__).resolve().parents[1] / "web/v3/media/tactical"
+        for key in kinds | {"hall", "street", "civilian", "nurse", "officer", "cultist"}:
+            with Image.open(root / (key + ".webp")) as image:
+                self.assertEqual(image.format, "WEBP")
+                image.load()
+                if key not in ("hall", "street"):
+                    self.assertEqual(image.getchannel("A").getextrema(), (0, 255))
 
     def test_invalid_specs_atomic_and_permissions(self):
         sid = self.create()
@@ -241,6 +272,24 @@ class TacticalTests(unittest.TestCase):
         self.assertEqual(image.getpixel((875, 125)), (18, 21, 28))
         self.act(self.kp, "game.unit", id="scout", hidden=False)
         self.assertIn("X", self.view(self.pl)["tactical"]["legend"])
+
+    def test_ai_fog_changes_cannot_blind_a_live_proxy_or_reveal_more(self):
+        self.act(self.kp, "game.unit", id="hero", name="弓手", seat="p", controller="q")
+        self.create(fog=False, tokens=[dict(at="A1", initiative="hero", sight=500)])
+        self.act(self.kp, "game.mode", mode="combat")
+        self.act(self.kp, "game.next")
+        bot = {**self.kp, "kind": "ai"}
+        with self.assertRaises(PermissionError):
+            self.act(bot, "scene.settings", **self.map, fog=True)
+        self.act(bot, "scene.fog", **self.map, mode="reveal", x=0, y=0, w=250, h=250)
+        self.act(bot, "scene.settings", **self.map, fog=True)
+        for op, changes in [("scene.fog_reset", {}), ("scene.fog", dict(mode="cover", x=0, y=0, w=250, h=250))]:
+            with self.assertRaises(PermissionError):
+                self.act(bot, op, **self.map, **changes)
+        self.assertEqual(self.view(self.other)["tactical"]["rows"][0], ".???")
+        self.assertTrue(self.view(self.other)["tokens"][0]["canAct"])
+        self.act(self.kp, "scene.fog_reset", **self.map)
+        self.assertEqual(self.view(self.other)["tokens"], [])
 
     def test_controller_can_move_but_does_not_inherit_sight_or_keep_old_approval(self):
         self.act(self.kp, "game.unit", id="hero", name="弓手", seat="p", controller="q")
@@ -425,6 +474,133 @@ class TacticalBridgeTests(unittest.TestCase):
         self.site = WakeMentionTests()
         self.addCleanup(self.site.doCleanups)
         self.site.setUp()
+
+    def test_ai_assistant_cannot_take_over_the_underlying_player_turn(self):
+        from test_auto_host import player
+
+        t = self.site
+        url = "/api/rooms/" + t.rid
+        guest = player(t.user, t.rid)
+        sid = guest.api(url)["me"]["id"]
+        bot = t.act("seat.add", name="助理")
+        t.act("seat.update", seat=bot["seat"], role="assistant", permissions=["combat", "map"])
+        lease = t.connect(bot)
+        t.act("game.unit", id="hero", name="调查员", score=60, seat=sid)
+        board = t.act("scene.tactical", version=1, name="走廊", rows=["...."] * 4, fog=False,
+                      tokens=[dict(at="A1", name="调查员", seat=sid)])["id"]
+        t.act("game.mode", mode="combat")
+        t.act("game.next")
+        guest.action(t.rid, "chat.send", dict(channel="ic", text="我掩护队友", mentions=[bot["seat"]]))
+        job, = t.jobs(lease)
+        for op, changes in [
+            ("game.unit", dict(id="hero", seat=None)),
+            ("game.unit", dict(id="hero", hidden=True)),
+            ("game.unit_batch", dict(units=[dict(id="hero", active=False)])),
+            ("game.unit_remove", dict(id="hero")),
+            ("game.end_turn", {}),
+        ]:
+            with self.subTest(op=op, data=changes):
+                with self.assertRaises(HTTPError) as err:
+                    t.bridge(lease, op, job["id"], **changes)
+                self.assertEqual(err.exception.code, 403)
+        piece, = guest.api(url)["scenes"]["items"][0]["tokens"]
+        self.assertTrue(piece["canAct"])
+        t.bridge(lease, "scene.token", job["id"], scene=board, id=piece["id"], art="officer")
+        self.assertEqual(guest.api(url)["scenes"]["items"][0]["tokens"][0]["art"], "officer")
+
+    def test_ai_cannot_edit_an_inactive_map_to_displace_a_player(self):
+        from test_auto_host import player
+
+        t = self.site
+        url = "/api/rooms/" + t.rid
+        guest = player(t.user, t.rid)
+        owner = guest.api(url)["me"]["id"]
+        bot = t.act("seat.add", role="kp", name="裁判")
+        lease = t.connect(bot)
+        t.act("game.unit", id="hero", name="调查员", score=80, seat=owner)
+        layout = dict(version=1, rows=["...."] * 4, fog=False)
+        first = t.act("scene.tactical", name="前厅", **layout,
+                      tokens=[dict(at="B2", initiative="hero")])["id"]
+        second = t.act("scene.tactical", name="长廊", **layout, activate=False)["id"]
+        t.act("game.mode", mode="combat")
+        t.act("game.next")
+        actor, = guest.api(url)["scenes"]["items"][0]["tokens"]
+        self.assertTrue(actor["canAct"])
+        guest.action(t.rid, "chat.send", dict(channel="ic", text="看看旁边走廊", mentions=[bot["seat"]]))
+        job, = t.jobs(lease)
+        self.assertEqual(job["combatHost"], "ruling")
+        t.bridge(lease, "scene.activate", job["id"], scene=second)
+        for op, payload in [
+            ("scene.token", dict(id=actor["id"], seat=None)),
+            ("scene.token", dict(id=actor["id"], initiative=None)),
+            ("scene.remove", dict(id=actor["id"], collection="tokens")),
+            ("scene.settings", dict(visibility=[])),
+            ("scene.delete", {}),
+        ]:
+            with self.subTest(op=op, data=payload):
+                with self.assertRaises(HTTPError) as err:
+                    t.bridge(lease, op, job["id"], scene=first, **payload)
+                self.assertEqual(err.exception.code, 403)
+        t.bridge(lease, "scene.token", job["id"], scene=first, id=actor["id"], art="civilian", status="掩护")
+        t.bridge(lease, "scene.activate", job["id"], scene=first)
+        t.reply(lease, job["id"])
+        view = guest.api(url)
+        saved, = view["scenes"]["items"][0]["tokens"]
+        self.assertEqual((saved["seat"], saved["initiative"], saved["art"], saved["status"]),
+                         (owner, "hero", "civilian", "掩护"))
+        self.assertTrue(saved["canAct"])
+        self.assertEqual(view["game"]["current"], "hero")
+        guest.action(t.rid, "scene.move", dict(scene=first, id=actor["id"], to="C2"))
+
+    def test_ai_preserves_reacting_pieces_and_can_retire_an_unrelated_monster(self):
+        from test_auto_host import player
+
+        t = self.site
+        url = "/api/rooms/" + t.rid
+        guest = player(t.user, t.rid)
+        owner = guest.api(url)["me"]["id"]
+        bot = t.act("seat.add", role="kp", name="裁判")
+        lease = t.connect(bot)
+        t.act("game.unit_batch", units=[
+            dict(id="enemy", name="狼", score=80), dict(id="hero", name="猎人", score=50, seat=owner),
+            dict(id="out", name="已撤离的斥候", score=40)])
+        board = t.act("scene.tactical", name="荒地", version=1, rows=["...."] * 4, fog=False,
+                      tokens=[dict(at="A1", initiative="enemy"), dict(at="D1", initiative="hero"),
+                              dict(at="B4", seat=owner, name="猎犬"), dict(at="D4", initiative="out")])["id"]
+        t.act("game.mode", mode="combat")
+        t.act("game.next")
+        t.act("game.reaction", seat=owner, reason="闪避")
+        pieces = guest.api(url)["scenes"]["items"][0]["tokens"]
+        hero, dog, retired = (piece["id"] for piece in pieces[1:])
+        self.assertEqual([p["id"] for p in pieces if p["canAct"]], [hero, dog])
+        guest.action(t.rid, "chat.send", dict(channel="ic", text="我闪避", mentions=[bot["seat"]]))
+        job, = t.jobs(lease)
+        self.assertEqual(job["combatHost"], "ruling")
+        for op, payload in [
+            ("scene.token", dict(scene=board, id=dog, seat=None)),
+            ("scene.token", dict(scene=board, id=hero, seat=None)),
+            ("scene.remove", dict(scene=board, collection="tokens", id=dog)),
+            ("game.unit_remove", dict(id="hero", scene=board, token=hero)),
+            ("game.unit", dict(id="hero", hidden=True)),
+            ("game.unit_batch", dict(units=[dict(id="hero", hidden=True)])),
+        ]:
+            with self.subTest(op=op, data=payload):
+                with self.assertRaises(HTTPError) as err:
+                    t.bridge(lease, op, job["id"], **payload)
+                self.assertEqual(err.exception.code, 403)
+        t.bridge(lease, "scene.token", job["id"], scene=board, id=hero, status="闪避中", art="officer")
+        t.bridge(lease, "game.unit_remove", job["id"], scene=board, id="out", token=retired)
+        t.reply(lease, job["id"])
+        view = guest.api(url)
+        self.assertEqual(view["game"]["current"], "enemy")
+        self.assertEqual(view["game"]["reaction"]["seat"], owner)
+        live = view["scenes"]["items"][0]["tokens"]
+        self.assertEqual([p["id"] for p in live if p["canAct"]], [hero, dog])
+        self.assertNotIn(retired, {p["id"] for p in live})
+        guest.action(t.rid, "scene.move", dict(scene=board, id=hero, to="C1"))
+        guest.action(t.rid, "game.end_turn", {})
+        t.act("scene.token", scene=board, id=dog, seat=None)
+        self.assertIsNone(guest.api(url)["game"]["reaction"])
 
     def test_retirement_is_atomic_scoped_and_requires_both_permissions(self):
         from test_auto_host import player

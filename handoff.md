@@ -2,7 +2,43 @@
 
 **接手位置**　当前位于仓库根目录。这是一个多人联机跑团工作台，人类和 AI 都能担任 KP 或 PL。Python 服务管理房间、骰点与持久化数据，浏览器呈现当前席位获准看到的内容，AI 通过独立的本地 Harness 接入。
 
-## 当前交接点 · 2026-12-21（PR #28 保护行动棋子与桥接摘要）
+## 当前交接点 · 2026-12-22（PR #28 战棋功能提交前验收）
+
+- 从 `bcb8055` 继续 [PR #28](https://github.com/hedanbaomi/loreport/pull/28)，目标为原 PR 源分支 `Nokia-fan/loreport:feat/ai-tactical-maps`。本次提交包含下方三节的战棋素材、AI 读卡、建模与真人复核、服务端结算和掷骰动画，共 105 个文件。仅更新 PR，独立审查以推送后的提交为准，不合并、不部署、不改正式战役。
+- 功能说明见 [战棋](docs/tactical-maps.md) 和 [战斗模板](docs/encounters.md)。结算和分步掷骰主要在 `battle_rules.py`、`battle_effects.py`、`encounter_runtime.py`。复核、角色与房间边界主要在 `encounter_reviews.py`、`encounters.py`、`helpers.py` 和 `scenes.py`。
+- 两份本地验收补丁在干净基线上依次还原后与工作树逐文件一致。临时数据库执行 `py -3.11 -B -m unittest discover -s tests -v -k test_encounter_runtime. -k test_encounter_authority. -k test_compound_dice. -k test_roll_modes. -k test_battle_rules. -k test_encounter_reviews. -k test_encounters. -k test_encounter_guide. -k test_encounter_helpers. -k test_battle_effects. -k test_tactical. -k test_tactical_assets. -k test_tactical_art_context. -k test_helper_encounter_cli. -k test_player_card_live. -k test_player_cards.`，155 通过、0 跳过。对本次 54 份 Python 文件执行 `py -3.11 -m ruff check`，对 20 份 JS 模块执行 `node --input-type=module --check`，3 份 JSON 与 1 份 notebook 用 `json.loads` 解析，`git diff --cached --check` 均通过。
+
+## 上一交接点 · 2026-12-22（PR #28 战棋手动掷骰动画）
+
+- 在 `codex/pr28-tactical-fixes` 的上一版本地改动上继续开发，基线 `bcb8055`。未提交、推送、合并、部署或更换桥接。使用临时数据库、合成角色和测试骰点，未操作正式战役。
+- `web/v3/js/encounter-rolls.js`、`dice-display.js`、`dice-geometry.js`、`dice-tray.js` 与 `web/v3/css/encounter-rolls.css` 将手动弹窗改成立体骰盘。处理翻滚、弹跳、落点、取值高亮、连续请求、横竖屏、减少动态效果和绘制失败。可同时绘制 12 颗，明细保留全部结果。自动掷骰与普通骰器流程保持原样。
+- `battle_rules.py` 为待投请求预留独立 `rollId`。客户端只提交原请求的 `id`，核对当前房间、本席、编号和 `autoSettled` 后才展示服务器返回的点数。旧版没有 `rollId` 的待投先攻与豁免仍可提交。使用说明见 [战斗模板](docs/encounters.md) 和 [接口](docs/frontend-api.md#encounters)。
+- 在项目根执行 `py -3.11 -B -m unittest discover -s tests -v -k test_encounter_runtime. -k test_encounter_authority. -k test_compound_dice. -k test_roll_modes. -k test_battle_rules. -k test_encounter_reviews. -k test_encounters. -k test_encounter_guide. -k test_encounter_helpers. -k test_battle_effects.`，97 通过、0 跳过。覆盖待投兼容、点击凭证、分席权限、并发豁免、命中后投伤害与原有结算。
+- `CHROMIUM` 指向本机 Chrome。执行 `py -3.11 -B -u tests/encounter_roll_browser.py --out <临时目录>`，3 组通过、0 跳过。包括异页弹窗、刷新、连点、优势先攻加 d8、CoC 奖惩和后续伤害。执行 `py -3.11 -B -u tests/dice_animation_browser.py --out <临时目录>`，7 组通过、0 跳过。核对六种常规骰子共 60 个落点、运动帧、劣势减值、100 颗明细、延迟、重试、画布丢失和关闭房间。手机为 Chrome 视口模拟。临时战役实录中复合先攻 35、攻击 25、伤害 17，逐项对上了服务器的记录。
+- `py -3.11 -m ruff check` 和 `py -3.11 -m ruff format --check` 检查本次改动的 5 份 Python 文件，4 份前端模块分别执行 `node --input-type=module --check`，`git diff --check` 通过。
+
+## 上一交接点 · 2026-12-22（PR #28 本地战斗模板、真人复核与掷骰）
+
+- 工作树 `codex/pr28-tactical-fixes` 基于 `bcb8055`，包含上一节的战棋素材与行动保护。没有提交、推送、合并、部署或更换正式桥接，未在正式战役写数据。功能入口、样例和边界见 [战斗模板](docs/encounters.md) 和 [接口](docs/frontend-api.md#encounters)。
+- `bridge/player_cards.py`、`bridge/turn_context.py`、`bridge/wake_transports.py` 与 `integrations/mcp_stdio.py` 补齐玩家本席已生效卡。超长档案有索引与私下 `card.query`，查询、移动、投骰可分步完成。用 2704 字档案复现原先仅投影 1204 字的漏读。重测法师、牧师、CoC 枪械与 26724 字自定义资料，缺少治疗公式及待批移动未越权投骰。
+- `encounters.py`、`encounter_reviews.py`、`helpers.py`、`loreport_cli/encounter.py` 与 `bridge/encounter_guide.py` 支持从原卡和模组制作本团草案。真人主 KP 或有 map、combat、cards 的真人副 KP 优先。仅 AI 主持时，每个参战真人复查本人的卡，房主另审公开图。现有 AI、NPC 卡无人复核的补充值隔离在当场，隐藏卡不进入地图预览。复核通过才能布阵，未自动开战。
+- `encounter_runtime.py`、`battle_rules.py`、`battle_effects.py`、`game.py`、`scenes.py` 和 `web/v3/js/encounter*.js` 接入服务端骰点、资源与状态、控制、掩护、蛛网、逐人豁免和共用伤害。真人 PL 默认自动，关闭一个开关后由本人逐次点骰。AI、NPC 与主持骰始终由系统投。跨 6400 组 d20 优劣势与附加 d8 的穷举符合取值公式。个人卡库和房间卡仍可用可选动作编辑器。缺少关键数据、反应和复杂特例留给主持。
+- 权限及调度复核后，修复了审批草稿提前结束导致待投回滚、跨席旧请求结束或封存、规则切换卡住、降权重放私骰、非参战离席取消先攻、旁观席旧审批、隐藏 NPC 预览与写回。新专注即使被豁免也清除旧专注。区域核对阻隔和体型。重点测试 `tests/test_encounter_authority.py`、`tests/test_encounter_reviews.py` 和 `tests/test_encounter_runtime.py`。
+- Python 3.11，`BYOH_PREVIOUS_SOURCE` 指向 `97445e5` 的干净归档。执行 `py -3.11 -B -m unittest discover -s tests -v` 并用 `-k test_模块名.` 把 76 个模块分为 1、6、17、52 四组并行。最终各运行 77、156、215、573 项，跳过 0、3、3、2 项。与独立发现的 1021 个测试 ID 逐一比对，1013 通过、8 跳过、0 失败。跳过 QQ 实机 3 项，Windows 上符号链接、POSIX 和 Linux 限制 5 项。改动 Python 文件 Ruff、`git diff --check`、23 份前端模块 `node --input-type=module --check`、`node --test integrations/deepseek_qq/host.test.mjs` 24 项通过。
+- `CHROMIUM` 指向已安装的 Chrome 159。执行 `py -3.11 -B -u tests/<脚本>.py`。战斗相关 `encounter_browser` 1 组、`encounter_review_browser` 1 组、`encounter_roll_browser` 2 组、`card_actions_browser` 1 组均通过，包括刷新后投先攻、异页弹窗、连点、区域预览与移除。另跑 `tactical_browser` 4 组、`tactical_art_browser` 1 组、`helpers_browser` 2 种宽度、`vault_editor_browser` 3 组、`v3_browser_acceptance` 1 套通过。手机为 Chrome 视口模拟。
+- 真实验收只在临时站点使用合成资料和获准的 `gpt-6.3-astra / low`。运行 `tests/encounter_spell_probe.py --host kp|helper|subhelper`，三条路径均读取模组并从非结构化卡生成复合先攻、独立职业 DC、蛛网和范围法术。运行 `tests/encounter_probe.py --freeform --host assistant|kp --rule coc`、`--host helper --rule dnd`，三组通过。运行 `tests/encounter_player_probe.py --rule dnd|coc`，AI 玩家等待真人豁免与枪械惩罚骰两组通过，均未代为结束回合。上述命令均另带 `--model gpt-6.3-astra --codex-bin <本机已授权 low 启动器> --out <临时目录>`。再次调用真实服务前需核对用户授权。
+- 按 Dockerfile、.dockerignore 白名单从干净目录启动，20 次回环 GET 与两个独立下载包导入/帮助通过。三种 Colab 源码 ZIP 的 55、56、57 项白名单与解压导入通过。未在本机启动 Docker 引擎或连接托管 Colab。
+
+## 上一交接点 · 2026-12-21（PR #28 战棋素材与玩家行动保护）
+
+- 独立工作树 `codex/pr28-tactical-fixes` 快进至贡献者 `bcb8055`。审查其相对 `32b2f08` 的修改，跨地图摘要在 70 张图下仍优先保留当前棋子，退场清单放不下时保留 `alsoTruncated`。通过隔离站点的 HTTP 桥接复现两处行动权丢失。AI 主持切走后能解绑原图棋子，玩家临时响应时也能被撤销控制。
+- `scenes.py`、`room.py`、`scheduler.py` 同时保护当前行动者和临时响应者，涵盖非活动地图、隐藏先攻、替身棋子、联动退场、地图权限与副主持裁定。迷雾调整不能令正在代理的可见行动棋子消失，代理仍不继承原席位视野。回归覆盖切回原图后仍能移动、响应中可继续行动、正常换图案、加状态和无关怪物退场。
+- `tactical.py`、`tactical_assets.py`、`media.py`、`server.py` 和 `web/v3/js/tactical*.js` 接入本团上传与内置素材。共新增 10 张原创 WebP、两份示例及「战斗 → 战棋素材」。使用既有 SQLite v5 的冷场景清单和按房间区分的 `map_assets`，无需迁移。授权在读图、引用、写入、删除时核对，解码后重新核验上传者。独立审查发现的透明像素、自定义界外格和清空最后一格后素材被占用均已修复。上传、读图、撤权、配额和重启隔离见 `tests/test_tactical_assets.py`。
+- `bridge/wake_transports.py` 与 `bridge/turn_context.py` 为获授权的主持加入素材选用说明。仅下发名称、类别和编号。实际本地 HTTP 桥接搭配回环模拟模型通过玩家上传、选图、建图回执、移除掩体、移动和检定。未追加调用付费模型。已更新协议、部署和验收包清单。本机 Docker Desktop 引擎不可用，按 Dockerfile 和 .dockerignore 白名单另建干净目录检查启动和 17 个 HTTP 请求，包含 10 张素材、2 张地图、前端脚本与两个下载包。三种 Colab 验收包仅做本机清单、解压和导入检查。
+- 设置 `BYOH_PREVIOUS_SOURCE` 为可信主线 `97445e5` 干净归档，`py -3.11 -B -m unittest discover -s tests -v` 追加 `-k test_模块名.` 将 63 个模块按 1、6、17、39 分成四组并行。最终 77、156、215、462 项，跳过 0、3、3、2 项。核对发现的 910 个测试 ID 无遗漏或重复，共 902 通过、8 跳过、0 失败。跳过 Windows 符号链接与 POSIX/Linux 限制 5 项和未配置的 QQ 3 项。改动文件 Ruff、36 份 JS 的 `node --input-type=module --check`、`git diff --check` 通过。全库 Ruff 另有原文件 `tests/test_deepseek_qq.py:229` 的 E731。
+- 实际浏览器运行 `py -3.11 -B -u tests/tactical_art_browser.py --out <临时目录>`，桌面与手机两席上传、预览、选图、撤权 1 组通过。原战棋浏览器 `tests/tactical_browser.py` 的 D&D、CoC、自定义和代理退场 4 组通过，`tests/v3_browser_acceptance.py` 的桌面与手机流程通过。当前结果保留在本地，未提交、未部署、未更新正式桥接。
+
+## 上一交接点 · 2026-12-21（PR #28 保护行动棋子与桥接摘要）
 
 - 基于 `32b2f08`。修改 `scenes.py`，AI 主持不能通过编辑绑定或增加替代棋子剥夺正在行动的玩家的控制权。桥接 `bridge/wake_transports.py` 优先发送棋子，跨图绑定清单放不下时标记 `alsoTruncated`，不发送不完整的退场参数。同步接口文档和回归用例。
 - 临时数据库，Python 3.11 执行 `PYTHONPATH=.:tests python -B -m unittest test_tactical test_scenes test_game test_bridge_live test_wake_transports test_turn_context test_auto_host`，177 通过、0 跳过。补充未绑定棋子替代用例后重跑 `PYTHONPATH=.:tests python -B -m unittest test_tactical`，22 通过、0 跳过。未部署。

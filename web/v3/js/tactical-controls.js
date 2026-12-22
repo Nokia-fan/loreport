@@ -1,5 +1,5 @@
 import { el, openModal, toast } from "./dom.js";
-import { cellName, draftScene } from "./tactical-grid.js";
+import { cellName, choices, draftScene } from "./tactical-grid.js";
 import { mountBoard } from "./tactical-board.js";
 
 export const button = (label, action, props = {}) => el("button", { type: "button", onClick: action, ...props }, label);
@@ -30,7 +30,10 @@ export function designMap(view, act) {
     rows: "15", spellcheck: "false", "data-testid": "tactical-json", "aria-label": "战棋地图 JSON",
     style: { fontFamily: "monospace", fontSize: "13px", whiteSpace: "pre", minHeight: "150px" },
   });
-  const template = select([["harbor", "雾港 · 旧码头"], ["marsh", "芦苇荡 · 断桥"], ["keep", "暮钟堡 · 守夜厅"]]);
+  const template = select([["harbor", "雾港 · 旧码头"], ["marsh", "芦苇荡 · 断桥"], ["keep", "暮钟堡 · 守夜厅"],
+    ["hall", "金菊救济院 · 前厅"], ["street", "旧城 · 雨夜街口"]]);
+  template.setAttribute("aria-label", "地图示例");
+  const theme = select([["", "按地图设定"], ...Object.entries(choices(view, "background"))]);
   const bind = el("input", { type: "checkbox", checked: units.length > 0, disabled: !units.length });
   const form = el("div", { class: "tac-form" });
   const preview = el("div", { class: "tac-draft", hidden: true });
@@ -42,7 +45,7 @@ export function designMap(view, act) {
     if (!data || Array.isArray(data) || typeof data !== "object" || data.version !== 1) {
       throw new Error("请粘贴 version 为 1 的地图对象，或一条 scene.tactical 指令。");
     }
-    return data;
+    return theme.value ? { ...data, theme: theme.value } : data;
   };
   const toggle = button("预览地图", () => {
     try {
@@ -93,6 +96,7 @@ export function designMap(view, act) {
       body.append(form, preview);
       form.append(
         el("div", { class: "form-row" }, template, button("载入示例", fill)),
+        field("战棋背景", theme),
         el("label", { class: "checkbox-row" }, bind, "载入时套用当前在场的公开先攻单位（" + units.length + "）"),
         el("span", { class: "field-hint" }, "可粘贴地图 JSON 或整条 scene.tactical 指令。A1 在左上角，. 平地，# 墙，+ 掩体，~ 浅水，! 危险，- 界外。"),
         editor,
@@ -121,11 +125,13 @@ export function designMap(view, act) {
 /** Native checks and free dice share game.roll with the dice panel. */
 export function diceControls(ruleset, mode, refresh) {
   const dnd = ruleset === "dnd", coc = ruleset === "coc";
-  const formula = el("input", { value: mode === "heal" ? "1d8" : mode === "buff" ? "1d4" : "1d6", maxlength: 60 });
+  const formula = el("input", { value: mode === "heal" ? "1d8" : mode === "buff" ? "1d4" : "1d6", maxlength: 120 });
   const type = select(dnd || coc ? [["check", coc ? "百分骰检定" : "d20 检定"], ["effect", "效果骰"]] : [["effect", "自定骰式"]]);
   if (dnd && ["heal", "buff"].includes(mode)) type.value = "effect";
   const target = number("", coc ? "技能值" : "可选");
-  const modifier = number(0, "0");
+  const modifier = el("input", { type: "text", maxlength: 120, placeholder: "如 1d8+12",
+    autocomplete: "off", spellcheck: "false", title: "可写加值、附加骰或完整的 d20 骰式" });
+  const diceHint = dnd ? el("small", { class: "field-hint" }, "加值可填 1d8+12，或直接填 1d20优势+1d8+12。") : null;
   const bonus = select(coc ?
     [["0", "普通"], ["1", "奖励 1"], ["2", "奖励 2"], ["-1", "惩罚 1"], ["-2", "惩罚 2"]] :
     [["normal", "普通"], ["advantage", "优势"], ["disadvantage", "劣势"]]);
@@ -139,6 +145,7 @@ export function diceControls(ruleset, mode, refresh) {
   function sync() {
     check.hidden = type.value !== "check";
     effect.hidden = !check.hidden;
+    if (diceHint) diceHint.hidden = check.hidden;
   }
   type.onchange = sync;
   range.oninput = radius.oninput = refresh;
@@ -146,7 +153,7 @@ export function diceControls(ruleset, mode, refresh) {
   const controls = el("div", { class: "tac-dice" },
       el("div", { class: "tac-inputs" }, field("距离上限", range),
         mode === "area" ? field("半径", radius) : null, field("骰种", type)),
-      check, effect, visibility);
+      check, diceHint, effect, visibility);
   const compact = el("details", { class: "tac-compact", open: !matchMedia("(max-height: 690px)").matches },
     el("summary", null, "射程与检定设置"), controls);
   return {
@@ -160,10 +167,19 @@ export function diceControls(ruleset, mode, refresh) {
         data.expression = formula.value.trim();
         if (!data.expression) throw new Error("请填写骰式");
         data.system = "generic";
+        if (dnd && /优势|劣势/.test(data.expression)) {
+          data.system = "dnd";
+          data.modifier = 0;
+        }
       } else {
         if (target.value) data.target = Number(target.value);
         if (coc) Object.assign(data, { expression: "1d100", bonus: Number(bonus.value) });
-        else Object.assign(data, { expression: "1d20", modifier: Number(modifier.value), advantage: bonus.value });
+        else {
+          const extra = modifier.value.replace(/\s+/g, "").replaceAll("＋", "+").replaceAll("－", "-");
+          const whole = /^(优势|劣势)?1?d20(?=优势|劣势|[+-]|$)/i.test(extra);
+          const value = !extra || whole ? 0 : /^[+-]?\d{1,7}$/.test(extra) ? Number(extra) : extra;
+          Object.assign(data, { expression: whole ? extra : "1d20", modifier: value, advantage: bonus.value });
+        }
       }
       return data;
     },

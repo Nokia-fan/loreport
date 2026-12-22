@@ -88,7 +88,9 @@ export function helperPanel({ element: el, api, request, signal, address, copyAg
     function renderSources() {
       const selected = rooms.find(r => r.id === room.value);
       sources.replaceChildren(...selected.sources.map(source => {
-        const group = options(readOptions, helper?.reads[source.id], source.id);
+        const labels = {...readOptions};
+        if (source.kind !== "human" || !selected.library) delete labels.library;
+        const group = options(labels, helper?.reads[source.id], source.id);
         function toggle(checked) {
           for (const input of group.querySelectorAll("input")) input.checked = checked;
         }
@@ -96,15 +98,26 @@ export function helperPanel({ element: el, api, request, signal, address, copyAg
           row(button("全选", () => toggle(true)), button("清空", () => toggle(false))), group);
       }));
     }
+    const actions = el("div", {});
+    function renderActions() {
+      const labels = {...actionOptions};
+      if (!rooms.find(r => r.id === room.value)?.encounter) {
+        delete labels.encounter;
+        delete labels.encounterAct;
+      }
+      actions.replaceChildren(options(labels, helper?.actions));
+    }
     renderSources();
-    const actions = options(actionOptions, helper?.actions);
+    renderActions();
     room.onchange = () => {
       renderSources();
-      for (const input of actions.querySelectorAll("input")) input.checked = false;
+      renderActions();
     };
     form.append(el("label", {}, "辅助 Agent 名称", name), el("label", {}, "房间", room),
       el("strong", {}, "允许读取"), el("p", {}, "可按本人和自己在场的 AI 分别授权，最多只能读取本人可见的内容。"),
       sources, el("strong", {}, "允许以本人身份操作"), el("p", {}, "操作权限单独授予，修改后立即生效。"), actions,
+      el("p", {}, "主 KP 或有地图、战斗、角色卡权限的副 KP 可授权战棋操作。请在本人来源勾选其他可见角色卡、战斗与先攻、地图数据与线索板。涉及自己的卡时另选本席角色卡。"),
+      el("p", {}, "提交战棋草案会让助手看到你发给辅助 Agent 的私下需求，草案仍需主持确认。执行当前 NPC 动作须另行授权。模组正文和本团资料库分别授权，均需模组权限。"),
       row(el("button", {type: "submit", class: "primary"}, helper ? "保存权限" : "创建并配对"), button("取消", () => { message(""); list(data); })));
     form.onsubmit = event => {
       event.preventDefault();
@@ -131,6 +144,10 @@ export function helperPanel({ element: el, api, request, signal, address, copyAg
       cli + " pair --server " + address.origin,
       "仅通过标准输入传入一次性配对码 " + code + "，不要放进命令行、日志或文件，也不要回显。",
       "配对后请核对授权范围，按需查看帮助。", cli + " read", cli + " --help",
+      "当我已在战役中向辅助 Agent 发起战棋申请，并且明确指定模型时，可运行以下命令。请将模型名换成我指定的名称，多项申请用 --request 申请ID。命令会把所选卡、申请与获授权的模组资料交给本机 Codex 调用的模型，最多三轮，仅提交待审草案。",
+      cli + " encounter --model 模型名",
+      "若我要求制作战棋草案，从本人 game.encounters.requests 取需求，按卡号读取 game.cards 原文和已授权的模组。获资料库授权时可用 library list、library search 关键词、library read 文件ID。",
+      "把原文整理为动作，缺少依据交主持裁定，无需我重抄卡。按 --help 示例向 action --json 的标准输入提交 game.encounter_prepare，携带 request。pending 表示待审，禁止代确认。仅另获授权且我明确要求时才可执行 game.encounter_act。",
     ].join("\n");
     const valid = () => field.isConnected && performance.now() < pairDeadline;
     content.replaceChildren(el("p", {}, "将说明粘贴到可信的 Agent 会话。配对码 10 分钟内有效，客户端会在本机保存 30 天有效的授权凭证。"),

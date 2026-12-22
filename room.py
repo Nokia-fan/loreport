@@ -577,9 +577,25 @@ def agent_move_key(room, seat):
 
 
 def _campaign_projection(room, seat):
+    import encounters
+
     rules = game.project(room, seat)
     maps = scenes.project(room, seat, visible_rolls=rules.get("rolls", ()))
-    return {"game": rules, "scenes": maps}
+    if room.get("game", {}).get("encounters"):
+        rules["encounters"] = encounters.project(room, seat, maps)
+    result = {"game": rules, "scenes": maps}
+    if room.get("scenes", {}).get("artwork"):
+        from tactical_assets import catalog
+
+        if available := catalog(room, seat):
+            result["tacticalAssets"] = available
+    return result
+
+
+def campaign_projection(con, room, seat):
+    return cached_campaign_projection(
+        con, room, seat, lambda: _campaign_projection(room, seat)
+    )
 
 
 def project(con, room, seat, since=None, with_events=True):
@@ -680,15 +696,39 @@ def project(con, room, seat, since=None, with_events=True):
         "npcAliases": npc_aliases(room) if can_npc else [],
         "npcIdentities": media.build_npc_identities(room, seat) if can_npc else [],
         "audio": room["audio"],
-        **cached_campaign_projection(
-            con, room, seat,
-            lambda: _campaign_projection(room, seat),
-        ),
+        **campaign_projection(con, room, seat),
     }
     if (room.get("libraryCount") and can(seat, "modules") and not room.get("archived")
             and room.get("kind", "campaign") == "campaign"):
         projected["library"] = {"version": room["libraryVersion"], "count": room["libraryCount"]}
     if human(seat):
+        import encounter_reviews
+        import encounters
+        import helpers
+
+        fallback = encounter_reviews.fallback(room)
+        can_request = encounter_reviews.owner(room, seat)
+        if fallback and seat["role"] != "observer" and room_ruleset(room) in ("dnd", "coc"):
+            has_plans = "encounters" in projected["game"]
+            data = projected["game"].setdefault("encounters", {})
+            data.update(playerReview=True, canRequest=bool(can_request))
+            if has_plans:
+                data["reviews"] = encounter_reviews.project(room, seat)
+            if can_request and has_plans:
+                data["requests"] = [encounters._public(r)
+                                    for r in room["game"]["encounters"]["requests"].values()
+                                    if r["owner"] == seat["id"]]
+        if (seat["role"] == "pl" and room_ruleset(room) in ("dnd", "coc")
+                and room.get("kind","campaign") == "campaign"):
+            projected["game"].setdefault("encounters", {}).setdefault("autoRoll", True)
+        if ((encounters.manages(seat) or can_request) and not room.get("archived")
+                and room_ruleset(room) in ("dnd", "coc")):
+            hosts = [dict(id=member["id"], name=member["name"]) for member in room["seats"].values()
+                     if member["kind"] == "ai" and encounters.manages(member)
+                     and _ai_online(con, room["id"], member)]
+            hosts.extend(dict(id="helper:" + grant["id"], name="辅助 AI · " + grant["name"])
+                         for grant in helpers.designers(con, room, seat))
+            projected["game"].setdefault("encounters", {})["hosts"] = hosts
         projected["desktopBackground"] = media.project_background(con, room, seat)
     else:
         # Portraits are UI assets, not conversational media. Only remove
@@ -1023,7 +1063,7 @@ class Commands:
                 ]
         return event
 
-    def run(self, op, d):
+    def run(self, op, d, *, job=None):
         room, s, con = self.room, self.seat, self.con
         if op == "room.archive":
             allow(
@@ -1038,6 +1078,8 @@ class Commands:
                     and d["archived"]
                     and not room["settings"]["frozen"]
                 )
+            if d["archived"] and combat_state(room).get("encounterWaiting"):
+                raise ValueError("请先完成或取消待投骰子，再封存战役")
             room["archived"] = d["archived"]
             if room["archived"]:
                 scheduler.combat_changed(room)
@@ -1051,6 +1093,18 @@ class Commands:
             ("game.", "scene.", "module.", "timeline.", "npc.")
         ):
             raise PermissionError("当前只开放场外交流和档案查阅")
+        if op.startswith(("game.", "scene.")):
+            import encounter_runtime
+
+            if op == "game.roll" and ("tactical" in d or not human(s)):
+                encounter_runtime.guard(room, "game.encounter_act")
+            else:
+                encounter_runtime.guard(room, op)
+        if op.startswith("game.encounter_"):
+            import encounters
+
+            allow(s["role"] != "observer")
+            return encounters.apply(con, room, s, op, d, self.emit, job=job)
         if op.startswith("game."):
             allow(s["role"] != "observer")
             old = room.get("game", {})
@@ -1096,6 +1150,8 @@ class Commands:
                         scheduler.on_public_roll(room, host_id, event)
                 return event
 
+            if op in ("game.unit", "game.unit_batch"):
+                scenes.check_unit_visibility(room, s, d.get("units") if op == "game.unit_batch" else [d])
             retirement = []
             if op == "game.unit_remove":
                 game._require_gm(s, "combat")
@@ -1106,6 +1162,7 @@ class Commands:
             res = game.apply(room, s, op, payload, emit_roll if combat_roll else self.emit)
             g = room.get("game", {})
             for board, token in retirement:
+                encounter_runtime.retire(room, token["id"])
                 scenes.remove_token(board, token)
             if cue:
                 scene, effect = cue
@@ -1142,6 +1199,8 @@ class Commands:
             )
             if before != after:
                 scheduler.combat_changed(room)
+                if g.get("encounters"):
+                    encounter_runtime.transition(room, before, after, self.emit)
             if op == "game.end_turn" and not reaction_completed:
                 host_id = scheduler.combat_host(room, (
                     agent["id"] for agent in room["seats"].values()
@@ -1425,6 +1484,10 @@ class Commands:
                 and room["settings"].get("rule") in (None, "", *RULESET_LABELS.values())
             ):
                 updates["rule"] = RULESET_LABELS[updates["ruleset"]]
+            if "ruleset" in updates and updates["ruleset"] != room_ruleset(room):
+                import encounter_runtime
+
+                encounter_runtime.guard(room,"game.mode")
             room["settings"].update(updates)
             if updates.get("publicLimit") == 0:
                 room.get("scheduler", {}).pop("hosting", None)
@@ -1694,9 +1757,11 @@ class Commands:
 
     def _remove_seat(self, subject):
         import agent_accounts
+        import encounter_runtime
 
         r, con = self.room, self.con
         sid = subject["id"]
+        encounter_runtime.authority_changed(r, sid, self.emit, leaving=True)
         con.execute(
             "DELETE FROM room_attachments WHERE room=? AND uploader_seat=? AND event_id IS NULL",
             (r["id"], sid),
@@ -1911,6 +1976,7 @@ class Commands:
                 "credential": rotate_credential(self.con, r, subject),
             }
         access_before = subject["role"], subject.get("permissions")
+        prior_admin = subject.get("admin")
         previous_wake = scheduler.wake_mode(r, subject)
         for k, v in d.items():
             if k == "seat":
@@ -1974,4 +2040,8 @@ class Commands:
                 sender_id=subject["id"],
                 can_send=lambda channel: channel_access(r, subject, channel, write=True),
             )
+        if access_before != (subject["role"], subject.get("permissions")) or prior_admin != subject.get("admin"):
+            import encounter_runtime
+
+            encounter_runtime.authority_changed(r, subject["id"], self.emit)
         return {}

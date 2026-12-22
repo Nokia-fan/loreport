@@ -1,0 +1,130 @@
+.enc-roll-dialog {
+  box-sizing: border-box;
+  margin: auto;
+  width: min(464px, calc(100vw - 28px));
+  max-width: none;
+  max-height: calc(100dvh - 26px);
+  padding: clamp(13px, 3vw, 20px);
+  border: 1px solid var(--border-default);
+  border-radius: 21px;
+  background: var(--bg-surface-elevated);
+  color: var(--ink-primary);
+  box-shadow: 0 26px 100px #001a1b54, 0 4px 12px #031c201a;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+.enc-roll-dialog::backdrop {
+  background: rgb(6 22 24 / 48%);
+  backdrop-filter: blur(4px);
+}
+.enc-roll-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 2px 12px;
+  margin: 0 4px 14px;
+}
+.enc-roll-head strong { font: 700 19px/1.4 var(--font-sans); }
+.enc-roll-head span { font: 500 13px/1.4 var(--font-sans); color: var(--ink-secondary); }
+
+/* Felt, inset brass edging and a faint compass on the base of the tray. */
+.enc-felt {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  width: 100%;
+  height: clamp(160px, min(50vw, 38dvh), 222px);
+  border: 1px solid #162c26;
+  border-radius: 14px;
+  background:
+    repeating-linear-gradient(127deg, #9bc8b909 0 1px, transparent 1px 3px),
+    repeating-linear-gradient(39deg, #062f2830 0 1px, transparent 1px 3px),
+    radial-gradient(ellipse at 46% 33%, #38665b, #15453e 61%, #0a302f);
+  box-shadow: inset 0 3px 14px #0013129c, inset 0 0 0 5px #042a27a1, 0 1px 0 #fff6df;
+}
+.enc-felt::before, .enc-felt::after, .enc-inlay {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+}
+.enc-felt::before { inset: 7px; border: 1px solid #deb97991; border-radius: 8px; }
+.enc-felt::after {
+  inset: 11px;
+  border: 1px solid #e7c28838;
+  border-radius: 5px;
+  background: radial-gradient(circle, #e4c49399 0 1.5px, transparent 2px) left top / 10px 10px no-repeat,
+    radial-gradient(circle, #e4c49399 0 1.5px, transparent 2px) right top / 10px 10px no-repeat,
+    radial-gradient(circle, #e4c49399 0 1.5px, transparent 2px) left bottom / 10px 10px no-repeat,
+    radial-gradient(circle, #e4c49399 0 1.5px, transparent 2px) right bottom / 10px 10px no-repeat;
+}
+.enc-inlay {
+  inset: 0;
+  margin: auto;
+  height: 77%;
+  aspect-ratio: 1;
+  border: 1px solid #d9bc843d;
+  border-radius: 50%;
+  outline: 1px solid #d9bc8420;
+  outline-offset: 4px;
+}
+.enc-inlay::before, .enc-inlay::after {
+  content: "";
+  position: absolute;
+  inset: 14%;
+  border: 1px solid #d9bc842e;
+  transform: rotate(45deg);
+}
+.enc-inlay::after { transform: none; }
+.enc-felt canvas { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 1; }
+.enc-more {
+  position: absolute;
+  right: 16px;
+  bottom: 14px;
+  font-size: 12px;
+  color: #ffebbd;
+  background: #0a2825ee;
+  padding: 2px 6px;
+  border-radius: 5px;
+  z-index: 2;
+}
+.enc-roll-reading {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  gap: 4px;
+  padding: 12px 4px;
+  min-height: 78px;
+  text-align: center;
+}
+.enc-roll-formula { font: 700 19px/1.3 var(--font-mono); }
+.enc-roll-reading small, .enc-roll-math { font-size: 13px; color: var(--ink-secondary); }
+.enc-roll-dialog[data-phase="result"] .enc-roll-reading { flex-direction: row; gap: 14px; }
+.enc-roll-total { font: 700 36px/1.05 var(--font-mono); letter-spacing: -.04em; white-space: nowrap; }
+.enc-roll-detail { display: grid; min-width: 0; gap: 2px; text-align: left; }
+.enc-roll-verdict { font-size: 15px; color: var(--status-ok); }
+.enc-roll-verdict[data-success="false"], .enc-roll-error { color: var(--status-danger); }
+.enc-roll-math { font-family: var(--font-mono); line-height: 1.45; max-height: 5.9em; overflow-y: auto; }
+.enc-roll-error:not(:empty) { display: block; margin-bottom: 12px; text-align: center; }
+.enc-roll-dialog button.btn-room-accent {
+  min-height: 46px;
+  width: 100%;
+  font-size: 16px;
+  font-weight: 650;
+  border-radius: 11px;
+}
+.enc-roll-dialog button:disabled { opacity: .76; cursor: wait; }
+@media (max-height: 480px) and (orientation: landscape) {
+  .enc-roll-dialog { width: min(640px, calc(100vw - 24px)); padding: 12px; }
+  .enc-roll-dialog[open]:has(.enc-felt:not([hidden])) {
+    display: grid; grid-template-columns: 53% 1fr; column-gap: 14px; align-items: center;
+  }
+  .enc-felt { grid-column: 1; grid-row: 1 / span 4; height: min(196px, 70dvh); }
+  .enc-roll-head { margin: 0; }
+  .enc-roll-reading { padding: 7px 0; min-height: 56px; }
+  .enc-roll-formula { font-size: 16px; }
+}
+.enc-auto { cursor: pointer; font-size: 14px; min-height: 40px; }
+.enc-auto input[type="checkbox"] { width: 18px; height: 18px; }
+.tac-plane .tac-tile.is-web { background-image: repeating-linear-gradient(45deg, #beeaff85 0 2px, transparent 2px 9px); }

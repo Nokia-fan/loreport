@@ -3,6 +3,7 @@ import { getRulesetMeta, getTabsForRuleset, hasPerm, isRoomWritable } from "/v3/
 import { closeModal } from "/v3/js/dom.js";
 import { createDicePanel } from "/v3/js/dice-panel.js";
 import { createSheetPanel } from "/v3/js/sheet-panel.js";
+import { createRollPrompt } from "/v3/js/encounter-rolls.js";
 import { createCombatPanel } from "/v3/js/combat-panel.js";
 import { createStudioPanel } from "/v3/js/studio-panel.js";
 import { createScenesPanel } from "/v3/js/scenes-panel.js";
@@ -388,6 +389,7 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
   page.replaceChildren(desk);
 
   const dice = createDicePanel({ act });
+  const rollPrompt = createRollPrompt(act);
   const panels = {
     dice,
     sheet: createSheetPanel({
@@ -683,6 +685,7 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
       : view.kind === "lounge"
         ? "闲聊"
         : getRulesetMeta(view).shortLabel;
+    rollPrompt.update(view);
     party.update(view);
     backdropCtrl.apply(view.desktopBackground);
     syncBackdropButton();
@@ -714,6 +717,7 @@ export function mountTable({ page, bar, nav, roomId, user, rooms, current, leave
     if (activeBackdropDialog?.open) activeBackdropDialog.close();
     activeBackdropDialog = null;
     closeAllMediaDialogs();
+    rollPrompt.destroy();
     backdropCtrl.destroy();
     panels.sheet.destroy?.();
     panels.studio.destroy?.();

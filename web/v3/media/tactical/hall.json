@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "name": "金菊救济院 · 前厅",
+  "theme": "hall",
+  "activate": true,
+  "fog": false,
+  "scale": 1,
+  "unit": "米",
+  "legend": {
+    "D": {"kind": "cover", "name": "橡木长桌", "art": "desk"},
+    "C": {"kind": "difficult", "name": "倒下的椅子", "art": "chairs"},
+    "E": {"kind": "hazard", "name": "裸露电线", "art": "electric"},
+    "R": {"kind": "difficult", "name": "坍塌的碎砖", "art": "rubble"}
+  },
+  "rows": [
+    "#####.#####",
+    "#.........#",
+    "#.......E.#",
+    "#.........#",
+    "#......C..#",
+    "#...D.....#",
+    "#......R..#",
+    "#.........#",
+    "#.........#",
+    "#.........#",
+    "###########"
+  ],
+  "tokens": [
+    {"name": "调查员", "at": "F2", "side": "party", "art": "detective"},
+    {"name": "护士", "at": "C5", "side": "neutral", "art": "nurse"},
+    {"name": "畸兽", "at": "E8", "side": "hostile", "art": "beast"}
+  ]
+}

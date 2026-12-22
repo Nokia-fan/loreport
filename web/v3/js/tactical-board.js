@@ -1,12 +1,19 @@
 /** Isometric presentation only. All inputs are seat projections. */
 import { clear, el } from "./dom.js";
-import { gridFor, vitals } from "./tactical-grid.js";
+import { hasPerm } from "./contract.js";
+import { artNames, artURL, gridFor, isUpload, personalTheme, vitals } from "./tactical-grid.js";
 
 const px = n => n + "px";
 const point = p => ({ left: px(p.left), top: px(p.top) });
 export function figure(t, view) {
-  const sprite = el("span", { class: "tac-art tac-" + t.art, "aria-hidden": "true" });
-  if (t.art === "pin") {
+  const art = isUpload(t.art) ? "uploaded" : Object.hasOwn(artNames, t.art) ? t.art : "pin";
+  const sprite = el("span", { class: "tac-art tac-" + art, "aria-hidden": "true" });
+  if (art === "uploaded" || ["nurse", "civilian", "officer", "cultist"].includes(art)) {
+    const url = artURL(view, "token", t.art);
+    if (url) sprite.style.backgroundImage = 'url("' + url + '")';
+    sprite.classList.add("tac-cutout");
+  }
+  if (art === "pin") {
     sprite.textContent = [...t.name][0];
     const { card } = vitals(view.game, t);
     const src = card?.avatar || view.seats.find(s => s.id === t.seat)?.avatar;
@@ -16,6 +23,21 @@ export function figure(t, view) {
     }
   }
   return sprite;
+}
+
+function setBackground(field, scene, view) {
+  const personal = !hasPerm(view, "map") && personalTheme(view, scene);
+  const key = personal || scene.tactical.theme;
+  const masked = key === "masked" && /^[0-9a-f]{32}$/.test(scene.id) && /^[0-9a-f]{24}$/.test(view.id);
+  // Only the server knows which pixels can be shown. Refresh on changed
+  // coverage even when an initiative visibility change kept the scene revision.
+  const version = masked ? scene.tactical.rows.join("").split("").reduce(
+    (n, s) => (Math.imul(n, 31) + Number(s === "?")) >>> 0, 0) : 0;
+  const url = masked ? "/api/rooms/" + view.id + "/tactical-backgrounds/" + scene.id +
+    "?rev=" + Number(scene.revision) + "&v=" + version : artURL(view, "background", key);
+  field.dataset.theme = isUpload(key) ? "uploaded" : key;
+  if (url) field.style.setProperty("--world", 'url("' + url + '")');
+  else field.style.removeProperty("--world");
 }
 
 function line(a, b, cls) {
@@ -119,8 +141,9 @@ export function mountBoard(parent, pick) {
   function update(next, view) {
     const first = scene?.id !== next.id;
     scene = next;
-    grid = gridFor(scene);
-    field.dataset.theme = scene.tactical.theme;
+    const battle = view.game?.encounters?.active;
+    grid = gridFor(scene, battle?.scene === scene.id ? battle.zones : []);
+    setBackground(field, scene, view);
     const active = new Set();
     for (const cell of grid.cells.values()) {
       let node = cells.get(cell.id);
@@ -135,18 +158,22 @@ export function mountBoard(parent, pick) {
       active.add(cell.id);
       Object.assign(node.style, point(cell));
       node.dataset.kind = cell.kind;
+      node.classList.toggle("is-web", !!cell.web);
       node.title = describe(cell);
       node.setAttribute("aria-label", node.title);
       node.hidden = cell.kind === "void";
       node.dataset.note = cell.marks?.length ? "◆" : /^[A-Z]$/.test(cell.symbol) ? cell.symbol : "";
       let prop = node.nextElementSibling;
       if (!prop?.classList.contains("tac-prop")) prop = null;
-      if (["cover", "wall", "difficult", "hazard"].includes(cell.kind)) {
+      if (cell.kind !== "void" && (cell.art || ["cover", "wall", "difficult", "hazard"].includes(cell.kind))) {
         if (!prop) {
           prop = el("span", { class: "tac-prop" });
           node.after(prop);
         }
         prop.dataset.kind = cell.kind;
+        const url = artURL(view, "terrain", cell.art);
+        prop.classList.toggle("tac-decor", Boolean(url));
+        prop.style.backgroundImage = url ? 'url("' + url + '")' : "";
         Object.assign(prop.style, point(cell), { zIndex: 10 + cell.x + cell.y });
       } else prop?.remove();
     }

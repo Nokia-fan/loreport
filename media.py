@@ -191,7 +191,7 @@ def _make_thumbnail(frame):
     return buf.getvalue(), "image/jpeg"
 
 
-def validate_image(raw, *, max_bytes, max_dim=None, make_thumb=False):
+def validate_image(raw, *, max_bytes, max_dim=None, make_thumb=False, static_only=False):
     if not isinstance(raw, (bytes, bytearray)) or not raw:
         raise ValueError("图片内容不能为空")
     raw = bytes(raw)
@@ -199,6 +199,8 @@ def validate_image(raw, *, max_bytes, max_dim=None, make_thumb=False):
         limit_mb = max_bytes // (1024 * 1024)
         raise ValueError(f"图片大小超过 {limit_mb} MB 限制")
     magic_fmt = _sniff_format(raw)
+    if static_only and magic_fmt not in ("JPEG", "PNG", "WEBP"):
+        raise ValueError("战棋素材仅支持静态 PNG、JPEG 或 WebP 图片")
     if magic_fmt is None:
         raise ValueError("仅支持 PNG、JPEG、WebP 或 GIF 位图文件")
     try:
@@ -216,6 +218,8 @@ def validate_image(raw, *, max_bytes, max_dim=None, make_thumb=False):
                     raise ValueError("图片文件头与内容格式不一致")
                 _check_dimensions(img.width, img.height)
                 n_frames = getattr(img, "n_frames", 1)
+                if static_only and (n_frames != 1 or getattr(img, "is_animated", False)):
+                    raise ValueError("战棋素材不支持动图")
                 is_animated = bool(getattr(img, "is_animated", False)) and n_frames > 1
                 if is_animated:
                     if n_frames > MAX_ANIMATED_FRAMES:

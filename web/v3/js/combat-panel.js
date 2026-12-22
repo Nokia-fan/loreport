@@ -5,10 +5,13 @@
 
 import { hasPerm, isRoomWritable, normalizeRuleset } from "./contract.js";
 import { clear, el, openModal, toast } from "./dom.js";
+import { rollSetting, waitingControl } from "./encounter-rolls.js";
+import { createEncounterPanel } from "./encounter.js";
 import { confirmUnitRemoval, createTacticalPanel } from "./tactical.js";
 
 export function createCombatPanel({ act }) {
   const tactical = createTacticalPanel({ act });
+  const encounters = createEncounterPanel(act);
   let currentView = null;
   let lastDigest = "";
 
@@ -286,6 +289,7 @@ export function createCombatPanel({ act }) {
     if (!currentView) return;
     const rs = normalizeRuleset(currentView);
     const game = currentView.game || {};
+    const waiting = game.encounters?.starting?.waiting || game.encounters?.active?.waiting;
     const inCombat = game.mode === "combat";
     const isCombatAdmin = hasPerm(currentView, "combat") && isRoomWritable(currentView);
     const units = game.initiative || [];
@@ -294,10 +298,10 @@ export function createCombatPanel({ act }) {
     const currentUnit = units.find((u) => u.id === game.current) || null;
     const proxiedUnit = game.proxy ? units.find((u) => u.id === game.proxy.unit) : null;
     const meId = currentView.me?.id;
-    const canEndTurn = inCombat && currentUnit && !game.ended && (
+    const canEndTurn = !waiting && inCombat && currentUnit && !game.ended && (
       isCombatAdmin || currentUnit.seat === meId || currentUnit.controller === meId
     );
-    const canCompleteReaction = Boolean(game.reaction) && (isCombatAdmin || game.reaction.seat === meId);
+    const canCompleteReaction = !waiting && Boolean(game.reaction) && (isCombatAdmin || game.reaction.seat === meId);
     const canExitProxy = Boolean(game.proxy) && isCombatAdmin;
 
     // 1. Turn Flow Card
@@ -331,7 +335,7 @@ export function createCombatPanel({ act }) {
         }, "结束响应")
       : null;
 
-    const toggleModeBtn = isCombatAdmin
+    const toggleModeBtn = !waiting && isCombatAdmin
       ? el("button", {
           type: "button",
           class: inCombat ? "btn-sm" : "btn-room-accent btn-sm",
@@ -347,7 +351,7 @@ export function createCombatPanel({ act }) {
         }, inCombat ? "结束战斗" : "进入战斗轮")
       : null;
 
-    const nextTurnBtn = isCombatAdmin && inCombat
+    const nextTurnBtn = !waiting && isCombatAdmin && inCombat
       ? el("button", {
           type: "button",
           class: "btn-primary btn-sm",
@@ -416,7 +420,7 @@ export function createCombatPanel({ act }) {
         toggleModeBtn,
         nextTurnBtn,
         endTurnBtn,
-        isCombatAdmin && inCombat
+        !waiting && isCombatAdmin && inCombat
           ? el("button", {
               type: "button",
               class: "btn-sm",
@@ -426,7 +430,11 @@ export function createCombatPanel({ act }) {
         collectBtn
       )
     );
-    root.append(statusCard, tactical.el);
+    const setting = rollSetting(game.encounters, act, isRoomWritable(currentView));
+    const wait = waitingControl(game.encounters?.starting || game.encounters?.active, isCombatAdmin && hasPerm(currentView, "map") && hasPerm(currentView, "cards"), act);
+    if (setting) statusCard.append(setting);
+    if (wait) statusCard.append(wait);
+    root.append(statusCard, tactical.el, encounters.el);
 
     // 2. Initiative Roster Card
     const initHeaderActions = el("div", { style: { display: "flex", gap: "4px", flexWrap: "wrap" } });
@@ -440,7 +448,7 @@ export function createCombatPanel({ act }) {
           el("button", { type: "button", class: "btn-xs", onClick: openImportInitRollModal }, "导入骰点")
         );
       }
-      if (units.length) {
+      if (units.length && !waiting && !game.encounters?.active) {
         const autoBtn = el("button", {
           type: "button",
           class: "btn-xs",
@@ -494,7 +502,7 @@ export function createCombatPanel({ act }) {
             el(
               "div",
               { style: { display: "flex", gap: "3px", flexShrink: "0", flexWrap: "wrap", justifyContent: "flex-end" } },
-              isCombatAdmin && inCombat && u.active !== false
+              !waiting && isCombatAdmin && inCombat && u.active !== false
                 ? el("button", {
                     type: "button",
                     class: "btn-xs btn-ghost",
@@ -628,9 +636,14 @@ export function createCombatPanel({ act }) {
     update(view) {
       currentView = view;
       tactical.update(view);
+      encounters.update(view);
       const g = view?.game || {};
       const digest = JSON.stringify({
         rs: normalizeRuleset(view),
+        autoRoll: g.encounters?.autoRoll,
+        starting: g.encounters?.starting,
+        activePlan: g.encounters?.active?.id,
+        waiting: g.encounters?.active?.waiting && [g.encounters.active.id, g.encounters.active.turn],
         mode: g.mode,
         round: g.round,
         current: g.current,

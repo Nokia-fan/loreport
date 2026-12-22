@@ -27,6 +27,7 @@ import media
 import room as rooms
 import scenes
 import scheduler
+import tactical_assets
 from async_http import MAX_REQUEST_BODY, WORKERS, AsyncHTTPServer, Response
 from runtime_bus import AppRuntime, PollTarget
 from storage import (
@@ -112,6 +113,9 @@ CHARACTER_ROUTE = re.compile(
     r"/api/characters(?:/(parse)|/([0-9a-f]{24})(?:/(duplicate|delete))?)?"
 )
 LIBRARY_ROUTE = re.compile(r"/api/rooms/([0-9a-f]{24})/library(?:/(import|update|delete|query))?")
+TACTICAL_ART_ROUTE = re.compile(
+    r"/api/rooms/([0-9a-f]{24})/tactical-(?:assets(?:/([0-9a-f]{24})(/delete)?)?|backgrounds/([0-9a-f]{32}))"
+)
 ADMIN_ACCOUNT = re.compile(r"/api/admin/users/([0-9a-f]{24})(?:/(password|sessions|delete))?")
 FAIL_STAGES = frozenset(
     {"wake", "generate", "parse", "policy", "submit", "media", "unknown"}
@@ -220,8 +224,14 @@ def helper_download():
     with ZipFile(stream, "w") as archive:
         archive.writestr(ZipInfo("__main__.py"),
                          b"from loreport_cli.helper import main\nraise SystemExit(main())\n")
-        for module in ("__init__", "errors", "transport", "helper"):
+        for module in ("__init__", "errors", "transport", "helper", "encounter"):
             path = f"loreport_cli/{module}.py"
+            archive.writestr(ZipInfo(path), (root / path).read_bytes(), compress_type=ZIP_DEFLATED)
+        # The opt-in local drafting command reuses the same isolated model
+        # transport as a seat. The helper still has only its scoped credential.
+        for module in ("__init__", "client", "media", "wake_transports", "player_cards",
+                       "encounter_guide", "story", "story_digest", "turn_context", "persona", "persona_files"):
+            path = f"bridge/{module}.py"
             archive.writestr(ZipInfo(path), (root / path).read_bytes(), compress_type=ZIP_DEFLATED)
     return stream.getvalue()
 
@@ -241,6 +251,8 @@ def agent_download():
         "bridge/wake.py",
         "bridge/wake_transports.py",
         "bridge/turn_context.py",
+        "bridge/encounter_guide.py",
+        "bridge/player_cards.py",
         "bridge/story.py",
         "bridge/story_digest.py",
         "bridge/persona.py",
@@ -433,6 +445,21 @@ class App:
                 and not state.get("archived") and not state["settings"].get("frozen")):
             return "history:" + str(state.get("storyRevision", 0))
 
+    @staticmethod
+    def player_card_version(state, seat, job, view):
+        """Bind a player's outstanding IC turn only to that seat's own approved cards."""
+        if not (job and job.get("channel") == "ic" and seat.get("role") == "pl"
+                and seat.get("kind") == "ai" and state.get("kind", "campaign") == "campaign"
+                and not state.get("archived") and not state["settings"].get("frozen")):
+            return None
+        sheets = [
+            rooms.game.card_snapshot_digest(dict(card, archive=card["archiveVersion"]))
+            for card in view["game"]["cards"]
+            if card.get("seat") == seat["id"] and card.get("npc") is False and "archiveVersion" in card
+        ]
+        if sheets:
+            return "cards:" + digest(encode(sorted(sheets)))
+
     def library_current(self, con, data):
         if not all(isinstance(data.get(k), str) and 0 < len(data[k]) <= 100
                    for k in ("room", "seat", "job", "version", "proof")):
@@ -449,10 +476,14 @@ class App:
                                        data["version"], access)
             if hmac.compare_digest(proof, data["proof"]):
                 state, seat = self._key_target(con, row)
-                if data["version"].startswith("history:"):
+                if data["version"].startswith(("history:", "cards:")):
                     job = next((j for j in self.jobs(con, state, seat) if j["id"] == data["job"]), None)
-                    return (state.get("accessRevision", 0) == access
-                            and data["version"] == self.history_version(state, seat, job))
+                    if not job or state.get("accessRevision", 0) != access:
+                        return False
+                    if data["version"].startswith("cards:"):
+                        view = rooms.campaign_projection(con, state, seat)
+                        return data["version"] == self.player_card_version(state, seat, job, view)
+                    return data["version"] == self.history_version(state, seat, job)
                 campaign_library.check_turn(self, con, state, seat, data["job"], access, data["version"])
                 return True
         return False
@@ -583,6 +614,16 @@ class App:
                 if prior["signature"] != sig:
                     raise ValueError("同一操作 ID 的参数已改变")
                 result = json.loads(prior["result"])
+                if op.startswith("game.encounter_"):
+                    # The original command stays idempotent after a role change, but
+                    # an old receipt cannot recover private dice or review details.
+                    if (result.pop("_encounterAccess", None) != state.get("accessRevision", 0)
+                            or seat["role"] == "observer"):
+                        return {"accepted": True}
+                    if result.get("rolls"):
+                        visible = {r["id"] for r in rooms.game.project(state, seat)["rolls"]}
+                        if not visible.issuperset(result["rolls"]):
+                            return {"accepted": True}
                 if (
                     op == "game.roll"
                     and result.get("id")
@@ -777,7 +818,27 @@ class App:
                     rooms.allow(type(body["accessRevision"]) is int
                                 and body["accessRevision"] == state.get("accessRevision", 0),
                                 "席位可见范围已变化")
-                if op == "bridge.reply":
+                if active.get("encounterRequest"):
+                    # A private preparation can only produce one reviewable proposal.
+                    # No model text, chat draft, automatic confirmation or other action
+                    # may escape through the ordinary IC reply path.
+                    rid = active["encounterRequest"]
+                    if op == "bridge.reply":
+                        scheduler.fail_job(state, seat["id"], job_id)
+                        requester = active["event"]["seat"]
+                        if not active.get("encounterPrepared"):
+                            state["game"]["encounters"]["requests"].pop(rid, None)
+                            note = "本次未能生成战斗草案，请核对所选卡片、先攻和资料后重试。"
+                        else:
+                            note = "战斗草案已生成，请在战斗面板核对。"
+                        result = {"eventId": cmd.emit(note, [requester, seat["id"]])["id"]}
+                    else:
+                        rooms.allow(op == "game.encounter_prepare" and data.get("request") == rid
+                                    and not active.get("encounterPrepared"), "本次只能提交指定战斗草案")
+                        scheduler.preserve_job(state, seat, job_id, op)
+                        result = cmd.run(op, data, job=job_id)
+                        state["scheduler"]["jobs"][job_id]["encounterPrepared"] = result["id"]
+                elif op == "bridge.reply":
                     rooms.allow(data.get("channel", active["channel"]) == active["channel"],
                                 "回复频道与任务不一致")
                     resolution = scheduler.reply(
@@ -835,6 +896,9 @@ class App:
                             .strip()
                             .startswith("terminal/")
                         )
+                    rooms.allow(not state["scheduler"]["jobs"][job_id].get("encounterPause"),
+                                "本次战棋操作待处理，请先提交收尾回复")
+                    scheduler.allow_after_wait(state, state["scheduler"]["jobs"][job_id], op)
                     scheduler.check_intent(state, seat, op, data)
                     if seat.get("draft"):
                         result = scheduler.stage(state, seat, job_id, op, data)
@@ -842,7 +906,16 @@ class App:
                         result = scheduler.defer_end_turn(state, seat, job_id, data)
                     else:
                         scheduler.preserve_job(state, seat, job_id, op)
-                        result = cmd.run(op, data)
+                        result = cmd.run(op, data, job=job_id)
+                        if op in ("game.encounter_act", "scene.move", "game.next", "game.focus", "scene.approve"):
+                            paused = scheduler.pause_encounter(state, op, result)
+                            if paused and (work := state["scheduler"]["jobs"].get(job_id)):
+                                work["encounterPause"] = paused
+                                work.pop("finishTurn", None)
+                                work.pop("finishArchive", None)
+                                if not isinstance(result, dict):
+                                    result = {}
+                                result.setdefault("status", "waiting")
         else:
             draft = (state.get("scheduler", {}).get("drafts", {}).get(data.get("id"))
                      if op == "ai.draft" else None)
@@ -890,6 +963,8 @@ class App:
             receipt = {
                 k: v for k, v in result.items() if k not in ("credential", "code")
             }
+            if op.startswith("game.encounter_"):
+                receipt["_encounterAccess"] = state.get("accessRevision", 0)
             con.execute(
                 "INSERT INTO receipts VALUES(?,?,?,?,?)",
                 (state["id"], seat["id"], cid, sig, encode(receipt)),
@@ -1213,6 +1288,28 @@ class Handler:
             if not file.is_relative_to(WEB) or not file.is_file():
                 raise LookupError()
             return self.send(200, file.read_bytes(), UI_MIME_TYPES[file.suffix])
+        art = TACTICAL_ART_ROUTE.fullmatch(path)
+        if art:
+            rid, asset, deletion, scene = art.groups()
+            if bearer:
+                raise PermissionError("战棋图片需要本人登录")
+            if post and not asset and not scene:
+                data = self.upload_body(params)
+                kind = params.get("kind", [""])[0]
+                return self.send(200, tactical_assets.upload(
+                    app, session, rid, kind, data["filename"], data["raw"]
+                ))
+            if post and deletion:
+                if self.body():
+                    raise ValueError("移除素材不需要其他参数")
+                return self.send(200, tactical_assets.delete(app, session, rid, "room:" + asset))
+            if post or deletion or not (asset or scene):
+                raise LookupError()
+            if scene:
+                body, mime = tactical_assets.background(app, session, rid, scene)
+            else:
+                body, mime = tactical_assets.read(app, session, rid, "room:" + asset)
+            return self.send(200, body, mime, tactical_assets.headers(rid, body))
         library = LIBRARY_ROUTE.fullmatch(path)
         if library:
             if post != bool(library[2]):
@@ -1578,24 +1675,25 @@ class Handler:
                             "eventsNext": more,
                             "eventsSince": since if delta else -1,
                         }
-                        # The same lease-bound proof protects cached story context
-                        # even in rooms without a module library.
-                        job_histories = {
-                            job["id"]: app.history_version(state, seat, job)
-                            for job in jobs
-                        }
-                        history = next((v for v in job_histories.values() if v), None)
-                        if history:
+                        # The same lease-bound proof protects the host's history or the
+                        # acting player's card even in rooms without a module library.
+                        ic_job = next((j for j in jobs if j.get("channel") == "ic"), None)
+                        if history := app.history_version(state, seat, ic_job):
                             view["historyVersion"] = history
+                        if cards := app.player_card_version(state, seat, ic_job, view):
+                            view["playerCardVersion"] = cards
                         library_version = view.get("library", {}).get("version")
+                        versions = {
+                            job["id"]: library_version or (
+                                (history or cards) if job.get("channel") == "ic" else None
+                            ) for job in jobs
+                        }
                         proofs = {
-                            job["id"]: app.library_proof(
-                                digest(bearer), state["id"], seat["id"], job["id"],
-                                library_version or job_histories[job["id"]],
-                                view["accessRevision"],
+                            job_id: app.library_proof(
+                                digest(bearer), state["id"], seat["id"], job_id,
+                                version, view["accessRevision"],
                             )
-                            for job in jobs
-                            if library_version or job_histories[job["id"]]
+                            for job_id, version in versions.items() if version
                         }
                         if proofs:
                             result["libraryProofs"] = proofs

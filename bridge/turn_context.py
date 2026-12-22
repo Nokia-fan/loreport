@@ -294,7 +294,7 @@ def _receipts(receipts, game, audience, detail, *, me=None, seat=None):
     return selected
 
 
-def _game(game, seat, detail, audience, *, me=None, focus=()):
+def _game(game, seat, detail, audience, *, me=None, focus=(), defer_archives=()):
     combat_gm = wake._has_perm(me, "combat")
     result = wake._fields(
         game, ("mode", "round", "current", "ended", "collecting", "reaction", "proxy")
@@ -325,7 +325,7 @@ def _game(game, seat, detail, audience, *, me=None, focus=()):
         fields = ["statuses"]
         if detail or card.get("seat") == seat:
             fields.extend(("resources", "core", "resourceKeys", "appearance"))
-        if detail:
+        if detail and card.get("id") not in defer_archives:
             fields.append("archive")
         for field in fields:
             if field not in card:
@@ -452,9 +452,18 @@ def _project_event_fields(item, delivery_map=None, *, include_media_paths=False)
 
 def project(turn, args, *, local_documents=False, include_media_paths=True):
     """Return a fresh view; never mutate the authority used by next_wake or reply."""
+    from . import encounter_guide, player_cards
+
     history, detail = options(args)
     if "job" not in turn:
         return turn
+    if turn["job"].get("encounterRequest"):
+        import json
+
+        payload = json.loads(wake._prompt(turn, omit_trigger=True))
+        payload.update(wake._fields(turn, ("key", "target")))
+        payload["job"].update(wake._fields(turn["job"], ("expires", "wakeReason", "wakeBy")))
+        return payload
     job = wake._fields(
         turn["job"],
         (
@@ -504,9 +513,11 @@ def project(turn, args, *, local_documents=False, include_media_paths=True):
     me = snapshot.get("me") if isinstance(snapshot.get("me"), dict) else None
     my_seat = job.get("seat") or (me.get("id") if me else None)
     wake.project_host_batch(turn["job"], snapshot, job)
+    player = player_cards.own(snapshot, job)
     if "game" in snapshot:
         view["game"] = _game(
-            snapshot["game"], my_seat, detail, audience, me=me, focus=wake._review_focus(snapshot, job)
+            snapshot["game"], my_seat, detail, audience, me=me, focus=wake._review_focus(snapshot, job),
+            defer_archives=player,
         )
     if "action_receipts" in job:
         job["action_receipts"] = _receipts(
@@ -567,6 +578,14 @@ def project(turn, args, *, local_documents=False, include_media_paths=True):
     if "events" in snapshot:
         view["events"] = list(reversed(recent))
     compact = {"snapshot": view} if "snapshot" in context else {}
+    if turn["job"].get("combatHost") != "advance":
+        compact.update(encounter_guide.build(snapshot, turn["job"]))
+    if player:
+        if previous := player_cards.previous(context, turn["job"]):
+            compact["previousPlayerReceipts"] = previous
+        player_cards.attach(snapshot, job, player, compact)
+    if "action_receipts" in job and (player or encounter_guide.table_request(turn["job"])):
+        job["action_receipts"].extend(player_cards.receipts(snapshot, turn["job"]))
     if host:
         material = story.attach(context, turn["job"], compact, job)
         if history and material:
@@ -592,6 +611,8 @@ def project(turn, args, *, local_documents=False, include_media_paths=True):
         compact["combatGuide"] = guide
     if guide := wake.tactical_instructions(result):
         compact["tacticalGuide"] = guide
+        if assets := wake._tactical_assets(snapshot):
+            view["tacticalAssets"] = assets
     if guide := wake.review_instructions(result):
         compact["reviewGuide"] = guide
     summary = media.public_delivery_summary(

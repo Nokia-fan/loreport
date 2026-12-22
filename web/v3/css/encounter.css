@@ -1,0 +1,45 @@
+.enc-panel, .enc-form, .enc-list, .enc-item, .enc-row {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.enc-panel summary, .enc-form summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 13px;
+}
+.enc-panel details[open] summary, .enc-form details[open] > summary { margin-bottom: 10px; }
+.enc-list, .enc-item { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.enc-item {
+  padding: 11px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface-card);
+  font-size: 13px;
+}
+.enc-notes { white-space: pre-wrap; font-size: 13px; line-height: 1.65; }
+.enc-row { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
+.enc-row > :is(span,select) { flex: 1 1 110px; min-width: 0; }
+.enc-panel details .enc-row + .enc-row { margin-top: 6px; }
+.enc-fields, .enc-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(155px, 100%), 1fr));
+  gap: 10px;
+}
+.enc-cards { max-height: 25dvh; overflow: auto; }
+.enc-cards label { padding: 6px; border-radius: 6px; background: var(--bg-surface-card); }
+.enc-form > *, .enc-fields > * { flex-shrink: 0; min-width: 0; }
+.enc-form :is(select, textarea, input:not([type=checkbox])) { min-width: 0; max-width: 100%; }
+.enc-form .tac-draft .tac-field { height: clamp(195px, 38dvh, 340px); }
+.enc-modal .modal-footer { flex-wrap: wrap; }
+.tac-skills:empty, .tac-rulings:empty { display: none; }
+.tac-panel .tac-skills select { width: 100%; color: var(--gold); border-color: var(--gold); }
+.tac-rulings { color: var(--pale); }
+.tac-rulings .enc-item { background: var(--sea); border-color: var(--edge); }
+.tac-panel .tac-hint, .tac-panel .tac-confirm { overflow-wrap: anywhere; white-space: normal; }
+@media (max-width: 540px) {
+  .enc-modal .modal-footer, .modal-body.enc-form { padding: 12px; }
+  .enc-modal .modal-footer { gap: 5px; }
+  .enc-modal .modal-footer button, .enc-panel button { min-height: 34px; }
+  .enc-modal .modal-footer button { padding-inline: 8px; }
+  .enc-fields:has(> :nth-child(3)) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}

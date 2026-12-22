@@ -7,6 +7,7 @@ import time
 
 import admin
 import agent_accounts
+import campaign_library
 import game
 import media
 import room as rooms
@@ -31,7 +32,12 @@ READS = {
     "drafts": "待审发言",
     "audio": "音频状态",
 }
+HUMAN_READS = {**READS, "library": "本团资料库查阅"}
+ENCOUNTER_READS = {"cards", "combat", "scenes"}
+ENCOUNTER_ACTIONS = {"encounter", "encounterAct"}
 ACTIONS = {
+    "encounter": "提交战棋草案",
+    "encounterAct": "执行已确认的 NPC 动作",
     "ic": "代发场内消息",
     "ooc": "代发场外消息",
     "dm": "代发已有私聊",
@@ -70,6 +76,39 @@ def _summary(seat):
     return {key: seat[key] for key in ("id", "name", "kind", "role")}
 
 
+def _host(state, actor):
+    return (
+        state.get("kind", "campaign") == "campaign"
+        and not state.get("archived")
+        and not state.get("settings", {}).get("frozen")
+        and rooms.human(actor)
+        and all(rooms.can(actor, key) for key in ("map", "combat", "cards"))
+    )
+
+
+def designers(con, state, actor, cards=()):
+    """Select a specific paired helper covering all requested character cards."""
+    if not _host(state, actor):
+        return []
+    required = set(ENCOUNTER_READS)
+    if any(state["game"]["cards"][cid].get("seat") == actor["id"] for cid in cards):
+        required.add("ownCard")
+    return [
+        {"id": row["id"], "name": row["name"]}
+        for row in con.execute(
+            """SELECT id,name,actions,reads FROM helper_grants
+               WHERE owner=? AND room=? AND seat=? AND token_hash IS NOT NULL AND expires>? ORDER BY rowid""",
+            (actor["owner"], state["id"], actor["id"], time.time()),
+        )
+        if "encounter" in json.loads(row["actions"])
+        and required.issubset(json.loads(row["reads"]).get(actor["id"], ()))
+    ]
+
+
+def available(con, state, actor, cards=()):
+    return bool(designers(con, state, actor, cards))
+
+
 def list_grants(con, owner):
     choices = []
     for row in con.execute(
@@ -84,6 +123,8 @@ def list_grants(con, owner):
             {
                 "id": state["id"],
                 "name": state["name"],
+                "library": state.get("kind", "campaign") == "campaign" and rooms.can(actor, "modules"),
+                "encounter": _host(state, actor),
                 "sources": [_summary(s) for s in _sources(con, state, actor).values()],
             }
         )
@@ -104,7 +145,7 @@ def list_grants(con, owner):
             (owner,),
         )
     ]
-    return {"rooms": choices, "helpers": grants, "readOptions": READS, "actionOptions": ACTIONS}
+    return {"rooms": choices, "helpers": grants, "readOptions": HUMAN_READS, "actionOptions": ACTIONS}
 
 
 def _choices(raw, options):
@@ -136,12 +177,23 @@ def manage(con, owner, data, hid=None, command="create"):
         raw = data["reads"]
         if not isinstance(raw, dict) or not raw.keys() <= sources.keys():
             raise PermissionError("只能选择本人或当前派入的自有 AI")
-        reads = {sid: _choices(scopes, READS) for sid, scopes in raw.items()}
+        reads = {
+            sid: _choices(scopes, HUMAN_READS if sid == actor["id"] else READS)
+            for sid, scopes in raw.items()
+        }
         if any(
             "images" in scopes and not {"ic", "ooc", "dm"}.intersection(scopes) for scopes in reads.values()
         ):
             raise ValueError("读取图片还需选择同一来源的发言或私聊频道")
         actions = _choices(data["actions"], ACTIONS)
+        own = reads.get(actor["id"], [])
+        if "library" in own:
+            campaign_library._authorize(con, state, actor)
+        if ENCOUNTER_ACTIONS.intersection(actions):
+            rooms.allow(
+                _host(state, actor) and ENCOUNTER_READS.issubset(own),
+                "主持需有地图、战斗和角色卡权限，并授权助手读取本人来源的这三项",
+            )
         if not any(reads.values()) and not actions:
             raise ValueError("请至少选择一项权限")
         if hid:
@@ -279,17 +331,45 @@ def _game_view(projected, sid, scopes):
     return view
 
 
+def _encounter_view(source, cards, sid, actions):
+    result = {}
+    if "encounter" in actions:
+        visible = {card["id"] for card in cards}
+        result["requests"] = [
+            {key: item[key] for key in ("id", "host", "owner", "brief", "cards", "scene") if key in item}
+            for item in source.get("requests", [])
+            if item.get("host") == "helper" and item.get("owner") == sid
+            and visible.issuperset(item["cards"])
+        ]
+    active = source.get("active")
+    if "encounterAct" in actions and active:
+        result["active"] = {key: active[key] for key in ("id", "scene", "turn", "current","waiting","effects","zones") if key in active}
+        result["active"]["actors"] = [
+            {key: unit[key] for key in ("token", "actions", "used", "canAct", "localCore") if key in unit}
+            for unit in active["actors"]
+            if unit.get("canAct") and unit["token"] == active["current"]
+        ]
+    return result
+
+
 def read(con, grant, state, actor):
     sources = _sources(con, state, actor)
+    reads = json.loads(grant["reads"])
+    actions = json.loads(grant["actions"])
+    if not _host(state, actor) or not ENCOUNTER_READS.issubset(reads.get(actor["id"], ())):
+        actions = [action for action in actions if action not in ENCOUNTER_ACTIONS]
     views = []
     channels = []
     owner_game = owner_scenes = None
-    for sid, selected in json.loads(grant["reads"]).items():
+    for sid, selected in reads.items():
         if not selected or sid not in sources:
             continue
         seat = sources[sid]
         scopes = set(selected)
-        view = {"source": _summary(seat), "scopes": selected}
+        if "library" in scopes and (seat is not actor or not rooms.can(actor, "modules")
+                                    or state["settings"].get("frozen")):
+            scopes.remove("library")
+        view = {"source": _summary(seat), "scopes": [s for s in selected if s in scopes]}
         views.append(view)
         if "table" in scopes:
             view["settings"] = state["settings"]
@@ -313,6 +393,23 @@ def read(con, grant, state, actor):
             if owner_scenes is None:
                 owner_scenes = scenes.project(state, actor)
             view["scenes"] = owner_scenes if seat is actor else _shared_scenes(state, seat, owner_scenes)
+        if seat is actor and ENCOUNTER_ACTIONS.intersection(actions):
+            import encounters
+
+            view["ruleset"] = rooms.room_ruleset(state)
+            source = encounters.project(state, actor, owner_scenes)
+            plans = state.get("game", {}).get("encounters", {})
+            if "active" in source:
+                allowed_cards = {c["id"] for c in view["game"]["cards"]}
+                bindings = plans["active"]["bindings"]
+                source["active"]["actors"] = [
+                    unit for unit in source["active"]["actors"]
+                    if bindings[unit["token"]]["card"] in allowed_cards
+                ]
+            assigned = plans.get("requests", {})
+            source["requests"] = [r for r in source.get("requests", [])
+                                  if assigned.get(r["id"], {}).get("_helper") == grant["id"]]
+            view["game"]["encounters"] = _encounter_view(source, view["game"]["cards"], sid, actions)
         if "modules" in scopes and all(rooms.can(s, "modules") for s in (actor, seat)):
             view["modules"] = list(state["modules"].values())
         if "drafts" in scopes and seat is actor:
@@ -341,7 +438,7 @@ def read(con, grant, state, actor):
     return {
         "name": grant["name"],
         "room": state["id"],
-        "actions": json.loads(grant["actions"]),
+        "actions": actions,
         "views": views,
     }
 
@@ -378,7 +475,44 @@ def act(app, con, grant, state, actor, body):
     op, data = body["op"], body["data"]
     if not isinstance(data, dict):
         raise ValueError("操作参数须为对象")
-    if op == "chat.send":
+    scopes = set(json.loads(grant["reads"]).get(actor["id"], []))
+    if op == "library.query":
+        rooms.allow("library" in scopes and not state["settings"].get("frozen"))
+        campaign_library._authorize(con, state, actor)
+        return campaign_library.query(con, state, data)
+    if op in ("game.encounter_prepare", "game.encounter_act"):
+        prepare = op == "game.encounter_prepare"
+        rooms.allow(
+            ("encounter" if prepare else "encounterAct") in actions
+            and _host(state, actor)
+            and ENCOUNTER_READS.issubset(scopes)
+        )
+        if prepare:
+            rooms.allow(
+                data.keys() <= {"version", "name", "request", "map", "scene", "units", "notes"}
+                and isinstance(data.get("request"), str) and data["request"].strip()
+            )
+            # The game checks the live request and the selected card set on first submission.
+            rid = data["request"].strip()
+            current = state.get("game", {}).get("encounters", {}).get("requests", {}).get(rid)
+            if current:
+                rooms.allow(current.get("_helper") == grant["id"])
+            if "ownCard" not in scopes and isinstance(data.get("units"), list):
+                for unit in data["units"]:
+                    if isinstance(unit, dict) and isinstance(unit.get("card"), str):
+                        card = state.get("game", {}).get("cards", {}).get(unit["card"].strip(), {})
+                        rooms.allow(card.get("seat") != actor["id"])
+        else:
+            rooms.allow(
+                set(data) - {"target", "to"} == {"id", "scene", "actor", "action", "turn"}
+                and bool({"to", "target"} & set(data)) and isinstance(data["actor"], str)
+            )
+            if "ownCard" not in scopes:
+                game_state = state.get("game", {})
+                bindings = game_state.get("encounters", {}).get("active", {}).get("bindings", {})
+                ref = bindings.get(data["actor"].strip(), {})
+                rooms.allow(game_state.get("cards", {}).get(ref.get("card"), {}).get("seat") != actor["id"])
+    elif op == "chat.send":
         rooms.allow(data.keys() <= {"channel", "text", "mentions"})
         ch = data.get("channel")
         rooms.allow(isinstance(ch, str) and re.fullmatch(r"ic|ooc|dm/[0-9a-f]{24}", ch))
@@ -424,4 +558,6 @@ def act(app, con, grant, state, actor, body):
     # Isolate retries from both human clients and other grants.
     key = "helper-" + digest(encode([grant["id"], cid]))
     result = app.action(con, state, actor, {"op": op, "data": data, "id": key})
+    if op in ("game.encounter_prepare", "game.encounter_act"):
+        return {k: result[k] for k in ("id", "revision", "status", "accepted") if k in result}
     return result if op == "game.roll" else {"accepted": True}

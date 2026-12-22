@@ -8,7 +8,7 @@
   "properties": {
     "version": {"const": 1},
     "name": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "\\S"},
-    "theme": {"enum": ["harbor", "wild", "keep"], "default": "harbor"},
+    "theme": {"oneOf": [{"enum": ["harbor", "keep", "wild", "hall", "street"]}, {"$ref": "#/$defs/roomAsset"}], "default": "harbor"},
     "activate": {"type": "boolean", "description": "省略时仅在没有当前场景的情况下激活。"},
     "visibility": {"$ref": "#/$defs/visibility"},
     "fog": {"type": "boolean", "default": true},
@@ -26,6 +26,7 @@
         "type": "object", "required": ["kind", "name"], "additionalProperties": false,
         "properties": {
           "kind": {"enum": ["floor", "wall", "cover", "difficult", "hazard", "void"]},
+          "art": {"oneOf": [{"enum": ["desk", "chairs", "electric", "rubble"]}, {"$ref": "#/$defs/roomAsset"}]},
           "name": {"type": "string", "minLength": 1, "maxLength": 32, "pattern": "\\S"}
         }
       }
@@ -33,6 +34,7 @@
     "tokens": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/token"}}
   },
   "$defs": {
+    "roomAsset": {"type": "string", "pattern": "^room:[0-9a-f]{24}$", "description": "须为当前战役的同类素材"},
     "visibility": {
       "oneOf": [
         {"const": "all"},
@@ -52,7 +54,7 @@
         "initiative": {"type": ["string", "null"]},
         "seat": {"type": ["string", "null"]},
         "size": {"type": "integer", "minimum": 1, "maximum": 4, "default": 1},
-        "art": {"enum": ["pin", "warden", "knight", "detective", "beast", "archer", "mage", "cleric"], "default": "pin"},
+        "art": {"oneOf": [{"enum": ["pin", "warden", "knight", "detective", "beast", "archer", "mage", "cleric", "civilian", "nurse", "officer", "cultist"]}, {"$ref": "#/$defs/roomAsset"}], "default": "pin"},
         "side": {"enum": ["party", "hostile", "neutral"], "default": "neutral"},
         "visibility": {"$ref": "#/$defs/visibility"},
         "hp": {"type": "number", "minimum": -100000, "maximum": 100000, "default": 0},

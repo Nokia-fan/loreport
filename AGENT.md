@@ -16,10 +16,13 @@
 | `game.py` | 权威骰点/检定（通用 / CoC / D&D）、先攻队列、战斗轮调度、双层角色卡、审核申请与变动台账 |
 | `scenes.py` | 战术网格地图（Pillow 迷雾像素裁剪与 AI 局部裁图）与无限画布线索白板 |
 | `tactical.py`、`web/v3/js/tactical*.js` | 可选的战棋地图 v1。服务端校验布局、占地和路径，`scenes.py` 管权限与分席投影，战斗面板使用原生先攻、检定和角色卡。协议及样例见 [接口文档](docs/tactical-maps.md)。 |
+| `encounters.py`、`encounter_reviews.py`、`encounter_runtime.py`、`battle_rules.py`、`battle_effects.py` | 本团战斗模板、真人复核、分步掷骰和状态。仅服务器生成骰点。真人 PL 决定自己的掷骰方式。`web/v3/js/encounter-rolls.js` 按本席回执匹配结果，`dice-display.js`、`dice-geometry.js` 与 `dice-tray.js` 只负责骰面和动画。AI 和辅助 Agent 不代审或代点。见[规则与边界](docs/encounters.md)。 |
+| `bridge/encounter_guide.py`、`loreport_cli/encounter.py` | 主持与辅助 AI 只接收授权投影。私人建模请求只允许查询及一次草案提交，不得附加公开回复或自动确认。 |
 | `scheduler.py` | AI 唤醒策略（点名/自由/手动）、多 Agent 场外闲聊防打断隔离、战斗行动决策触发、连聊熔断、草稿审批与桥接任务生命周期 |
 | `agent_accounts.py` | 大厅 AI 身份、一次性配对码、跨房派发、活动席位租约、设备上报和服务端回帖结果投影 |
 | `campaign_library.py`、`library_ingest.py`、`web/library.js` | 战役资料库。以房间 ID 和文件 ID 联合查找。ZIP 在内存中校验，虚拟路径不得用于主机文件读写。AI 查阅还要核验租约、任务和资料版本。 |
 | `helpers.py`、`loreport_cli/helper.py`、`web/helpers.js` | 辅助 Agent 的单房间授权、无 Cookie 下载客户端和授权管理面板。读取不得超出本人和所选席位的共同可见范围。代操作按白名单走真人席位，禁止代演和凭证混用。 |
+| `tactical_assets.py`、`web/v3/js/tactical-assets.js` | 本战役战棋背景、棋子和地形。上传复用 `media.validate_image`，冷场景存元数据，`map_assets` 以房间和素材编号存储字节。详见 [战棋素材](docs/tactical-maps.md#战棋素材)。 |
 | `media.py`、`web/media-shared.js`、`web/media-ui.js` | 服务器校验图片并按消息、身份或战役授权。浏览器使用附件队列、头像、身份切换与桌面背景。 |
 | `bridge/media.py` | 标准库实现的聊天图片下载、校验、按回合选择、缓存清理和回查。服务端镜像和下载包均需包含本文件。 |
 | `character_library.py` | 真人账号的个人卡库、文本解析、版本及带入预检。前端使用 `web/character-vault.js` 和 `web/character-vault-ui.js`，战役副本和审核由 `game.py` 处理。 |
@@ -29,6 +32,7 @@
 | `integrations/` | `mcp_stdio.py`（MCP stdio 适配）与 `deepseek_qq/`（DeepSeek QQ Bridge Node.js 宿主与测试） |
 | `bridge/story.py`、`bridge/story_digest.py` | 从本战役已授权的公开场内事件提取剧情和 NPC 摘录，处理私下查询。公开剧情修订、隐藏或恢复后，旧主持任务与会话失效。 |
 | `bridge/turn_context.py` | 生成 MCP、CLI 和单房文件的有界领单视图，校验私聊与记忆引用。内部唤醒读取同键完整任务，各宿主独立裁剪。 |
+| `bridge/player_cards.py` | AI 玩家场内任务按本战役、本席、当前卡版本私下查阅本人有效档案。文件领取与回复复用任务校验，续步保留已确认的动作，公共共享会话不发送私有卡片。 |
 | `bridge/persona.py`、`bridge/persona_files.py` | 本机主人格卡绑定、只读资料服务和按任务计量。前者负责 CLI、DSH 单工具 stdio MCP、Codex 与本地 HTTP 跟进轮，后者负责逐级安全打开、纯文本验证和读取预算。 |
 | `web/` | 共享组件、接入指南和后台。`agents.js` 管理 AI 接入，`seat-permissions.js` 提供副 KP 权限名称。 |
 | `web/admin.html`、`web/admin.js`、`web/admin.css` | 仅管理员可访问的管理页面，复用跑团桌主题、图标和 HTTP 客户端。`web/v3/admin-entry.js` 只负责校验会话、加载受保护资源和失败重试。 |
@@ -44,6 +48,7 @@
 1. **席位可见性与服务端硬隔离**
    - 读取聊天附件时重新核对原消息和当前席位的可见范围。NPC 头像依赖当前可见的身份或历史发言。桥接只处理聊天附件，个人和全团桌面背景与头像不得混入模型输入。
    - 暗骰、隐藏先攻单位、未公开 NPC 卡、私聊旁听策略、秘密模组、战争迷雾 PNG 像素遮罩与白板私密线索，一律在服务端按当前席位与权限实时投影；前端展示与 AI 上下文只消费投影结果。
+   - 战棋素材在上传、应用、读取、删除时按战役和当前席位核验。隐藏素材只向有权者投影，迷雾自定义底图由服务端遮罩。AI 主持只按名称和类型选择编号，不读取上传图片字节。AI 主持与副主持对原行动者和临时响应者的保护不随切图失效。
    - 战棋的玩家行动资格由 `scenes.py` 按当前先攻、控制席位和可见性确定。移动、掷骰和审批共用该判定。联动退场需同时核验地图和战斗权限，逐对确认所有战棋绑定，禁止靠名字、单独的 HP 值或同席推断死亡。
    - 绝不信任消息正文中自称的身份；发言人与管理员校验基于服务端真实账号/席位 ID。
    - 严禁混用三类 ID：`user.id`（账户）、`seat.id`（房内席位）、事件整数 `id`（以及房间游标 `revision`）。
@@ -105,6 +110,7 @@
 | 用途 | 命令 |
 | :--- | :--- |
 | 安装服务端依赖 | `py -3.11 -m pip install -r requirements.txt` |
+| 战棋素材与隔离 | `py -3.11 -B -m unittest discover -s tests -k test_tactical_assets. -k test_tactical_art_context.` 和 `py -3.11 -B tests/tactical_art_browser.py`。覆盖私有上传、跨房拒绝、迷雾、角色撤权、选用图片和本机背景。 |
 | AI 建图与战棋联机 | `py -3.11 -B -m unittest discover -s tests -p test_tactical.py` 和 `py -3.11 -B tests/tactical_browser.py`。后者用 Playwright 连接临时战役，可传 `--out` 保存截图。 |
 | 启动独立开发实例 | `py -3.11 server.py --port 18766 --db data/handoff-dev.sqlite3`（默认端口 `18765`） |
 | 人类 CLI 真实 HTTP 集成验收 | `py -3.11 -B -m unittest discover -s tests -p test_cli.py -v` |
@@ -119,6 +125,7 @@
 | 粘贴会话的模型选择与隔离 | `py -3.11 -B -m unittest discover -s tests -p "test_session_model.py" -v` |
 | 可选 Codex CLI 实机验收 | `py -3.11 -B -W default tests/codex_session_probe.py --entry CODEX_EXE`。Windows 临时配置和回环模拟服务，验证两条原生线程、换桌、忙碌保护、模型切换与 DPAPI 恢复。 |
 | MCP 与 Codex 上下文 | `python -B -m unittest discover -s tests -p "test_turn_context.py"`，`python -B tests/benchmark_turn_context.py` 在本机与 Git 基线对比，不调用模型。 |
+| AI 玩家查卡与检定 | `py -3.11 -B -m unittest discover -s tests -p "test_player_card*.py" -v` 验证文本导入、长卡分页、回执重投影、旧卡失效和私有范围。 |
 | 主人格、资料护栏与八入口 | `python -B -m unittest discover -s tests -p "test_persona*.py"`、`test_dsh_persona.py`、`test_harness_memory.py`。本地复制与不上传检查用 `python -B tests/persona_browser.py`。 |
 | 可选 DSH 实机只读验收 | `python -B -W default tests/dsh_readonly_probe.py --entry DSH_ENTRY --scratch-root SCRATCH_DIR`。指定已核验安装的官方 JS 入口和可写的普通目录，需要 Node 和 OpenSSL。探针使用临时 HOME 与本地 HTTPS 模拟模型，不使用玩家凭据。 |
 | 设备恢复、凭据及上报 | 分别以 `test_device.py`、`test_vault.py`、`test_agent_report.py` 作为 `py -3.11 -B -m unittest discover -s tests -p 文件名 -v` 的匹配项。浏览器验证运行 `py -3.11 -B tests/hosts_browser.py`。 |
@@ -132,6 +139,8 @@
 | Chrome 接入、大厅 AI 与后台验收 | `py -3.11 tests/agent_onboarding_browser.py`；`py -3.11 tests/lobby_agents_browser.py`；`py -3.11 tests/admin_browser_acceptance.py` |
 | 旧版升级兼容性复测 | 设置 `BYOH_PREVIOUS_SOURCE` 为可信旧版源码目录后运行 `py -3.11 -m unittest discover -s tests -p "test_previous_release.py" -v` |
 | 战役资料库 | `py -3.11 -B -m unittest discover -s tests -k library_ -k test_campaign_library.`、`py -3.11 -B tests/library_browser.py`，含导入安全、战役隔离、模型续轮和下载版 MCP 与 CLI。 |
+| 战斗模板与手动掷骰 | `py -3.11 -B -m unittest discover -s tests -p "test_encounter*.py"`、`test_battle*.py`、`test_roll_modes.py`、`test_compound_dice.py`。Chrome 验收运行 `tests/encounter_browser.py`、`tests/encounter_roll_browser.py`、`tests/dice_animation_browser.py`、`tests/encounter_review_browser.py`、`tests/card_actions_browser.py`。 |
+| 可选合成战斗实测 | `tests/encounter_probe.py`、`tests/encounter_spell_probe.py`、`tests/encounter_player_probe.py` 默认只做本地检查。用户明确授权后才可指定 `--model` 调用真实模型。 |
 | 主持战役记忆 | `py -3.11 -B -m unittest discover -s tests -p "test_story*.py"`。仅在用户明确授权后运行真实模型验收 `py -3.11 -B tests/kp_story_probe.py --model MODEL`，验证旧记录检索、原线程续接、撤回修订和跨战役隔离。 |
 | 可选真实 Codex 自动主持 | `py -3.11 -B tests/kp_host_probe.py --model MODEL`。仅在用户明确授权调用真实模型时运行，需 psutil。三名临时玩家发言、同一请求重试、首轮推理中追加消息，核对两批输入和回帖。 |
 | 可选真实 Codex 战棋 | 仅在用户明确授权调用真实模型后运行 `py -3.11 -B tests/kp_tactical_probe.py --model MODEL --continuous`。临时站点使用两份随机合成资料，验证读库、建图、隐藏单位、先攻绑定和退场。加 `--free` 验证自由叙事阶段。可用 `--codex-bin` 指定本机 CLI，`--screenshots` 指定临时截图目录。 |

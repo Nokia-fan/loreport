@@ -624,7 +624,7 @@ export function createSheetPanel({
   }
 
   function openSettleModal(card) {
-    const rolls = [...(currentView?.game?.rolls || [])].reverse().filter((r) => Number(r.total) >= 0);
+    const rolls = [...(currentView?.game?.rolls || [])].reverse().filter((r) => !r.autoSettled && Number(r.total) >= 0);
     if (!rolls.length) {
       toast("暂无可用于结算的非负骰点", "warn");
       return;

@@ -252,7 +252,8 @@ def _library_current(directory, source):
     ]
     has_story = "_story" in source.get("context", {}) or bool(story_results)
     needs_history = "historyVersion" in snapshot and job.get("channel") == "ic"
-    if "library" not in snapshot and not needs_history:
+    needs_sheet = "playerCardVersion" in snapshot and job.get("channel") == "ic"
+    if "library" not in snapshot and not needs_history and not needs_sheet:
         return not results and not has_story
     try:
         from bridge import story, wake_transports
@@ -270,11 +271,12 @@ def _library_current(directory, source):
         # Only the local bridge supplies the site and proof, never the tool caller.
         manifest = client.load_json(directory / "active.json", {}, limit=65536)
         validation = manifest["libraryValidation"]
+        version = snapshot.get("playerCardVersion") if needs_sheet else snapshot.get("historyVersion")
         fields = {
             "room": snapshot["id"],
             "seat": snapshot["me"]["id"],
             "job": job["id"],
-            "version": library["version"] if library else snapshot["historyVersion"],
+            "version": library["version"] if library else version,
             "accessRevision": snapshot["accessRevision"],
             "proof": validation["proofs"][job["id"]],
         }
@@ -319,7 +321,8 @@ def pending_turns(directory, *, require_live=False, key=None, skip=()):
             continue
         snap = turn["context"].get("snapshot") or {}
         if "library" in snap or (
-            "historyVersion" in snap and turn["job"].get("channel") == "ic"
+            ("historyVersion" in snap or "playerCardVersion" in snap)
+            and turn["job"].get("channel") == "ic"
         ):
             # The worker may have changed assignments during the round trip.
             if turn["key"] not in active(directory, require_live=require_live):

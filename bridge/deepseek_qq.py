@@ -191,6 +191,8 @@ def binding_command(command, argv, package, executable):
 
 def public_material(turn):
     job = turn["job"]
+    if job.get("encounterRequest"):
+        return None
     channel = job.get("channel")
     if channel not in ("ic", "ooc") or turn.get("unattested"):
         return None

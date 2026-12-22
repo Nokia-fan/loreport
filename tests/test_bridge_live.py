@@ -2,7 +2,6 @@
 
 import json
 import base64
-import hashlib
 import io
 import tempfile
 import threading
@@ -655,7 +654,18 @@ class LiveBridgeTests(unittest.TestCase):
         self.assertFalse(any(e["text"] == "等待裁定" for e in events))
 
     def test_loopback_model_builds_and_uses_a_tactical_scene(self):
+        from test_auto_host import player
+        from test_media import make_png
+
         prompts = []
+        uploader = player(self.browser, self.room_id)
+        base = "/api/rooms/" + self.room_id + "/tactical-assets?kind="
+        pictures = {}
+        for kind, label in (("background", "码头"), ("token", "守卫"), ("terrain", "木栅")):
+            response = uploader.api(base + kind, {
+                "data": base64.b64encode(make_png()).decode("ascii"), "filename": label,
+            })
+            pictures[kind] = response["id"]
 
         class Mapper(BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -667,13 +677,15 @@ class LiveBridgeTests(unittest.TestCase):
                 prompts.append(prompt)
                 view = prompt["context"]["snapshot"]
                 if len(prompts) == 1:
+                    art = {a["kind"]: a["id"] for a in view["tacticalAssets"]}
                     reply = {"text": "布置栈道", "continue": True, "intents": [
                         {"op": "scene.tactical", "data": {
                             "version": 1, "name": "栈道", "rows": ["..P...", "......", "......"],
-                            "legend": {"P": {"kind": "cover", "name": "木栅"}},
+                            "theme": art["background"],
+                            "legend": {"P": {"kind": "cover", "name": "木栅", "art": art["terrain"]}},
                             "tokens": [{"initiative": view["game"]["initiative"][0]["id"],
                                         "at": "A1", "art": "archer"},
-                                       {"name": "守卫", "at": "E1", "size": 2}],
+                                       {"name": "守卫", "at": "E1", "size": 2, "art": art["token"]}],
                             "fog": False, "activate": True,
                         }},
                     ]}
@@ -709,9 +721,18 @@ class LiveBridgeTests(unittest.TestCase):
             process_once(self.server, self.memory, adapter, self.owner["id"], self.policy)
         self.assertEqual(len(prompts), 2)
         self.assertIn("scene.tactical", prompts[0]["context"]["tacticalGuide"])
+        for prompt in prompts:
+            assets = prompt["context"]["snapshot"]["tacticalAssets"]
+            self.assertEqual({item["kind"]: item["id"] for item in assets}, pictures)
+            self.assertTrue(all(set(a) == {"name", "id", "kind"} for a in assets))
+            self.assertNotIn("/tactical-assets/", str(prompt))
         self.assertEqual(prompts[1]["context"]["snapshot"]["scene"]["tactical"]["rows"][0], "..P...")
+        self.assertEqual(prompts[1]["context"]["snapshot"]["scene"]["tactical"]["legend"]["P"]["art"],
+                         pictures["terrain"])
         view = self.server.state()["view"]
         scene, = view["scenes"]["items"]
+        self.assertEqual(scene["tactical"]["theme"], pictures["background"])
+        self.assertEqual(scene["tokens"][1]["art"], pictures["token"])
         self.assertEqual(scene["tactical"]["rows"][0], "......")
         self.assertEqual(scene["tokens"][0]["at"], "C1")
         roll, = view["game"]["rolls"]
@@ -1149,7 +1170,12 @@ class LiveBridgeTests(unittest.TestCase):
         job = self.wake()
         adapter = FileAdapter(self.root / "exchange-continuation")
         process_once(self.server, self.memory, adapter, self.owner["id"], self.policy)
-        key = hashlib.sha256(job["id"].encode()).hexdigest()
+        # A player turn now binds the server-approved card revision. File
+        # writers must use the advertised key rather than reconstructing it.
+        turn = mcp_stdio.tool(adapter.root, "next_turn", {})
+        self.assertEqual(turn["job"]["id"], job["id"])
+        key = turn["key"]
+        self.assertNotEqual(key, client.turn_key(job))
         atomic_json(
             adapter.root / (key + ".response.json"),
             {
@@ -1165,7 +1191,7 @@ class LiveBridgeTests(unittest.TestCase):
         self.assertFalse((adapter.root / (key + ".request.json")).exists())
         self.assertEqual(
             json.loads((adapter.root / "active.json").read_text())["active"],
-            [hashlib.sha256((job["id"] + ":step:1").encode()).hexdigest()],
+            [adapter.exchange_key(dict(job, step=1))],
         )
         self.assertFalse(
             any(

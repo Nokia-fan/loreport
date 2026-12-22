@@ -1,3 +1,4 @@
+import { createActionEditor, decodeActions } from "./v3/js/action-editor.js";
 /**
  * Loreport Shared Personal Character Vault — UI Components (Lobby Manager & Room Import)
  *
@@ -1031,14 +1032,44 @@ export function mountPersonalCards(
       },
       "拆解并导入整段文本",
     );
+    function keepCardText() {
+      if (operation || !validateEditorInputs()) return;
+      const text = textInput.value;
+      if (!text.trim()) return showEditorError("请先粘贴角色卡文本");
+      if (text.length > VAULT_LIMITS.MAX_ARCHIVE_VAL_LEN) {
+        return showEditorError(`单个档案栏目最多 ${VAULT_LIMITS.MAX_ARCHIVE_VAL_LEN} 字，请分段存入。原文仍在输入框中。`);
+      }
+      const title = "角色卡原文";
+      let key = title;
+      let index = 1;
+      while (key in state.archive && state.archive[key] !== text) key = title + " " + ++index;
+      if (!(key in state.archive) && Object.keys(state.archive).length >= VAULT_LIMITS.MAX_ARCHIVE_ITEMS) {
+        return showEditorError("档案栏目已满，请先整理已有栏目。");
+      }
+      clearEditorError();
+      state.archive[key] = text;
+      appliedCardText = text.trim();
+      markDirty();
+      renderArchiveSection();
+      parseNotice.textContent = `已放入「${key}」，保存角色卡后可随卡带入战役。`;
+      parseNotice.hidden = false;
+    }
+
     const textDetails = dom(
       "details",
       { class: "vault-collapsible", "data-testid": "vault-text-details" },
-      dom("summary", null, "整段角色卡文本拆解导入"),
+      dom("summary", null, "粘贴角色卡原文或拆解导入"),
       dom(
         "div",
         { class: "vault-collapsible-body" },
         textInput,
+        dom("div", { class: "vault-inline-row" },
+          dom("button", {
+            type: "button", class: "vault-btn vault-btn-soft vault-btn-sm",
+            "data-testid": "vault-keep-text", onClick: keepCardText,
+          }, "原文存入档案"),
+          dom("span", { class: "vault-hint" }, "保留原格式，带入后可供主持人和获授权的模型查阅。"),
+        ),
         dom(
           "div",
           { class: "vault-inline-row" },
@@ -1087,6 +1118,13 @@ export function mountPersonalCards(
 
         state.core = nextCore;
         if (mode === "text") {
+          if ("战棋动作" in state.archive || actionsDirty) {
+            if (nextArchive["战棋动作"] != null && nextArchive["战棋动作"] !== state.archive["战棋动作"]) {
+              showEditorError("解析结果也包含战棋动作。已保留现有动作，请对照导入文本核对。");
+            }
+            if ("战棋动作" in state.archive) nextArchive["战棋动作"] = state.archive["战棋动作"];
+            else delete nextArchive["战棋动作"];
+          } else resetActions(nextArchive);
           state.archive = nextArchive;
           if (saveRawCheck.checked) {
             state.rawText = sourceText.slice(0, VAULT_LIMITS.MAX_RAW_TEXT_LEN);
@@ -1361,6 +1399,37 @@ export function mountPersonalCards(
     );
 
     // ---- 5. Archive Sections ----
+    // Keep incomplete rows across archive rerenders. Only malformed data uses the raw editor.
+    const actionSummary = dom("summary");
+    const actionDetails = dom("details", { class: "vault-collapsible", "data-testid": "vault-actions" }, actionSummary);
+    let actionEditor, actionsDirty = false;
+    function resetActions(archive) {
+      actionsDirty = false;
+      actionEditor = null;
+      actionDetails.replaceChildren(actionSummary);
+      try {
+        const actions = decodeActions(archive);
+        actionSummary.textContent = "手动补充战棋动作（可选）" + (actions.length ? ` · ${actions.length} 项` : "");
+        actionEditor = createActionEditor({
+          actions,
+          get core() { return state.core; },
+          get ruleset() { return state.ruleset; },
+          onChange() {
+            actionsDirty = true;
+            actionSummary.textContent = "手动补充战棋动作（有修改）";
+            markDirty();
+          },
+        });
+        actionDetails.append(
+          dom("p", { class: "vault-hint" }, "将自由文本放在档案分段中，带入后可交模型整理。没有模型或需要修正时再填动作。动作名可能公开。"),
+          actionEditor.el,
+        );
+      } catch (error) {
+        actionSummary.textContent = "战棋动作无法读取 · 已保留栏目原文";
+        actionDetails.append(dom("p", { class: "vault-hint" }, error.message + "。请在档案分段中修复，保存后重新打开。"));
+      }
+    }
+
     const archiveCountBadge = dom("span", { class: "vault-char-count" });
     const suggestedChipsHost = dom("div", { class: "vault-chip-row" });
     const archiveListHost = dom("div", { class: "vault-archive-list", "data-testid": "vault-archive-list" });
@@ -1427,6 +1496,7 @@ export function mountPersonalCards(
         return;
       }
       for (const [secKey, secVal] of entries) {
+        if (secKey === "战棋动作" && actionEditor) continue;
         let currentKey = secKey;
         const lenCounter = dom("span", { class: "vault-char-count" }, `${String(secVal).length} / ${VAULT_LIMITS.MAX_ARCHIVE_VAL_LEN}`);
         const keyInput = dom("input", {
@@ -1439,6 +1509,8 @@ export function mountPersonalCards(
             const nextKey = keyInput.value.trim();
             const error = !nextKey
               ? "档案栏目名不能为空"
+              : nextKey !== currentKey && nextKey === "战棋动作"
+                ? "请使用下方的战棋动作编辑器"
               : nextKey !== currentKey && nextKey in state.archive
                 ? `已存在同名栏目「${nextKey}」`
                 : "";
@@ -1458,6 +1530,7 @@ export function mountPersonalCards(
               rebuilt[k === currentKey ? nextKey : k] = v;
             }
             state.archive = rebuilt;
+            if (currentKey === "战棋动作") resetActions(state.archive);
             currentKey = nextKey;
             itemCard.dataset.archiveKey = nextKey;
             markDirty();
@@ -1485,6 +1558,7 @@ export function mountPersonalCards(
               if (!validateEditorInputs(archiveListHost, keyInput)) return;
               if (!keyInput.validity.valid) clearEditorError();
               delete state.archive[currentKey];
+              if (currentKey === "战棋动作") resetActions(state.archive);
               markDirty();
               renderArchiveSection();
             },
@@ -1547,6 +1621,7 @@ export function mountPersonalCards(
     }
 
     function syncAllEditorControls() {
+      resetActions(state.archive);
       nameInput.value = state.name;
       rulesetSelect.value = state.ruleset;
       ruleInput.value = state.rule;
@@ -1591,6 +1666,18 @@ export function mountPersonalCards(
     async function submitCard(targetStatus) {
       if (operation || !validateEditorInputs()) return;
       clearEditorError();
+      const archive = { ...state.archive };
+      if (actionsDirty) {
+        try {
+          const actions = actionEditor.read();
+          if (actions.length) archive["战棋动作"] = JSON.stringify(actions);
+          else delete archive["战棋动作"];
+        } catch (error) {
+          actionDetails.open = true;
+          showEditorError(error.message);
+          return;
+        }
+      }
       const payload = {
         name: state.name.trim(),
         ruleset: state.ruleset,
@@ -1598,7 +1685,7 @@ export function mountPersonalCards(
         status: targetStatus,
         appearance: state.appearance,
         core: state.core,
-        archive: state.archive,
+        archive,
         resourceKeys: state.resourceKeys,
         rawText: state.rawText,
       };
@@ -1711,7 +1798,7 @@ export function mountPersonalCards(
         suggestedChipsHost,
         archiveListHost,
       ),
-      dom("section", { class: "vault-editor-section" }, rawTextDetails),
+      dom("section", { class: "vault-editor-section" }, rawTextDetails, actionDetails),
     );
 
     dialog.append(

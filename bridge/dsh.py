@@ -1172,13 +1172,15 @@ def bind_session(config, directory, turn, *, card=None):
     ]
     if history := _history_version(turn):
         identity.append(history)
+    if job.get("encounterRequest"):
+        identity.append(job["encounterRequest"])
     if library_version := _library_version(turn):
         identity.append(library_version)
     revision = turn["context"].get("_card_revision")
     if revision is not None or card is not None:
         identity.append(client.archive_hash([revision, card]))
     scope_id = client.archive_hash(identity)
-    explicit = config["session"] if not private else None
+    explicit = config["session"] if not private and not job.get("encounterRequest") else None
     binding = directory / "dsh" / scope_id
     root = binding / "sessions"
     return binding, root, scope_id, explicit
@@ -1255,7 +1257,11 @@ def _instructions(prompt, *, retry_hint=None, has_images=False, has_image_tool=F
     )
     hint = (
         transport.host_instructions(prompt)
+        + ("Follow context.encounterGuide. Private preparation may only query or submit its draft.\n"
+           if prompt["context"].get("encounterGuide") else "")
         + story_hint
+        + ("Follow context.playerGuide for abilities, checks and private lookups.\n"
+           if "playerGuide" in prompt["context"] else "")
         + transport.library_instructions(prompt)
         + transport.review_instructions(prompt)
     )

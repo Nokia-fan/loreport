@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "name": "旧城 · 雨夜街口",
+  "theme": "street",
+  "activate": true,
+  "fog": false,
+  "scale": 1,
+  "unit": "米",
+  "legend": {
+    "R": {"kind": "difficult", "name": "碎瓦砾", "art": "rubble"},
+    "E": {"kind": "hazard", "name": "断开的电缆", "art": "electric"}
+  },
+  "rows": [
+    "##.....##",
+    "#R......#",
+    "...+...E.",
+    ".....E...",
+    "....+....",
+    "#......R#",
+    "#.......#",
+    "##.....##"
+  ],
+  "tokens": [
+    {"name": "巡警", "at": "D7", "side": "party", "art": "officer"},
+    {"name": "市民", "at": "C4", "side": "neutral", "art": "civilian"},
+    {"name": "教徒", "at": "G2", "side": "hostile", "art": "cultist"}
+  ]
+}

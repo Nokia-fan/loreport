@@ -88,6 +88,8 @@
 .tac-archer, .tac-knight { background-position: center; }
 .tac-cleric, .tac-beast { background-position: right; }
 .tac-warden { background-image: url("../media/tactical/warden.webp"); background-size: 100% 100%; aspect-ratio: 2 / 3; }
+.tac-art.tac-cutout { background-position: center bottom; background-size: contain; }
+.tac-art.tac-uploaded { background-position: center; }
 .tac-art.tac-pin {
   position: relative;
   overflow: hidden;
@@ -139,8 +141,14 @@
   background-size: 110% 106%;
   mask-image: radial-gradient(ellipse 71% 72% at center, black 55%, transparent);
 }
-.tac-field[data-theme="wild"] { --world: url("../media/tactical/wild.webp"); }
-.tac-field[data-theme="keep"] { --world: url("../media/tactical/keep.webp"); }
+.tac-field[data-theme="masked"]::before { background: #0d171e; }
+.tac-field:is([data-theme="masked"], [data-theme="uploaded"]) .tac-plane::before {
+  inset: 0;
+  mask-image: none;
+  background-size: cover;
+  background-position: center;
+}
+.tac-field[data-theme="masked"] .tac-plane::before { background-size: 100% 100%; }
 .tac-zoom, .tac-readout {
   position: absolute;
   z-index: 4;
@@ -199,6 +207,17 @@
 .tac-prop[data-kind="cover"] { width: 85px; height: 86px; background-size: 285% 244.44%; background-position: 88.45% 10.25%; }
 .tac-prop[data-kind="hazard"] { width: 96px; height: 64px; transform: translate(-50%,-60%); background-size: 234% 346.4%; background-position: 6.55% 83.18%; }
 .tac-prop[data-kind="difficult"] { width: 115px; height: 62px; transform: translate(-50%,-50%); background-size: 217% 371%; background-position: 94.97% 84.83%; }
+.tac-prop.tac-decor {
+  width: 116px;
+  height: 78px;
+  transform: translate(-50%,-65%);
+  background-size: contain;
+  background-position: center bottom;
+}
+.tac-prop.tac-decor:is([data-kind="hazard"],[data-kind="difficult"]) {
+  transform: translate(-50%,-55%);
+  height: 65px;
+}
 
 
 .tac-plane .tac-unit, .tac-plane .tac-unit:hover:not(:disabled) {
@@ -337,6 +356,8 @@
 }
 .tac-profile .tac-art { height: 200%; position: absolute; top: 4%; right: -5%; }
 .tac-profile .tac-warden { height: 170%; }
+.tac-roster .tac-art.tac-uploaded { margin: 0 4px; height: 100%; width: 40px; }
+.tac-profile .tac-art.tac-uploaded { height: 92%; width: 46%; right: 0; }
 .tac-profile .tac-pin { height: 58%; top: 21%; right: 12%; }
 .tac-profile .tac-art.tac-pin { position: absolute; }
 .tac-bio { display: grid; gap: 5px; z-index: 1; text-shadow: 0 2px 7px #051817, 1px 0 3px #051817; overflow-wrap: anywhere; max-width: 85%; }
@@ -445,4 +466,66 @@
   .tac-panel:has(.tac-compact[open]) .tac-profile { display: none; }
   .tac-modal .tac-confirm { position: sticky; bottom: 0; z-index: 3; box-shadow: 0 -5px 14px #08191f; }
   .tac-modal .tac-confirm:disabled { opacity: 1; color: #9ba8a3; background: #263c3e; border-color: #546864; }
+}
+
+/* Battle art stays in the current campaign. The modal inherits the table theme. */
+.tac-heading { flex-wrap: wrap; gap: 6px; }
+.tac-heading h3 { margin-right: auto; }
+.modal-card.tac-library { width: min(840px, 100%); max-height: min(92dvh, 880px); }
+.tac-library .modal-body { gap: 14px; display: block; }
+.tac-library .modal-body > :not([hidden]) + *:not([hidden]) { margin-top: 12px; }
+.tac-library [hidden] { display: none !important; }
+.tac-library :is(.art-tools, .art-tabs, .art-upload, .art-settings, .art-info) {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+.tac-library .art-tools, .tac-library .art-info { justify-content: space-between; }
+.tac-library .art-tabs { background: var(--bg-surface); border: 1px solid var(--border-default); border-radius: 10px; padding: 3px; gap: 2px; }
+.tac-library .art-tabs button { min-height: 32px; padding: 5px 17px; border-radius: 7px; background: transparent; border: 0; }
+.tac-library .art-tabs [aria-pressed=true] { background: var(--pine); color: var(--paper, #fff); }
+.tac-library .art-info { gap: 3px 10px; }
+.tac-library .art-info span { line-height: 1.55; }
+.tac-library .art-upload { padding: 10px; background: var(--bg-surface); border-radius: 9px; }
+.tac-library .art-upload input { flex: 1; min-width: 90px; }
+.tac-library .art-settings:empty { display: none; }
+.tac-library .art-settings label { display: grid; gap: 4px; font-size: 13px; color: var(--ink-secondary); flex: 1 1 110px; min-width: 0; }
+.tac-library .art-settings label:first-child:not(:only-child) { flex: 0 1 70px; }
+.tac-library .art-settings :is(input,select) { width: 100%; min-width: 0; }
+.tac-library .art-gallery section + section { margin-top: 18px; }
+.tac-library .art-gallery h4 { margin: 0 0 8px; font-size: 13px; color: var(--ink-secondary); }
+.tac-library .art-grid { display: grid; gap: 11px; grid-template-columns: repeat(auto-fill,minmax(110px,1fr)); }
+.tac-library .art-grid[data-kind=background] { grid-template-columns: repeat(auto-fill,minmax(200px,1fr)); }
+.tac-library .art-grid[data-kind=terrain] { grid-template-columns: repeat(auto-fill,minmax(157px,1fr)); }
+.tac-library .art-grid button {
+  display: grid; padding: 0; gap: 0; border-radius: 10px; overflow: hidden; min-width: 0; position: relative;
+  grid-template-columns: minmax(0,1fr); background: var(--bg-surface); color: var(--ink-primary);
+  border: 1px solid var(--border-default);
+}
+.tac-library .art-grid button[aria-pressed=true] { outline: 2px solid var(--pine); outline-offset: 1px; }
+.tac-library .art-grid button[aria-pressed=true]::after {
+  content: "✓"; position: absolute; top: 7px; right: 7px; color: #fff; background: #155545; border-radius: 50%;
+  width: 23px; height: 23px; display: grid; place-content: center; font: 700 14px/1 var(--font-sans); border: 1px solid #fff9;
+}
+.tac-library .art-picture {
+  display: grid; place-items: center; overflow: hidden; width: 100%; aspect-ratio: 1 / 1.25;
+  background: radial-gradient(ellipse at 45% 88%, #637263, #253b38 78%); --accent: #ffe6ab;
+}
+.tac-library [data-kind=background] .art-picture { aspect-ratio: 1.8; }
+.tac-library [data-kind=terrain] .art-picture { aspect-ratio: 1.5; }
+.tac-library .art-picture img { object-fit: cover; height: 100%; width: 100%; min-height: 0; }
+.tac-library [data-kind=terrain] img { object-fit: contain; padding: 7px; }
+.tac-library .art-picture .tac-art { height: 93%; filter: drop-shadow(0 3px 4px #00100c85); }
+.tac-library .art-picture .tac-uploaded { width: 94%; min-height: 0; aspect-ratio: auto; }
+.tac-library .art-picture .tac-pin { height: 48%; }
+.tac-library .art-caption { font: 600 14px/1.2 var(--font-sans); padding: 10px 6px; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.tac-library .art-summary { flex: 1; min-width: 0; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; font-size: 14px; }
+.tac-library .art-delete { color: var(--status-danger); }
+@media (max-width: 600px) {
+  .tac-library .art-tabs button { padding-inline: 10px; }
+  .tac-library .art-grid { grid-template-columns: repeat(3,minmax(0,1fr)); gap: 9px; }
+  .tac-library .art-grid:is([data-kind=background], [data-kind=terrain]) { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .tac-library .art-settings label { flex-basis: 90px; }
+  .tac-library .art-settings label:first-child:not(:only-child) { flex-basis: 55px; }
+  .tac-library .modal-footer { flex-wrap: wrap; gap: 5px; }
+  .tac-library .modal-footer button { padding-inline: 8px; font-size: 13px; }
+  .tac-library .art-summary { display: none; }
 }

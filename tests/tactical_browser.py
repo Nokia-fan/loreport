@@ -157,6 +157,18 @@ def exercise(browser, base, system, template, out):
     assert sent["system"] == ("generic" if system == "custom" else system)
     if system == "dnd":
         assert sent["advantage"] == "advantage" and sent["modifier"] == 4
+        for text in ("1d8+12","1d20优势+1d8+12"):
+            pl.get_by_label("加值", exact=True).fill(text)
+            if "优势" in text:
+                pl.get_by_label("方式", exact=True).select_option("normal")
+            request, rolled = command(pl,"game.roll")
+            result=view()["game"]["rolls"][-1]
+            d20, extra = result["detail"]
+            assert len(d20["values"])==2 and d20["chosen"]==max(d20["values"])
+            assert extra["dice"]=="1d8" and len(extra["values"])==1 and d20["modifier"]==12
+            assert result["total"]==rolled["total"]==d20["chosen"]+12+extra["values"][0]
+            assert request["expression"]==(text if "优势" in text else "1d20")
+            roll=rolled
     if system == "coc":
         assert sent["bonus"] == -1 and sent["target"] == 60
     assert roll["total"] == view()["game"]["rolls"][-1]["total"]

@@ -67,7 +67,8 @@
 
 - `GET /api/helper/read` 返回 `{name,room,actions,views}`。每项仅含来源摘要 `source`、所选 `scopes` 及对应资料。可选 `table`（设置与席位名单）、`ic/ooc/dm/system`（分频道事件，私聊含可见线程）、`images`（已选频道图片）、`ownCard/cards`（本席或其他可见卡）、`records`（申请与台账）、`rolls/combat`（骰点与宏、战斗状态）、`scenes/modules/drafts/audio`（场景数据、可见模组、本人待审发言、音频状态）。系统记录可能包含骰点或改卡信息。全选也是显式枚举，不自动包含未来新增权限。
 - `GET /api/helper/attachments/{id}` 返回图片字节。必须在同一来源授予图片及消息频道，且原消息仍可见。未绑定、隐藏及越权附件不可读。
-- `POST /api/helper/action` 接收 `{id,op,data}`。只支持 `chat.send`（授权键 `ic/ooc/dm`，参数限 `channel,text,mentions?`，私聊仅限本人参与的现有线程）、`game.roll`（`roll`，显式骰式，可附 `system,modifier,target,bonus,advantage,visibility`，仅公开或 `self_gm`）及 `game.end_turn`（`endTurn`，空对象，仅本人行动或响应）。不接受身份、目标房间、NPC 代演或其他操作字段。复用本人权限检查与幂等回执，返回 `{accepted:true}` 或本次骰点结果。相同授权下重试使用同一操作 ID 和原参数。
+- `POST /api/helper/action` 接收 `{id,op,data}`。基础授权支持 `chat.send`（授权键 `ic/ooc/dm`，参数限 `channel,text,mentions?`，私聊仅限本人参与的现有线程）、`game.roll`（`roll`，显式骰式，可附 `system,modifier,target,bonus,advantage,visibility`，仅公开或 `self_gm`）及 `game.end_turn`（`endTurn`，空对象，仅本人行动或响应）。不接受身份、目标房间、NPC 代演或其他未授权字段。复用本人权限检查与幂等回执，返回 `{accepted:true}` 或本次骰点结果。相同授权下重试使用同一操作 ID 和原参数。
+- 战棋另有 `library` 读取授权和 `encounter`、`encounterAct` 操作授权。限当前真人主持席本人来源。读取资料库还需房内 `modules` 权限。允许 `library.query` 在本团 list、search、read。建模与执行均要求本人具备地图、战斗和角色卡管理权，且给同一个助手读取 `cards,combat,scenes`。本人卡另需 `ownCard`。前者只许用本助手的申请提交 `game.encounter_prepare`，后者可用 `game.encounter_act` 执行当前 NPC 已确认的动作。不能代人审核、改开关或点击待投请求。操作回执只含必要状态，详见[战斗模板](#encounters)。
 
 每次访问按当前账号、房间、成员和席位重新校验。仅列出本人及自己拥有并管理、当前派入该房的大厅 AI。AI 资料取双方当前可见内容的交集，换桌后不再提供原房视图。封存暂停访问，真人离席、账号停用、密码重置、站点角色变化或删除账号会清除相应授权。主动退出网页不会撤销。不会返回邀请码、控制终端、设备密钥或本地文件。
 
@@ -329,6 +330,8 @@ AI 主持只在有效任务的 `GET /api/bridge/state` 收到有界目录和摘�
 
 进行中战役的 AI 主 KP/DM 有场内任务时，`view.historyVersion` 标明当前剧情版本。公开场内或系统事件被修订、隐藏或恢复时版本改变，旧主持任务和未审草稿失效。桥接从授权时间线生成摘要并在本机处理 `story.query`，服务端不接收该意图。无资料库时同样提供 `libraryProofs`，用 `historyVersion` 作为上述校验请求的 `version`。有资料库时沿用资料版本，剧情变更通过更换任务 ID 使旧校验失效。普通新发言不改变剧情版本。
 
+战役中的 AI 玩家有场内任务且持有已生效的非 NPC 卡时，`view.playerCardVersion` 绑定本席的卡片、数值、状态和档案版本。与资料校验共用每个任务的 `libraryProofs` 和 `POST /api/bridge/library-current`，以 `playerCardVersion` 作为 `version`。本席改卡、删卡、撤权或任务失效后，旧文件任务不能再被领取或回帖。无关角色的编辑不会令本席校验失效。查阅意图 `card.query` 只在桥接内从本席授权快照取值，不是 HTTP 写操作。
+
 ### 模组、声音与封存
 
 | `op` | 参数 | 回执、约束 |
@@ -504,13 +507,54 @@ await act("game.card_sync", {
 | `scene.edge` | 省略 `id` 新建，有 `id` 则局部编辑。新建必填 `from,to`，为同板上两个不同且可见的卡片 ID。可选 `text`（≤200，默认空串）、`visibility`（管理员新建默认 `"all"`）。管理员编辑待确认连线即设 `proposed=false`。公开时须显式传 `visibility:"all"`，省略会保留原可见性。 | 场景管理员或 `pl`。玩家创建的连线标记为 `proposed=true`，仅本人和场景管理员可见，玩家只能编辑本人待确认的连线。 |
 | `scene.remove` | 必填 `collection`（`nodes` 或 `edges`）与对象 `id`。删除卡片会移除该卡片所连的全部连线。 | 场景管理员或 `pl`，玩家仅可删除本人可见的 `note` 或待确认连线。 |
 
+<a id="encounters"></a>
+### 战斗模板与分步掷骰
+
+仅在 D&D 和 CoC 战役可用。请求发往同一房间 action 路由，重试保持外层操作 ID 和数据不变。模板管理员为 KP 或同时有 `map,combat,cards` 的副 KP。角色卡、素材、地图、模板、待投请求均在当前房间解析。完整示例见[战斗模板与掷骰](encounters.md)。
+
+| 操作 | data 与结果 |
+| --- | --- |
+| `game.encounter_request` | 真人管理员选择 `{host,brief?,cards,scene?}`。host 为本团在线 AI 管理员席位 ID 或 `helper:授权ID`，仅一个可用助手时也可用 `helper`。cards 为去重的本团卡 ID 数组，最多 32 项，brief 最多 2000 字。无授权真人管理员且由 AI 主持时，非旁观房主也可请求 AI 处理本团玩家卡。返回 `{id,status:"requested"}`。 |
+| `game.encounter_cancel` | 请求者本人用 `{id}` 取消未完成请求。 |
+| `game.encounter_prepare` | 管理员提交 `{version:1,name,map?,scene?,units,notes?,request?}`。map 复用 `scene.tactical` 布局，省略 tokens、visibility 和 activate。也可用 scene 复制本团公开战棋地形。二选一。申请限定接单者、卡片清单与版本。返回 `{id,revision,status:"pending"}`，没有布阵或改卡。草案与已保存模板各最多 12 份，单份至多 128 KiB。 |
+| `game.encounter_confirm` | 仅真人管理员提交 `{id,revision}`，复核规则、卡片版本、地形和站位。在自由模式且没有先攻收集或待裁定时布阵。返回 `{id,status:"confirmed",scene}` 或等待手动先攻的 `{id,status:"waiting",stage:"initiative"}`。 |
+| `game.encounter_review` | 没有授权真人主持且主 KP 是 AI 时，参战真人逐席确认自己的卡，房主单独确认公开地图。`{id,revision,part:"cards"或"map",decision:"accept"或"reject",reason?}`。退回理由最多 400 字，仅供指定 AI 下次同组选卡时参考。状态为 waiting、confirmed 或 rejected。 |
+| `game.encounter_discard` | 真人管理员用 `{id,revision}` 丢弃草案或非活动模板。不会删除原卡或原图。 |
+| `game.encounter_act` | 当前可行动的持卡玩家或控制 NPC 的管理员提交 `{id,scene,turn,actor,action,target?,to?}`。actor、target 是棋子 ID，action 为原始动作数组的零起下标。单体指定 target，附带的 to 要仍在目标占格内。区域只传 to 落点。结果状态 resolved、miss、waiting 或 manual。等待与人工裁定都不表示已经扣款。 |
+| `game.encounter_auto` | 真人 PL 提交 `{enabled:boolean}` 切换本人的全部模板骰。默认为 true，AI 和主持没有此权限。 |
+| `game.encounter_roll` | 仅被请求的真人 PL 提交 `{id}`。id 是本人一次性待投 ID。不接受 `rollId`、公式、数值、目标或角色。完成后可能产生新的待投项，按最新投影展示。 |
+| `game.encounter_abort` | 管理员提交 `{id,turn}` 取消当前等待，保留已发生的骰点，不替玩家结束回合。 |
+| `game.encounter_rule` | 管理员在自行处理复杂动作后提交 `{id,request,decision:"resolved"或"cancel"}`，只关闭待裁定项。取消同回合未结算动作可返还动作栏。 |
+| `game.encounter_remove_effect` | 管理员用 `{id,effect}` 移除状态或整片区域及其关联束缚。 |
+
+单位共 1 至 32 个。用 `{card,at,side?,art?,size?,hidden?,score?,initiativeRoll?,supplement?,actions?}` 绑定卡，临时 NPC 用 name、core 替代 card、supplement。不能重复绑定，不能把玩家卡设为隐藏。每张存量卡最多补录 40 个缺失整数项。score 表示已知先攻总值，未知时留空。D&D 可给 `initiativeRoll:{advantage?,adjustment?}`。首个 d20 的加值取自卡，adjustment 只包含额外项。CoC 直接按敏捷排序。若没有依据，草案可保存但不能批准。
+
+动作最多 80 项，省略 actions 时可沿用卡片 `archive["战棋动作"]` 的 JSON 数组，显式空数组表示未预设动作。必填 name、kind、check。kind 可选 damage、heal、check、buff、debuff、cover、control、zone。check 可选 dnd、coc、save、none、manual。可选项包括 `origin,slot,range,attribute,adjustment,advantage,bonus,dc,dcKey,onSave,formula,area,effect,resource,cost,manual,notes`。精确字段和限制见 [battle_rules.py](../battle_rules.py)。已自动结算的记录带 `autoSettled:true`，禁止再用 game.settle 落账。可见骰点明细仍走 game.rolls。
+
+`view.game.encounters` 按席位裁剪。请求者与指定 AI 可读相应 requests。真人管理员可读 drafts、templates 和可用 hosts。真人兜底只读分配给自己的 reviews、复核进度和阻塞原因，房主的 map 仅含公开棋子和可见地形。普通玩家只看到己方有权操作的 actors、已揭示的效果和区域，不会得到对手动作表。真人 PL 另有 `autoRoll` 与仅本人的 `rollRequests`。starting 含待投先攻的 id、turn 与 waiting。active 含 id、scene、turn、current、actors、effects、zones 与 waiting，管理员另有 pending。actors 含 token、actions、used、canAct 及可选 localCore。localCore 只补足无真人持卡人复核的临时战斗数值。任何席位均拿不到内部骰点队列和其他玩家的点击凭证。权限变化后旧操作 ID 只能重放仍获授权的结果。
+
+`rollRequests[]` 的 `id` 用于点击。可选的 `rollId` 是服务端预留的骰点记录编号，只有获准点击时才会生成点数。浏览器在当前房间的 `view.game.rolls` 中按 `id === rollId`、`seat === view.me.id` 和 `autoSettled === true` 匹配本次结果，使用 `detail` 绘制骰面、`total` 显示总计。旧版待投项缺少 `rollId` 时仍可按原流程提交，跳过动画结果展示。客户端不得用最近一条骰点推断本次结果。
+
 ### 可选战棋扩展
 
-- `scene.tactical` 只使用内置资源，拒绝外链。首个场景默认激活，也可显式指定 `activate`。`scene.settings` 可传 `tiles:{"C3":"."}` 更新地形，网格类型、格长和程序底图固定。`scene.token` 支持 `at,size,side,art`，管理员可调整位置和先攻绑定。
+- `scene.tactical` 可以使用内置素材或本团同类别的上传编号，拒绝外链。首个场景默认激活，也可显式指定 `activate`。`scene.settings` 可传 `tiles:{"C3":"."}` 更新地形。也可使用 `{scene,theme}` 换战棋背景，或 `{scene,terrain:{at,name,kind,art}}` 给单格设定图例。不能同时传 `terrain` 和 `tiles`。网格类型与格长保持固定。`scene.token` 支持 `at,size,side,art`，管理员可调整位置和先攻绑定。
 - `game.roll` 可选 `data.tactical:{scene,actor,mode,to,target?,radius?}`。单体使用 `target` 棋子 ID，范围使用 `radius`。仅当前场景的合法行动者或战斗主持可附带演出。地图 `effects[]` 最多 8 条，含 `roll,actor,from,to,mode,target?,radius?`。只消费可见棋子、位置和已获授权的骰点交集，按 `roll` 去重，不重复结算。
 - `scene.move` 的 `data` 可传 `{scene,id,to:"C3"}`。`to` 与连续坐标及路径互斥。旧客户端在战棋图上给出的坐标按格吸附，服务端统一计算路径和占格。玩家开战后须在当前场景行动。移动返回 `{ok:true,to,cost,pending}`，`pending` 为真时必须等 `scene.approve`。服务端重验回合、路径与占地。
 - `scenes.items[].tactical` 含 `version,theme,rows,legend,diagonal`。迷雾下的未知格返回 `?`，图例只列可见符号。棋子额外含 `at,size,side,art,canAct`。`canAct` 表示当前玩家可以用此棋子执行战棋行动，主持权限另外核验。代理不继承原玩家视野，已隐藏的棋子不会继续探索。申请额外含 `to,cost`。俯视 PNG 与战棋菱形视图共享坐标和席位权限。战棋不创建第二份先攻表、角色卡或骰点记录。
 - 普通地图的命令和响应保持不变。完整 [字段结构](tactical-map.schema.json) 与 [示例、错误和重试](tactical-maps.md)。
+
+### 战役战棋素材
+
+所有图片接口使用同源真人登录 Cookie，每次查询本战役成员身份。禁止用桥接租约直接读图片。房间投影的 `tacticalAssets` 可选，普通玩家只收到自己的上传，有地图管理权的席位收到本团清单。字段为 `id,kind,name`，真人另有 `own`。图片仅在战棋中通过素材编号使用，不能传路径和外部 URL。内置与自定义示例见[战棋素材](tactical-maps.md#战棋素材)。
+
+| 接口 | 约定 |
+| --- | --- |
+| `POST /api/rooms/{rid}/tactical-assets?kind=background` | `kind` 取 `background`、`token` 或 `terrain`。二进制请求附 `X-Filename`，使用 URL 编码的 1–24 字素材名。也支持 JSON 的 `filename` 与 Base64 `data`。返回一项素材元数据。仅未封存战役的玩家、主持和副主持可上传，校验静态位图并重新编码。 |
+| `GET /api/rooms/{rid}/tactical-assets/{hex}` | 去掉 `room:` 前缀后的 24 位编号。上传人、地图管理员或本席投影中可见此图的成员可读，响应为私有、不缓存。其他战役不可引用或下载。 |
+| `GET /api/rooms/{rid}/tactical-backgrounds/{sceneId}` | 读取有权限的指定战棋背景。开启迷雾时，普通成员投影为 `theme:"masked"`，客户端只加载本席的等距底图，未揭示部分和界外格在服务端已遮黑。 |
+| `POST /api/rooms/{rid}/tactical-assets/{hex}/delete` | 发送空对象 `{}`。本团上传者或地图管理员可以移除闲置素材。其他地图仍有绑定则拒绝，返回 `{ok:true}` 表示删除成功。 |
+
+素材保存在按房间区分的 `map_assets`，清单随战役的冷场景数据存储，不进入聊天记录、公共静态目录和个人卡库。更换图片会通知同桌更新。玩家的个人战棋背景选择按房间、席位、战棋 ID 保存在浏览器中，未改动桌面背景设置。
 
 ### 投影与 PNG
 

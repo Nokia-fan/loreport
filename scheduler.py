@@ -111,7 +111,8 @@ def check_intent(room, seat, op, data):
     if _campaign_closed(room) and _campaign_intent(op):
         raise PermissionError("当前只开放场外交流和档案查阅")
     game = combat_state(room)
-    if seat.get("kind") == "ai" and seat.get("role") == "kp" and game.get("mode") == "combat":
+    # Delegated combat administration cannot override another player's turn.
+    if seat.get("kind") == "ai" and seat.get("role") in ("kp", "assistant") and game.get("mode") == "combat":
         state = _state(room)
         ruling = False
         for lane in ("jobs", "drafts"):
@@ -155,7 +156,7 @@ def check_intent(room, seat, op, data):
         op == "game.roll" and data.get("initiative") is True and game.get("collecting")
     )
     if (
-        op in ("game.roll", "game.contest", "game.end_turn", "scene.move")
+        op in ("game.roll", "game.contest", "game.end_turn", "scene.move", "game.encounter_act")
         and not initiative
     ):
         raise PermissionError("请等主持人点名或轮到你行动")
@@ -197,6 +198,14 @@ def _reset_thinking(room, seat_id):
 
 
 def _valid(room, work, seat):
+    if work.get("encounterRequest"):
+        import encounter_reviews
+        import encounters
+
+        requester = room["seats"].get(work["event"]["seat"])
+        if (not encounters.manages(seat) or not (encounters.manages(requester)
+                or encounter_reviews.owner(room, requester))):
+            return False
     if (
         not seat
         or seat.get("kind") != "ai"
@@ -434,6 +443,13 @@ def _mention_busy(state):
     return busy
 
 
+def _drop_encounter(room, job):
+    if rid := job.get("encounterRequest"):
+        requests = room.get("game", {}).get("encounters", {}).get("requests", {})
+        if requests.get(rid, {}).get("_job") == job["id"]:
+            del requests[rid]
+
+
 def _clean(room):
     state = _state(room)
     now, monotonic = time.time(), time.monotonic()
@@ -458,6 +474,7 @@ def _clean(room):
             ):
                 del jobs[key]
                 if lane == "jobs":
+                    _drop_encounter(room, job)
                     cleared_seats.add(job["seat"])
                     if job.get("handoff"):
                         handoffs.append(job)
@@ -698,6 +715,7 @@ def cancel(room, seat_id):
     for lane in ("jobs", "drafts"):
         for work_id, work in list(state[lane].items()):
             if work["seat"] == seat_id:
+                _drop_encounter(room, work)
                 del state[lane][work_id]
     _reset_thinking(room, seat_id)
 
@@ -709,6 +727,7 @@ def fail_job(room, seat_id, job_id):
         if job["seat"] != seat_id:
             raise PermissionError("无权取消其他席位的任务")
         job = state["jobs"].pop(job_id)
+        _drop_encounter(room, job)
         chain = state["chains"].get(_scope(job["channel"]))
         if ("hostBatch" not in job and not job.get("beforeHost")
                 and chain and chain.get("epoch") == job.get("epoch")
@@ -820,6 +839,23 @@ def wake(room, seat_id, event, manual=False, *, reason=None):
             # Expediting skips the quiet window, not the players' turns.
             return group["id"]
     return _wake(room, seat_id, event, manual, "manual" if manual else reason)
+
+
+def wake_encounter(room, actor, seat_id, request):
+    """Reserve an idle host for a private preparation, never commandeer an IC reply."""
+    import room as rooms
+
+    state = _clean(room)
+    if (not rooms.channel_access(room, actor, "ic", True)
+            or busy(room, seat_id) or state.get("hosting") or state.get("mentions", {}).get(seat_id)):
+        raise ValueError("主持正在处理其他任务，请稍后再试")
+    event = {"id": uuid.uuid4().hex, "channel": "ic", "seat": actor["id"],
+             "speakerId": actor["owner"], "text": "请按本次私下申请整理战斗模板，提交草案，等待核对。"}
+    job_id = _wake(room, seat_id, event, True, "manual")
+    if not job_id:
+        raise ValueError("目标 AI 目前不能接收建模请求")
+    state["jobs"][job_id]["encounterRequest"] = request
+    return job_id
 
 
 def _active_ic(state):
@@ -1324,6 +1360,7 @@ def jobs(room, seat_id):
         {
             **{key: job[key] for key in ("id", "seat", "channel", "text", "expires")},
             **{key: job[key] for key in ("wakeReason", "wakeBy") if key in job},
+            **{k: job[k] for k in ("encounterRequest", "encounterPrepared") if k in job},
             **({"decision": "combat"} if is_combat_decision(job) else {}),
             **({"hostBatch": job["hostBatch"]} if "hostBatch" in job else {}),
             **({"combatHost": "referee" if job.get("referee") else "ruling"}
@@ -1359,6 +1396,12 @@ def refresh_library_jobs(room):
             raise ValueError("AI 主持正在结算操作，请等它完成本轮回复后再修改资料")
         jobs.pop(key)
         job["id"] = uuid.uuid4().hex
+        if rid := job.get("encounterRequest"):
+            pending = room.get("game", {}).get("encounters", {}).get("requests", {}).get(rid)
+            if not pending or pending.get("_job") != key:
+                _reset_thinking(room, job["seat"])
+                continue
+            pending["_job"] = job["id"]
         jobs[job["id"]] = job
 
 
@@ -1396,6 +1439,46 @@ def stage(room, seat, job_id, op, data):
     return {"staged": True}
 
 
+_CLOSE_OPS = frozenset({"game.end_turn", "game.next", "game.mode", "game.focus", "room.archive"})
+
+
+def encounter_wait(room):
+    """A new human die invalidates earlier AI requests to close or advance play."""
+    state = room.get("scheduler", {})
+    for lane in ("jobs", "drafts"):
+        for work in state.get(lane, {}).values():
+            if work.get("channel") != "ic":
+                continue
+            work["beforeEncounterWait"] = True
+            closing = "finishTurn" in work or work.get("finishArchive") or any(
+                item.get("op") in _CLOSE_OPS for item in work.get("intents", [])
+            )
+            if closing:
+                work.pop("finishTurn", None)
+                work.pop("finishArchive", None)
+                work.pop("intents", None)
+                work.pop("intentBytes", None)
+                work["encounterPause"] = "出现新的玩家掷骰请求，原有的回合或封存指令已取消。"
+                if lane == "drafts":
+                    work["text"] = work["encounterPause"]
+
+
+def allow_after_wait(room, job, op):
+    if op in _CLOSE_OPS and (job.get("beforeEncounterWait") or job.get("encounterPause")
+                              or combat_state(room).get("encounterWaiting")):
+        raise PermissionError("已有新的玩家掷骰请求，请核对最新回合后再操作")
+
+
+def pause_encounter(room, op, receipt):
+    """Stop a batch at a human decision, even when the action came from a draft."""
+    if op == "game.encounter_act" and (receipt or {}).get("status") == "manual":
+        return "本次战棋行动等待主持裁定，尚未结算。"
+    if op in ("scene.move", "scene.approve", "game.encounter_act", "game.next", "game.focus"):
+        if combat_state(room).get("encounterWaiting"):
+            return "战棋行动正在等待玩家掷骰，尚未结算。"
+    return None
+
+
 def defer_end_turn(room, seat, job_id, data):
     """Hold a turn close until the active job's concluding prose is published."""
     import room as rooms
@@ -1403,6 +1486,7 @@ def defer_end_turn(room, seat, job_id, data):
     _, job = _job(room, seat, job_id)
     check_intent(room, seat, "game.end_turn", data)
     game = combat_state(room)
+    allow_after_wait(room, job, "game.end_turn")
     unit = game.get("currentUnit")
     reaction = game.get("reaction")
     if game.get("mode") != "combat":
@@ -1429,6 +1513,7 @@ def defer_archive(room, seat, job_id, data):
     _, job = _job(room, seat, job_id)
     if seat.get("role") != "kp" or job["channel"] != "ic":
         raise PermissionError("只有主主持的场内任务可以封存战役")
+    allow_after_wait(room, job, "room.archive")
     check_intent(room, seat, "room.archive", data)
     if set(data) != {"archived"} or data["archived"] is not True:
         raise PermissionError("AI 只能主动封存战役")
@@ -1455,7 +1540,7 @@ def reply(room, seat, job_id, text, emit_chat, commit_intent=None):
     state, job = _job(room, seat, job_id)
     if not isinstance(text, str) or not text.strip() or len(text) > 16000:
         raise ValueError("回复无效")
-    text = text.strip()
+    text = job.get("encounterPause") or text.strip()
     intents = job.get("intents", [])
     finish_turn = "finishTurn" in job
     finish_archive = job.get("finishArchive", False)
@@ -1513,6 +1598,9 @@ def reply(room, seat, job_id, text, emit_chat, commit_intent=None):
             return {"discarded": True, "reason": "no_reviewer"}
         state["drafts"][job_id] = draft
         return
+    if (finish_turn or finish_archive) and (job.get("beforeEncounterWait") or combat_state(room).get("encounterWaiting")):
+        finish_turn = finish_archive = False
+        text = "战棋行动正在等待玩家掷骰，尚未结束回合。"
     if finish_turn and commit_intent is None:
         raise ValueError("当前无法结束本回合")
     if finish_archive and commit_intent is None:
@@ -1572,10 +1660,22 @@ def review(room, actor, draft_id, approve, text, emit_chat, commit_intent=None):
     for intent in intents:
         if intent["op"] == "game.proxy":
             commit_intent(seat, intent["op"], copy.deepcopy(intent["data"]))
+    # Apply movement and confirmed actions before publishing their claimed outcome.
+    # If a manual save appears, persist the prompt, discard the rest of the batch
+    # (especially end_turn) and send a neutral acknowledgement instead.
+    rest = [intent for intent in intents if intent["op"] != "game.proxy"]
+    until = max((i+1 for i,item in enumerate(rest)
+                 if item["op"] in ("game.encounter_act","scene.move","scene.approve")),default=0)
+    for intent in rest[:until]:
+        receipt = commit_intent(seat, intent["op"], copy.deepcopy(intent["data"]))
+        if paused := pause_encounter(room,intent["op"],receipt):
+            content, rest = paused, []
+            break
     result = _send(room, state, seat, draft, content.strip(), emit_chat)
-    for intent in intents:
-        if intent["op"] != "game.proxy":
-            commit_intent(seat, intent["op"], copy.deepcopy(intent["data"]))
+    for intent in rest[until:]:
+        receipt = commit_intent(seat, intent["op"], copy.deepcopy(intent["data"]))
+        if pause_encounter(room,intent["op"],receipt):
+            break
     state["drafts"].pop(draft_id, None)
     _release_handoff(room, draft)
     _clean(room)
@@ -1584,6 +1684,7 @@ def review(room, actor, draft_id, approve, text, emit_chat, commit_intent=None):
 
 def freeze(room):
     state = _state(room)
+    room.get("game", {}).get("encounters", {}).get("requests", {}).clear()
     state["jobs"].clear()
     state.pop("mentions", None)
     state.pop("hosting", None)

@@ -9,7 +9,7 @@
 import { api } from "./api.js";
 import { hasPerm, isRoomWritable } from "./contract.js";
 import { clear, el, openModal, toast } from "./dom.js";
-import { artNames, sideNames } from "./tactical-grid.js";
+import { choices, sideNames } from "./tactical-grid.js";
 
 const NODE_KIND_LABELS = {
   clue: "线索",
@@ -439,7 +439,7 @@ export function createScenesPanel({ roomId, act }) {
     ));
     const at = el("input", { value: existing?.at || "", placeholder: "例如 B3", maxlength: "3" });
     const size = el("input", { type: "number", min: "1", max: "4", value: existing?.size || 1 });
-    const art = select(artNames, existing?.art || "pin");
+    const art = select(choices(currentView, "token"), existing?.art || "pin");
     const side = select(sideNames, existing?.side || "neutral");
     const units = currentView.game?.initiative || [];
     const initiative = el("select", null,

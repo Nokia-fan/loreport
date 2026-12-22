@@ -2773,6 +2773,7 @@ class FileAdapter:
         self.scope = uuid.uuid4().hex if strict_access and scope is None else scope
         self.strict_access = strict_access
         self.access_revision = None
+        self.card_version = None
         self.library_validation = None
         self.receipts = {}
         self.pending_replies = {}
@@ -2816,6 +2817,8 @@ class FileAdapter:
 
     def exchange_key(self, job):
         key = turn_key(job)
+        if self.card_version and job.get("channel") == "ic":
+            key = archive_hash([key, self.card_version])
         # A new proof must never be paired with an older immutable request.
         if self.strict_access or (
             self.library_validation and job["id"] in self.library_validation["proofs"]
@@ -3027,7 +3030,7 @@ def _valid_optional_fields(parsed):
     return True
 
 
-LOOKUPS = ("library.query", "story.query")
+LOOKUPS = ("library.query", "story.query", "card.query")
 
 
 def _has_lookup(intents):
@@ -3055,7 +3058,7 @@ def _lookup_reply(response):
 
 
 def _reject_unparsed_lookup(text):
-    if re.search(r'"intents"\s*:', text) and re.search(r'"op"\s*:\s*"(?:library|story)\.query"', text):
+    if re.search(r'"intents"\s*:', text) and re.search(r'"op"\s*:\s*"(?:library|story|card)\.query"', text):
         raise BridgeError("invalid library query response")
 
 
@@ -3332,6 +3335,10 @@ class HTTPAdapter:
                 '{"op":"room.archive","data":{"archived":true}} without continue. '
                 + persona.ROLE + media_hint + instruction
                 + wake_transports.host_instructions(projected)
+                + ("\nFollow context.encounterGuide for battle templates and confirmed actions."
+                   if projected.get("context", {}).get("encounterGuide") else "")
+                + ("\nFollow context.playerGuide for your own sheet, checks and private lookups."
+                   if projected.get("context", {}).get("playerGuide") else "")
                 + wake_transports.review_instructions(projected)
                 + ("\n" + wake_transports.library_instructions(projected)
                    if projected.get("context", {}).get("libraryGuide") else "")
@@ -3931,6 +3938,8 @@ def process_once(
     state=None,
     prefetched_media=None,
 ):
+    from bridge import player_cards
+
     if state is None:
         state = server.state(memory.sync_cursor())
     cursor = state.get("cursor")
@@ -3968,6 +3977,8 @@ def process_once(
     ]
     if isinstance(adapter, FileAdapter):
         adapter.access_revision = synced_access
+        ic = next((job for job in jobs if job.get("channel") == "ic"), None)
+        adapter.card_version = player_cards.version(view, ic) if ic else None
         adapter.library_validation = (
             {"site": server.base, "proofs": state["libraryProofs"]}
             if isinstance(server, Server) and state.get("libraryProofs")
@@ -4123,6 +4134,13 @@ def process_once(
                         game = snapshot.get("game", {})
                         if "rolls" in game:
                             game["rolls"] = [roll for roll in game["rolls"] if "eventId" not in roll]
+                    if job["step"] == 2 and (job.get("encounterRequest")
+                            or ctx.get("snapshot", {}).get("me", {}).get("role") == "pl"):
+                        first = _read_turn(memory, dict(job, step=0)) or {}
+                        earlier = first.get("_bridge_next", [])
+                        if any(row.get("op") == "card.query"
+                               for row in earlier + job.get("action_receipts", [])):
+                            ctx["_previous_player_receipts"] = earlier
                     if job["step"] == 2 and ctx.get("snapshot", {}).get("library"):
                         from bridge import wake_transports as wake
 
@@ -4260,6 +4278,8 @@ def process_once(
                     for k in ("text", "intents", "memory", "continue")
                     if k in result
                 }
+                if job.get("channel") == "ic" and me.get("role") == "pl":
+                    result["_bridge_sheet"] = player_cards.version(view, job)
                 _save_turn(memory, job, result)
         if result is None:
             continue
@@ -4285,11 +4305,25 @@ def process_once(
             ):
                 discard_turn(memory, job)
                 continue
+            if ("_bridge_sheet" in result and "_bridge_receipts" not in result
+                    and result["_bridge_sheet"] != player_cards.version(latest_view, current_job)):
+                # Only restart the uncommitted step. Earlier rolls / moves and
+                # their receipts keep their stable idempotency keys.
+                remove_file(turn_cache(memory, job))
+                if isinstance(adapter, FileAdapter):
+                    adapter.card_version = player_cards.version(latest_view, current_job)
+                continue
             # Refresh file and source provenance before replaying actions or memory proposals.
             cursor = latest.get("cursor")
             memory.sync(latest_view, cursor)
             synced_access = latest_view.get("accessRevision")
         intents = result.get("intents", [])
+        if job.get("encounterRequest"):
+            result.pop("memory", None)
+            if isinstance(intents, list) and any(
+                isinstance(item, dict) and item.get("op") == "game.encounter_prepare" for item in intents
+            ):
+                result["continue"] = False
         querying = _has_lookup(intents)
         if not isinstance(intents, list) or len(intents) > 20:
             print("invalid intents rejected", file=sys.stderr)
@@ -4320,14 +4354,14 @@ def process_once(
                     if any(not row.get("ok") for row in unconfirmed)
                     else "战棋操作已提交审核，尚未生效。"
                 )
-        if any(r.get("op") == "game.next" and not r.get("ok") for r in receipts):
+        if not querying and any(r.get("op") == "game.next" and not r.get("ok") for r in receipts):
             # The generated text and memory predate the result. Do not announce
             # a rejected advance or retry other successful actions in this batch.
             result.pop("memory", None)
             result["continue"] = False
             result["text"] = "推进请求未获确认，请核对当前行动和待处理的补充。"
         reviews = [r for r in receipts if r.get("op") == "game.review"]
-        if reviews:
+        if reviews and not querying:
             # The model's first text predates the ruling. Wait for confirmation
             # even when it forgot continue; never publish a premature approval.
             result.pop("memory", None)
@@ -4339,6 +4373,26 @@ def process_once(
                     result["text"] = "角色卡审批操作已加入草稿，等待确认。"
                 else:
                     result["text"] = "角色卡审批已处理。"
+        for row in receipts:
+            if row.get("op") not in ("game.encounter_act","scene.move","scene.approve","game.next","game.focus"):
+                continue
+            answer = row.get("result") or {}
+            state = answer.get("status") if isinstance(answer,dict) else None
+            if state in ("waiting","manual"):
+                result.pop("memory",None)
+                result["continue"] = False
+                result["text"] = ("战棋行动正在等待玩家掷骰，尚未结算。" if state=="waiting"
+                                  else "本次战棋行动等待主持裁定，尚未结算。")
+                break
+            if row.get("op")=="game.encounter_act":
+                result.pop("memory",None)
+                if not row.get("ok") or not isinstance(answer,dict) or answer.get("staged"):
+                    result["continue"] = False
+                    result["text"] = ("战棋行动已提交审核，尚未生效。" if row.get("ok")
+                                      else "战棋行动未获确认，请核对当前回合、距离和动作。")
+                elif not result.get("continue") or job["step"] >= MAX_STEPS - 1:
+                    result["text"] = ("战棋行动未命中或已被豁免。" if state=="miss"
+                                      else "战棋行动已结算，请查看战斗记录。")
         try:
             # Direct files and cached replies need the same check as MCP, on
             # the latest seat view. Reject a bad proposal without stalling play.
@@ -4511,25 +4565,31 @@ def deliver_intents(server, job, memory, result, intents):
             and result.get("continue") is not True
             and valid_reply(result.get("text"))
         )
-        if op == "game.combat.start":
+        if any(row.get("result",{}).get("status") in ("waiting","manual")
+               for row in receipts if isinstance(row.get("result"),dict)
+               and row.get("op") in ("game.encounter_act","scene.move","scene.approve","game.next","game.focus")):
+            receipt["error"] = "本轮尚在等待手动掷骰或主持裁定，后续操作未执行。"
+        elif op == "game.combat.start":
             receipt["error"] = (
                 "没有此战斗指令。请复用成功骰点，先用 game.unit_batch 提交 units（先攻值字段 score），"
                 "核对成功后用 game.mode 设置 mode=combat，再用 game.next 开始首个回合。"
             )
         elif op == "scene.create" and _map_change(intent):
             receipt["error"] = "普通场景不接受战棋布局，请使用 scene.tactical 和 version:1。"
-        elif op == "story.query":
-            from bridge import story
+        elif op in ("story.query", "card.query"):
+            from bridge import player_cards, story
+
+            lookup = player_cards if op == "card.query" else story
 
             queries += 1
             try:
                 if (queries > 3 or job["step"] >= MAX_STEPS - 1
                         or index in result.get("_bridge_rejected", [])):
                     raise ValueError
-                receipt["result"] = story.query(memory._load_snapshot(), job, intent.get("data"))
+                receipt["result"] = lookup.query(memory._load_snapshot(), job, intent.get("data"))
                 receipt["ok"] = True
             except ValueError:
-                receipt["error"] = "story query rejected"
+                receipt["error"] = op.split(".")[0] + " query rejected"
         elif op == "library.query":
             queries += 1
             snapshot = memory._load_snapshot()

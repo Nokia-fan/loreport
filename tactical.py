@@ -5,8 +5,11 @@ import re
 
 KINDS = {".": "floor", "#": "wall", "+": "cover", "~": "difficult", "!": "hazard", "-": "void"}
 SOLID = {"wall", "cover", "void"}
-THEMES = ("harbor", "keep", "wild")
-ART = ("pin", "warden", "knight", "detective", "beast", "archer", "mage", "cleric")
+THEMES = ("harbor", "keep", "wild", "hall", "street")
+ART = ("pin", "warden", "knight", "detective", "beast", "archer", "mage", "cleric",
+       "civilian", "nurse", "officer", "cultist")
+PROPS = ("desk", "chairs", "electric", "rubble")
+BUILTINS = {"background": THEMES, "token": ART, "terrain": PROPS}
 MAX_TOKENS = 64
 MAP_FIELDS = {
     "version", "name", "visibility", "activate", "fog", "scale", "unit", "theme",
@@ -25,27 +28,42 @@ def fields(value, allowed, label):
         raise ValueError(f"{label} 含未知字段 {next(iter(extra))!s:.60}")
 
 
-def build(data):
+def artwork(value, category, assets):
+    """Only the current room's catalog can authorize an uploaded reference."""
+    if isinstance(value, str):
+        if value in BUILTINS[category]:
+            return value
+        if re.fullmatch(r"room:[0-9a-f]{24}", value) and (assets or {}).get(value, {}).get("kind") == category:
+            return value
+    raise ValueError("请选用内置或本团同类型的战棋素材")
+
+
+def terrain(entry, assets):
+    fields(entry, {"name", "kind", "art"}, "地形")
+    name = entry.get("name")
+    if (not isinstance(name, str) or not name.strip() or len(name) > 32
+            or entry.get("kind") not in KINDS.values()):
+        raise ValueError("地形需要 1 至 32 字的 name 和有效 kind")
+    if "art" in entry:
+        artwork(entry["art"], "terrain", assets)
+    return dict(entry)
+
+
+def build(data, assets=None):
     fields(data, MAP_FIELDS, "战棋地图")
     if type(data.get("version")) is not int or data["version"] != 1:
         raise ValueError("战棋地图需要 version: 1")
     for key in ("activate", "fog", "diagonal"):
         if key in data and not isinstance(data[key], bool):
             raise ValueError(f"{key} 应为布尔值")
-    theme = data.get("theme", "harbor")
-    if theme not in THEMES:
-        raise ValueError("theme 应为 harbor、keep 或 wild")
+    theme = artwork(data.get("theme", "harbor"), "background", assets)
     legend = data.get("legend", {})
     if not isinstance(legend, dict) or len(legend) > 8:
         raise ValueError("legend 最多自定义 8 种地形")
     for symbol, entry in legend.items():
         if not isinstance(symbol, str) or not re.fullmatch("[A-Z]", symbol):
             raise ValueError("自定义地形请用 A 到 Z 单个字母")
-        fields(entry, {"name", "kind"}, symbol)
-        name = entry.get("name")
-        if (not isinstance(name, str) or not name.strip() or len(name) > 32
-                or entry.get("kind") not in KINDS.values()):
-            raise ValueError(f"地形 {symbol} 需要 1 至 32 字的 name 和有效 kind")
+        terrain(entry, assets)
     rows = data.get("rows")
     if not isinstance(rows, list) or not 2 <= len(rows) <= 24:
         raise ValueError("rows 应有 2 至 24 行")
@@ -112,7 +130,7 @@ def _occupied(scene, exclude):
     }
 
 
-def place(scene, data, token, values):
+def place(scene, data, token, values, assets=None):
     prev = token or {}
     if token is None and len(scene["tokens"]) >= MAX_TOKENS:
         raise ValueError(f"战棋地图最多放置 {MAX_TOKENS} 枚棋子")
@@ -121,10 +139,10 @@ def place(scene, data, token, values):
     pos = parse(data["at"]) if "at" in data else point(scene, values)
     size = data.get("size", prev.get("size", 1))
     side = data.get("side", prev.get("side", "neutral"))
-    art = data.get("art", prev.get("art", "pin"))
+    art = artwork(data.get("art", prev.get("art", "pin")), "token", assets)
     if type(size) is not int or not 1 <= size <= 4:
         raise ValueError("size 应为 1 至 4 的整数")
-    if side not in ("party", "hostile", "neutral") or art not in ART:
+    if side not in ("party", "hostile", "neutral"):
         raise ValueError("无效的战棋阵营或立绘")
     cells = squares(pos, size)
     if (any(kind(scene["tactical"], cell) in SOLID for cell in cells)
@@ -153,6 +171,32 @@ def change_tiles(scene, tiles):
     if any(kind(updated, cell) in SOLID for cell in occupied):
         raise ValueError("不能在棋子占格内放置障碍")
     return updated
+
+
+def set_terrain(scene, spec, assets):
+    """Paint one square without altering other cells that share its legend."""
+    fields(spec, {"at", "name", "kind", "art"}, "地形替换")
+    name = spec.get("at")
+    x, y = parse(name)
+    board = scene["tactical"]
+    rows = board["rows"]
+    if y >= len(rows) or x >= len(rows[0]):
+        raise ValueError("格号越界")
+    entry = terrain({k: v for k, v in spec.items() if k != "at"}, assets)
+    legend = dict(board["legend"])
+    old = rows[y][x]
+    if old in legend and sum(row.count(old) for row in rows) == 1:
+        del legend[old]
+    symbol = next((k for k, v in legend.items() if v == entry), None)
+    if symbol is None:
+        if len(legend) >= 8:
+            unused = next((k for k in legend if not any(k in row for row in rows)), None)
+            if unused is None:
+                raise ValueError("每张战棋地图最多自定义 8 种地形")
+            del legend[unused]
+        symbol = next(k for k in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" if k not in legend)
+        legend[symbol] = entry
+    return change_tiles({**scene, "tactical": {**board, "legend": legend}}, {name: symbol})
 
 
 def project(scene, visible):
@@ -186,7 +230,7 @@ def visible_effects(scene, tokens, visible, visible_rolls):
     return result
 
 
-def route(scene, token, dest, visible, blockers):
+def route(scene, token, dest, visible, blockers, *, difficult=frozenset()):
     """Deterministic lowest-cost route. Never route around a secret on a player's behalf."""
     board = scene["tactical"]
     origin, size = point(scene, token), token["size"]
@@ -202,7 +246,7 @@ def route(scene, token, dest, visible, blockers):
             if kinds & SOLID or cells & blockers or not all(visible(p) for p in cells - start):
                 cache[pos] = 0
             else:
-                cache[pos] = 2 if "difficult" in kinds else 1
+                cache[pos] = 2 if "difficult" in kinds or cells & difficult else 1
         return cache[pos]
 
     directions = [(1, 0), (0, 1), (-1, 0), (0, -1)]
