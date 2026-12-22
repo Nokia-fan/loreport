@@ -520,6 +520,13 @@ def act(app, con, grant, state, actor, body):
         if ch.startswith("dm/"):
             rooms.allow(actor["id"] in state["threads"].get(ch[3:], {}).get("members", []))
         if ch == "ic":
+            if actor["owner"] == state["owner"]:
+                import encounters
+
+                rooms.allow(
+                    not any(encounters.is_cleanup_message(s, data.get("text")) for s in state["seats"].values()),
+                    "请房主本人发送模板清理指令",
+                )
             proxy = combat_state(state).get("proxySpeaker")
             rooms.allow(not proxy or proxy["seat"] != actor["id"], "代演 NPC 期间不能代发场内消息")
     elif op == "game.roll":

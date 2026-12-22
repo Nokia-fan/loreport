@@ -45,7 +45,12 @@ def guard(room, op):
         "game.encounter_cancel",
     ):
         return
-    if _waiting(room.get("game", {}).get("encounters", {})):
+    plans = room.get("game", {}).get("encounters", {})
+    if op == "game.encounter_discard" and plans.get("starting"):
+        # Old rooms may have filled the catalog before the final initiative click.
+        # The command still refuses draft and active-template deletion.
+        return
+    if _waiting(plans):
         raise ValueError("正在等待玩家掷骰，请完成后继续，或由主持取消本次等待")
 
 
@@ -794,7 +799,12 @@ def transition(room, before, after, emit):
             entered(room, scene, token, emit)
 
 
-def retire(room, token_id):
+def retire(room, unit_id):
+    """The initiative binding survives a map-only removal, even after the token is gone."""
     active = room.get("game", {}).get("encounters", {}).get("active")
-    if active and (binding := active["bindings"].get(token_id)):
-        effects.clear_actor(room, binding["card"])
+    if not active:
+        return
+    for tid, binding in list(active["bindings"].items()):
+        if binding["unit"] == unit_id:
+            effects.clear_actor(room, binding["card"])
+            del active["bindings"][tid]

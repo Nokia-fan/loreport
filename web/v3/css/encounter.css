@@ -20,6 +20,9 @@
 .enc-row { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
 .enc-row > :is(span,select) { flex: 1 1 110px; min-width: 0; }
 .enc-panel details .enc-row + .enc-row { margin-top: 6px; }
+.enc-panel details > .field-hint { display: block; margin: 6px 0 10px; }
+.enc-panel details .enc-row small { display: block; font-size: 12px; }
+.enc-panel details .enc-row > span { min-width: 0; font-size: 14px; }
 .enc-fields, .enc-cards {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(155px, 100%), 1fr));

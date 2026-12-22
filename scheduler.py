@@ -271,6 +271,9 @@ def _first_group(state):
 
 def _queue_host(room, state, sid, event, explicit, players, connecting, deliveries, deferred):
     """Queue public references only. Each distinct input has its own PL seats."""
+    import encounters
+
+    cleanup = encounters.cleanup_order(room, room["seats"][sid], event)
     now = time.time()
     combat = _combat_round(room)
     queues = state.setdefault("hosting", {})
@@ -278,7 +281,7 @@ def _queue_host(room, state, sid, event, explicit, players, connecting, deliveri
     size = len(json.dumps(event, ensure_ascii=False).encode())
     # A different referee, a quiet pause, or the absolute merge deadline
     # closes this batch even while its players are still responding.
-    if (not queue or queue[-1].get("combatRound") != combat
+    if (cleanup or not queue or queue[-1].get("combatRound") != combat
             or now >= queue[-1]["due"] or queue[-1]["sealed"]
             or len(queue[-1]["events"]) >= HOST_BATCH_SIZE
             or queue[-1]["bytes"] + size > HOST_BATCH_BYTES
@@ -295,7 +298,11 @@ def _queue_host(room, state, sid, event, explicit, players, connecting, deliveri
     ref = {k: event[k] for k in ("id", "channel", "seat", "version")}
     group["events"].append(ref)
     group["bytes"] += size
-    group["sealed"] = bool(event.get("attachments"))
+    # A maintenance request cannot replace the preceding story trigger or
+    # disappear into a later player's line during the host pause.
+    if cleanup:
+        group["templateCleanup"] = cleanup
+    group["sealed"] = bool(cleanup or event.get("attachments"))
     group["mention"] |= explicit
     group["due"] = now if group["mention"] else min(now + HOST_PAUSE, group["start"] + HOST_MAX_WAIT)
     chain = _chain(state, "ic")
@@ -410,6 +417,7 @@ def _release_hosts(room, state, now):
     state["jobs"][group["id"]] = {
         "id": group["id"], "seat": sid, "channel": "ic", "event": trigger,
         "text": "", "hostBatch": previous, "epoch": group["epoch"],
+        **({"templateCleanup": group["templateCleanup"]} if "templateCleanup" in group else {}),
         "turn": _turn(room) if group.get("referee") else None,
         "combatRound": group.get("combatRound"), "referee": group.get("referee", False),
         "wakeReason": "manual" if group.get("manual") else "mention" if group["mention"] else "free",
@@ -946,6 +954,11 @@ def _wake(room, seat_id, event, manual, reason, *, connecting=False):
         "deadline": time.monotonic() + JOB_TTL,
         "turn": copy.deepcopy(_turn(room)),
     }
+    if channel == "ic" and seat.get("role") == "kp":
+        import encounters
+
+        if cleanup := encounters.cleanup_order(room, seat, event):
+            job["templateCleanup"] = cleanup
     if reason:
         job["wakeReason"] = reason
     if source in ("human", "ai"):

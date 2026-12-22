@@ -1161,9 +1161,10 @@ class Commands:
                 cue = scenes.prepare_effect(room, s, d["tactical"], can(s, "combat"))
             res = game.apply(room, s, op, payload, emit_roll if combat_roll else self.emit)
             g = room.get("game", {})
-            for board, token in retirement:
-                encounter_runtime.retire(room, token["id"])
-                scenes.remove_token(board, token)
+            if op == "game.unit_remove":
+                encounter_runtime.retire(room, d["id"])
+                for board, token in retirement:
+                    scenes.remove_token(board, token)
             if cue:
                 scene, effect = cue
                 effect["roll"] = g["rolls"][-1]["id"]

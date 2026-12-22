@@ -2,6 +2,7 @@
 
 import copy
 import json
+import time
 
 import battle_effects
 import battle_rules
@@ -45,6 +46,109 @@ def manages(seat):
             and {"map", "combat", "cards"} <= set(seat.get("permissions", []))
         )
     )
+
+
+def _room_owner(room, seat):
+    return bool(
+        seat
+        and seat.get("kind") == "human"
+        and seat.get("role") != "observer"
+        and seat.get("owner") == room["owner"]
+    )
+
+
+def _ai_keeper(seat):
+    return seat.get("kind") == "ai" and seat.get("role") == "kp"
+
+
+def _auto_cleanup(room):
+    return not room["settings"].get("frozen") and any(
+        _ai_keeper(s) for s in room["seats"].values()
+    )
+
+
+def _inactive(plans):
+    # The stored JSON object preserves confirmation order, including old rooms.
+    current = plans.get("active", {}).get("id")
+    return [t for t in plans["templates"].values() if t["id"] != current]
+
+
+def _replacement(room, plans):
+    if len(plans["templates"]) < MAX_PLANS:
+        return None
+    idle = _inactive(plans)
+    if _auto_cleanup(room) and idle:
+        return idle[0]["id"]
+    raise ValueError(f"已保存 {MAX_PLANS} 份模板，请房主或真人主持先清理一份闲置模板")
+
+
+def _storage_view(room, seat, plans, maps):
+    """Grant maintenance separately from permission to inspect saved contents."""
+    if not plans.get("templates") or room.get("archived"):
+        return
+    if seat["kind"] != "human" or not (manages(seat) or _room_owner(room, seat)):
+        return
+    info = dict(
+        count=len(plans["templates"]), limit=MAX_PLANS, automatic=_auto_cleanup(room)
+    )
+    if not manages(seat):
+        # A template name, full map and monster roster can contain GM secrets.
+        public = {
+            s["id"]: s["name"]
+            for s in maps.get("items", [])
+            if s.get("visibility") == "all"
+        }
+        info["inactive"] = [
+            dict(
+                id=t["id"],
+                revision=t["revision"],
+                **({"savedAt": t["_savedAt"]} if "_savedAt" in t else {}),
+                **(
+                    {"sceneName": public[t["_scene"]]}
+                    if t.get("_scene") in public
+                    else {}
+                ),
+            )
+            for t in _inactive(plans)
+        ]
+    return info
+
+
+def is_cleanup_message(seat, text):
+    """Match only the dedicated instruction, never quoted or incidental prose."""
+    if not _ai_keeper(seat) or not isinstance(text, str):
+        return False
+    text = (
+        text.strip()
+        .replace("＠", "@", 1)
+        .removeprefix("@" + seat.get("name", ""))
+        .strip()
+    )
+    return text.rstrip("。！!") in ("清理旧模板", "请清理旧模板")
+
+
+def cleanup_order(room, seat, event):
+    """Pin the oldest eligible template when the owner asks, then recheck on delivery."""
+    if (
+        event.get("channel") != "ic"
+        or type(event.get("id")) is not int
+        or seat.get("draft")
+        or not is_cleanup_message(seat, event.get("text"))
+    ):
+        return
+    if not _room_owner(room, room["seats"].get(event.get("seat"))):
+        return
+    state = room.get("game", {})
+    plans = state.get("encounters", {})
+    if (
+        room["settings"].get("frozen")
+        or state.get("mode") != "free"
+        or plans.get("starting")
+        or len(plans.get("templates", {})) < MAX_PLANS
+    ):
+        return
+    if idle := _inactive(plans):
+        return {k: idle[0][k] for k in ("id", "revision")}
 
 
 def _require(value, message="需要地图、战斗和角色卡管理权限"):
@@ -242,7 +346,9 @@ def _unit(room, raw, ruleset, stamps):
         row.update(card=cid, name=card["name"])
         # Free-form imports sometimes have no numeric layer. Show any additions
         # explicitly at approval, never replace existing values or edit a vault.
-        supplement = game.validate_core(raw.get("supplement", {}))
+        supplement = game.health_supplement(
+            card, game.validate_core(raw.get("supplement", {}))
+        )
         core = {**card["core"], **supplement}
         if supplement:
             if (
@@ -385,7 +491,13 @@ def _deploy(room, seat, draft, plans, ruleset, emit):
     if any(r["score"] is None and not r.get("initiative") for r in draft["units"]):
         raise ValueError("有单位缺少先攻或敏捷依据，请编辑草案补充")
     _check_cards(room, draft["_cards"])
+    # Recheck persisted drafts created before alias handling, before any dice.
+    for row in draft["units"]:
+        if extra := row.get("supplement"):
+            if game.health_supplement(state["cards"][row["card"]], extra) != extra:
+                raise ValueError("旧草案重复补录了生命值或上限，请按原卡重新制作")
     _validate_placement(room, draft["map"], draft["units"])
+    replacement = _replacement(room, plans)
     scores = runtime.initiative(room, seat, draft, plans, emit)
     if scores is None:
         return {"id": draft["id"], "status": "waiting", "stage": "initiative"}
@@ -488,10 +600,17 @@ def _deploy(room, seat, draft, plans, ruleset, emit):
     scene = scenes._scene(staged, created["id"])
     deployed = g["encounters"]
     plan = deployed["drafts"].pop(draft["id"])
-    plan.update(status="confirmed", revision=uid())
+    plan.update(
+        status="confirmed",
+        revision=uid(),
+        _scene=scene["id"],
+        _savedAt=int(time.time()),
+    )
     catalog = deployed["templates"]
-    if len(catalog) >= MAX_PLANS:
-        raise ValueError("已保存 12 份模板，请先移除不再使用的模板")
+    if replacement:
+        # Only the successfully staged board can replace a template. A pending
+        # roll, aborted review or failed deployment must leave every copy intact.
+        del catalog[replacement]
     catalog[plan["id"]] = plan
     deployed["active"] = dict(
         id=plan["id"],
@@ -507,6 +626,8 @@ def _deploy(room, seat, draft, plans, ruleset, emit):
     room.update(game=g, scenes=staged["scenes"])
     for text, audience in events:
         emit(text, audience)
+    if replacement:
+        emit("AI 主持已自动清理最早的一份闲置战斗模板，原场景、角色卡和骰点均已保留。")
     emit("战棋模板已确认，地图和先攻就绪。")
     return dict(id=plan["id"], status="confirmed", scene=scene["id"])
 
@@ -538,9 +659,10 @@ def _binding(state, scene, active, token, units):
         and (card["npc"] or card.get("seat") == ref["owner"])
     ):
         if ref.get("localCore"):
+            local = game.health_supplement(card, ref["localCore"], live=True)
             card = dict(
                 card,
-                core={**ref["localCore"], **card["core"]},
+                core={**local, **card["core"]},
                 _localCore=ref["localCore"],
             )
         return ref, card
@@ -586,6 +708,8 @@ def project(room, seat, maps):
     result = {}
     gm = manages(seat)
     runtime.private_view(room, seat, plans, result, gm)
+    if storage := _storage_view(room, seat, plans, maps):
+        result["templateStorage"] = storage
     if gm:
         result["requests"] = [
             _public(req)
@@ -655,7 +779,7 @@ def project(room, seat, maps):
                     {
                         "localCore": {
                             k: v
-                            for k, v in ref["localCore"].items()
+                            for k, v in card["core"].items()
                             if k not in state["cards"][ref["card"]]["core"]
                         }
                     }
@@ -747,6 +871,47 @@ def _act(room, seat, data, plans, emit):
     )
 
 
+def _discard(room, seat, data, plans, emit, job):
+    """Maintaining confirmed templates never confers draft or approval rights."""
+    human = seat["kind"] == "human"
+    editor = human and manages(seat)
+    if human:
+        _require(editor or _room_owner(room, seat), "仅房主或真人主持可清理旧模板")
+    else:
+        # The bridge checked the exact order against the current owner message.
+        # Staged actions have no live job and cannot acquire this permission.
+        _require(
+            job
+            and _ai_keeper(seat)
+            and not room["settings"].get("frozen")
+            and room["game"]["mode"] == "free"
+            and not plans.get("starting")
+            and len(plans["templates"]) >= MAX_PLANS
+        )
+    tactical.fields(data, {"id", "revision"}, "清理战斗模板")
+    identifier, revision = _id(data), _id(data, "revision")
+    template = plans["templates"].get(identifier)
+    if template:
+        if not human:
+            idle = _inactive(plans)
+            _require(idle and idle[0]["id"] == identifier, "只能清理最早的闲置模板")
+        if identifier == plans.get("active", {}).get("id"):
+            raise ValueError("正在使用的战斗模板不能删除")
+        if template["revision"] != revision:
+            raise ValueError("模板已变化，请刷新后重试")
+        del plans["templates"][identifier]
+        emit("已清理一份闲置战斗模板，原场景、角色卡和骰点均已保留。")
+    else:
+        _require(editor, "仅真人主持可丢弃草案")
+        if plans.get("starting"):
+            raise ValueError("正在等待先攻，请先完成或取消")
+        draft = plans["drafts"].get(identifier)
+        if not draft or draft["revision"] != revision:
+            raise ValueError("草案已更新或已处理")
+        del plans["drafts"][identifier]
+    return {"status": "discarded"}
+
+
 def apply(con, room, seat, op, data, emit, *, job=None):
     import room as rooms
 
@@ -760,6 +925,7 @@ def apply(con, room, seat, op, data, emit, *, job=None):
     elif op not in (
         "game.encounter_act",
         "game.encounter_review",
+        "game.encounter_discard",
         "game.encounter_auto",
         "game.encounter_roll",
     ):
@@ -767,6 +933,8 @@ def apply(con, room, seat, op, data, emit, *, job=None):
     plans = game._state(room).setdefault(
         "encounters", {"requests": {}, "drafts": {}, "templates": {}}
     )
+    if op == "game.encounter_discard":
+        return _discard(room, seat, data, plans, emit, job)
     if op in (
         "game.encounter_auto",
         "game.encounter_roll",
@@ -827,20 +995,10 @@ def apply(con, room, seat, op, data, emit, *, job=None):
         return {"status": data["decision"]}
     tactical.fields(data, {"id", "revision"}, "战斗模板确认")
     identifier = _id(data)
-    if op == "game.encounter_discard" and identifier in plans["templates"]:
-        if identifier == plans.get("active", {}).get("id"):
-            raise ValueError("正在使用的战斗模板不能删除")
-        template = plans["templates"][identifier]
-        _require(rooms.human(seat) and template["revision"] == _id(data, "revision"))
-        del plans["templates"][identifier]
-        return {"status": "discarded"}
     draft = plans["drafts"].get(identifier)
     if not draft or draft["revision"] != _id(data, "revision"):
         raise ValueError("草案已更新或已处理")
     _require(rooms.human(seat), "战斗模板必须经真人复查，AI 不得确认或丢弃")
-    if op == "game.encounter_discard":
-        del plans["drafts"][draft["id"]]
-        return {"status": "discarded"}
     _require(
         not job or draft.get("_job") != job, "制作草案的同一次 AI 请求不能直接确认"
     )

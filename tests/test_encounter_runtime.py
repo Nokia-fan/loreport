@@ -443,6 +443,43 @@ class RuntimeTests(TestCase):
         self.assertEqual(len(self.tokens()), 1)
         self.assertFalse(self.active()["effects"])
 
+    def test_caster_retirement_after_map_only_removal(self):
+        self.setup_board(opponents=[dict(stasis(), resource="法术位")])
+        self.next()
+        with patch("game.secrets.randbelow", return_value=0):
+            self.action(actor=1, target=0)
+        self.next()
+        caster = self.tokens()[1]
+        self.human(
+            "scene.remove",
+            dict(scene=self.active()["scene"], collection="tokens", id=caster["id"]),
+        )
+        self.assertEqual(self.active()["effects"][0]["type"], "stasis")
+        self.assertFalse(self.active(self.pl)["actors"][0]["canAct"])
+        self.human("game.unit_remove", dict(id=caster["initiative"]))
+        self.assertFalse(self.active()["effects"])
+        self.assertTrue(self.active(self.pl)["actors"][0]["canAct"])
+        self.assertEqual(self.move(0, "B2")["to"], "B2")
+        self.assertEqual(len(self.view()["game"]["rolls"]), 1)
+
+    def test_caster_retirement_clears_web_after_unlink(self):
+        self.setup_board(opponents=[dict(web(), resource="法术位")])
+        self.next()
+        self.action(actor=1, to="A1")
+        with patch("game.secrets.randbelow", return_value=0):
+            self.next()
+        caster = self.tokens()[1]
+        self.assertTrue(self.active()["zones"])
+        self.assertEqual(self.active()["effects"][0]["type"], "restrained")
+        self.human(
+            "scene.remove",
+            dict(scene=self.active()["scene"], collection="tokens", id=caster["id"]),
+        )
+        self.human("game.unit_remove", dict(id=caster["initiative"]))
+        self.assertFalse(self.active()["zones"])
+        self.assertFalse(self.active()["effects"])
+        self.assertEqual(self.move(0, "B2")["cost"], 1)
+
     def test_stasis_size_and_no_cue_without_roll(self):
         self.cmd["map"]["rows"] = ["......"] * 4
         self.cmd["units"][1].update(size=3, at="D1")

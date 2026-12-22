@@ -10,7 +10,8 @@ HOST_GUIDE = (
     "逐一使用申请选中的卡，私密资料不得出现在公开名称或回复。不得猜数值。"
     "score 仅填已确定的先攻总值，无结果时省略，服务端依卡上先攻或敏捷生成，没有依据的由主持核对时补。"
     "若现有卡原文中明确写有数值但 core 没有，把缺失项放在该单位 supplement 对象（如法术攻击、弹药、HP、HP_MAX、AC），"
-    "在 notes 标明出处；不能覆盖既有字段。只写明示数值，不自行推测。伤害不详也要提交模板，留作手动。"
+    "在 notes 标明出处；不能覆盖既有字段。生命值、生命、HP 等是同一资源，不重复补录，生命上限同理。"
+    "只写明示数值，不自行推测。伤害不详也要提交模板，留作手动。AI 主持团满额时布阵成功后自动清理最早的闲置模板，不单独删除。"
     "资料齐全时必须提交 game.encounter_prepare，不能以聊天或 scene.tactical 代替。"
     "仅提交一条指令，提交时不要 continue，不附带 memory。data 示例（值仅示意）："
     '{"request":"申请ID","version":1,"name":"遭遇","map":{"version":1,"name":"大厅","rows":[".....",".....","....."],'
@@ -178,6 +179,19 @@ def build(snapshot, job, *, budget=24000):
     source = game.get("encounters") or {}
     content = {"ruleset": snapshot.get("ruleset"), "truncated": True}
     result = {"encounter": content}
+    if role == "kp" and not job.get("encounterRequest") and job.get("templateCleanup"):
+        target = _pick(job["templateCleanup"], ("id", "revision"))
+        if len(target) != 2:
+            return {}
+        result = {
+            "encounter": {"templateCleanup": target},
+            "encounterGuide": (
+                "房主明确要求提前清理旧模板。本团模板已满，只提交一次 game.encounter_discard，"
+                "data 原样使用 encounter.templateCleanup 的 id 和 revision。用 continue:true 核对回执。"
+                "不要动草案、场景、先攻或卡片，不要公开编号。已有操作回执时只说明结果，不再提交。"
+            ),
+        }
+        return result if _size(result) <= budget else {}
     if job.get("encounterRequest"):
         matches = [
             r

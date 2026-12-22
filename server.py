@@ -523,6 +523,13 @@ class App:
                 projected = rooms.public_event(event)
                 _bridge_event(projected, media_capable)
                 job = dict(job, event=projected, text=projected["text"])
+                work = state["scheduler"]["jobs"][job["id"]]
+                if work.get("templateCleanup") and not work.get("hasActions"):
+                    import encounters
+
+                    target = encounters.cleanup_order(state, seat, event)
+                    if target == work["templateCleanup"]:
+                        job["templateCleanup"] = target
                 if "hostBatch" in job:
                     # Keep the persisted queue small. Revalidate every prior
                     # speaker against the same room and revision as the trigger.
@@ -818,6 +825,8 @@ class App:
                     rooms.allow(type(body["accessRevision"]) is int
                                 and body["accessRevision"] == state.get("accessRevision", 0),
                                 "席位可见范围已变化")
+                if op == "game.encounter_discard":
+                    rooms.allow(active.get("templateCleanup") == data, "仅房主明确要求时可清理最早的闲置模板")
                 if active.get("encounterRequest"):
                     # A private preparation can only produce one reviewable proposal.
                     # No model text, chat draft, automatic confirmation or other action

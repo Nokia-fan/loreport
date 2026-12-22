@@ -82,7 +82,8 @@ function requestAI(view, act) {
 function preview(view, act, draft, editing) {
   const { id, revision, map, units, notes } = draft;
   const noScore = units.some(u => u.score == null && !u.initiative);
-  const starting = view.game.encounters.starting;
+  const { starting, templateStorage } = view.game.encounters;
+  const capacityNote = storageNote(templateStorage);
   const blocked = starting || view.game.mode !== "free" || view.game.collecting || view.game.encounters.active?.pending?.length;
   let board;
   const modal = openModal({
@@ -115,6 +116,7 @@ function preview(view, act, draft, editing) {
         if (!u.actions?.length) item.append(hint("无预设动作，可手动掷骰。"));
         body.append(item);
       }
+      if (capacityNote) body.prepend(el("div", { class: "banner-alert warn" }, capacityNote));
       if (starting) body.prepend(hint(waitingText));
       else if (blocked) body.prepend(hint("请先完成待裁定动作、结束战斗和先攻收集，再确认草案。"));
       if (noScore) body.prepend(el("div", { class: "banner-alert warn" },
@@ -126,16 +128,54 @@ function preview(view, act, draft, editing) {
       }, "discard");
       const confirm = btn("确认并布阵", () => send(confirm, act, "confirm", { id, revision },
         "已布阵，进入战斗轮后即可开始行动", close), "confirm", "btn-primary btn-sm");
-      confirm.disabled = Boolean(blocked || noScore);
+      confirm.disabled = Boolean(blocked || noScore || (capacityNote && !templateStorage.automatic));
       const edit = btn("编辑副本", () => editing(draft), "edit");
       discard.disabled = edit.disabled = starting?.id === id;
       footer.append(discard, edit, confirm);
     },
   });
   modal.valid = next => next.game.encounters.starting?.id === starting?.id &&
+    storageNote(next.game.encounters.templateStorage) === capacityNote &&
     next.game.encounters.drafts.some(d => d.id === id && d.revision === revision);
   modal.card.classList.add("enc-modal");
   return modal;
+}
+
+function storageNote(storage) {
+  if (!storage || storage.count < storage.limit) return "";
+  return storage.automatic
+    ? "模板已满。AI 主持会在下次布阵成功时清理最早的一份闲置模板。"
+    : "模板已满。请房主或真人主持先移除一份闲置模板，再确认布阵。";
+}
+
+function savedTemplates(data, manager, edit, act, open) {
+  const storage = data.templateStorage;
+  const list = manager ? data.templates : storage?.inactive;
+  if (!list?.length) return null;
+  const count = storage ? storage.count + "/" + storage.limit : list.length;
+  const label = manager ? "已确认模板" : "清理旧模板";
+  const details = el("details", { open, "data-testid": "encounter-saved" },
+    el("summary", null, label + " · " + count),
+    hint("按保存时间从早到晚排列。移除模板会保留原场景、棋子、角色卡和骰点。"));
+  for (const [index, entry] of list.entries()) {
+    const current = entry.id === data.active?.id;
+    // The owner may be a player. Only use labels granted by the server.
+    const name = manager ? entry.name : entry.sceneName || "已保存模板";
+    const date = entry.savedAt && new Date(entry.savedAt * 1000).toLocaleString("zh-CN",
+      { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+    const title = manager ? name : (index + 1) + " · " + name;
+    const remove = btn("移除", e => {
+      if (window.confirm("移除「" + title + "」的已保存模板？原场景、棋子、角色卡和骰点都会保留。")) {
+        send(e.currentTarget, act, "discard", { id: entry.id, revision: entry.revision }, "模板已移除");
+      }
+    }, "remove");
+    remove.disabled = !!data.active?.waiting;
+    remove.setAttribute("aria-label", "移除模板 " + title);
+    details.append(row(el("span", null, title, date ? el("small", { class: "field-hint" }, date) : null),
+      manager && btn("套用", () => edit(entry), "reuse"),
+      current ? el("small", { class: "field-hint" }, "当前使用") : remove));
+  }
+  return details;
 }
 
 export function createEncounterPanel(act) {
@@ -146,7 +186,8 @@ export function createEncounterPanel(act) {
     view = next;
     const data = view?.game?.encounters;
     const manager = data && canManage(view);
-    const player = !manager && data?.playerReview && isRoomWritable(view) && normalizeRuleset(view) !== "custom";
+    const ownerCleanup = !!data?.templateStorage?.inactive?.length;
+    const player = !manager && (data?.playerReview || ownerCleanup) && isRoomWritable(view) && normalizeRuleset(view) !== "custom";
     const nextScope = JSON.stringify([view?.id, view?.me?.id, manager, player, data?.canRequest]);
     if (scope !== nextScope || (modal?.valid && !modal.valid(view))) {
       if (modal?.card.isConnected) modal.close();
@@ -161,12 +202,19 @@ export function createEncounterPanel(act) {
       digest = null;
       return;
     }
-    const { drafts = [], templates = [], requests = [], active, hosts = [] } = data;
+    const { drafts = [], templates = [], requests = [], active, hosts = [], templateStorage } = data;
+    const expanded = root.querySelector("[data-testid=encounter-saved]")?.open;
+    const note = storageNote(templateStorage);
+    function appendStorage() {
+      const details = savedTemplates(data, manager, edit, act, expanded);
+      if (note) root.append(el("div", { class: "banner-alert warn" }, note));
+      if (details) root.append(details);
+    }
     if (player) {
       const key = JSON.stringify([data, view.game.cards.map(c => [c.id,c.name,c.npc,c.seat])]);
       if (key === digest) return;
       digest = key;
-      root.hidden = !data.canRequest && !data.reviews?.length;
+      root.hidden = !data.canRequest && !data.reviews?.length && !ownerCleanup;
       root.replaceChildren();
       if (root.hidden) return;
       root.append(el("h3", { class: "tool-card-title" }, "战斗准备"));
@@ -177,22 +225,16 @@ export function createEncounterPanel(act) {
           root.append(row(hint("等待 AI 主持生成 · " + req.cards.length + " 张卡"), cancel));
         }
       }
+      appendStorage();
       if (data.starting) root.append(hint(waitingText));
       else root.append(...reviewItems(data.reviews || [], () => view, act, m => { modal = m; }));
       return;
     }
     const scene = view.scenes?.items?.find(s => s.id === active?.scene);
-    const key = JSON.stringify([data.starting, drafts, templates, requests, hosts, active?.pending, active?.id, scene?.tokens.map(t => [t.id,t.name])]);
+    const key = JSON.stringify([data.starting, drafts, templates, templateStorage, requests, hosts, active?.waiting, active?.pending, active?.id, scene?.tokens.map(t => [t.id,t.name])]);
     if (key === digest) return;
     digest = key;
     root.hidden = false;
-    const details = el("details", { open: root.querySelector("details")?.open },
-      el("summary", null, "已确认模板 · " + templates.length),
-      templates.map(t => row(el("span", null, t.name), btn("套用", () => edit(t), "reuse"),
-        t.id !== active?.id && btn("移除", e => {
-          if (window.confirm("移除这份已保存模板？原场景、棋子和卡片都会保留。"))
-            send(e.currentTarget, act, "discard", {id:t.id,revision:t.revision}, "模板已移除");
-        }, "remove"))));
     root.replaceChildren(el("div", { class: "tool-card-head" }, el("h3", { class: "tool-card-title" }, "战斗模板"),
       btn("手动新建", () => edit(), "new")),
       btn("交给 AI 生成", () => { modal = requestAI(view, act); }, "ai", "btn-room-accent btn-sm"));
@@ -205,7 +247,7 @@ export function createEncounterPanel(act) {
     if (data.starting) root.append(hint(waitingText));
     for (const d of drafts) root.append(row(el("span", null, d.name + " · " + d.units.length + " 人"),
       btn("核对草案", () => { modal = preview(view, act, d, edit); }, "preview", "btn-soft btn-xs")));
-    if (templates.length) root.append(details);
+    appendStorage();
     const pending = rulings(active, scene, act);
     if (pending) root.append(pending);
   }

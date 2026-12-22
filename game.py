@@ -629,20 +629,46 @@ _HP_MAX_ALIASES = (
 )
 
 
+def _hp_limit_names(hp_key):
+    if not hp_key:
+        return _HP_MAX_ALIASES
+    return (hp_key + "_MAX", hp_key + "max", hp_key + "上限", "最大" + hp_key, *_HP_MAX_ALIASES)
+
+
 def _hp_keys(card):
     hp_key = _resource_shortcuts(card).get("hp")
     keys = {key.casefold(): key for key in card["core"]}
-    candidates = []
-    if hp_key:
-        candidates.extend(
-            (hp_key + "_MAX", hp_key + "max", hp_key + "上限", "最大" + hp_key)
-        )
-    candidates.extend(_HP_MAX_ALIASES)
     max_key = next(
-        (keys[label.casefold()] for label in candidates if label.casefold() in keys),
+        (keys[name.casefold()] for name in _hp_limit_names(hp_key) if name.casefold() in keys),
         None,
     )
     return hp_key, max_key
+
+
+def health_supplement(card, fields, *, live=False):
+    """Do not let added aliases change which balance damage and healing use."""
+    if not fields:
+        return {}
+    core = card["core"]
+    hp, limit = _hp_keys(card)
+    hp_names = set(_RESOURCE_KEYS["hp"])
+    if custom := card.get("resourceKeys", {}).get("hp"):
+        hp_names.add(custom)
+    limit_names = {key for name in hp_names for key in _hp_limit_names(name)}
+    result = dict(fields)
+    for original, aliases in ((hp, hp_names), (limit, limit_names)):
+        names = {name.casefold() for name in aliases}
+        additions = [k for k in result if k.casefold() in names]
+        if original is None:
+            if not live and len(additions) > 1:
+                raise ValueError("请为生命值和生命上限分别保留一个明确字段")
+            continue
+        for key in additions:
+            # In an ongoing encounter the real card always supersedes old local values.
+            if not live and result[key] != core[original]:
+                raise ValueError(f"补录的「{key}」与原卡「{original}」冲突，请核对生命值及上限")
+            del result[key]
+    return result
 
 
 def _parse_d20_expr(expression, advantage):

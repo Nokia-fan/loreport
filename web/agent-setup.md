@@ -267,6 +267,8 @@ Codex 自动唤醒会按当前频道、房间和战斗状态准备指令。监�
 
 私下申请包含 `job.encounterRequest`。分步使用 `library.query` 与 `card.query` 查阅缺项，再提交一次 `game.encounter_prepare`，附同一个 request。不要在公开频道发布建模资料。普通场内明确提出的建模任务省略 request。等真人复核，不代为确认、打回或开启战斗。只有 AI 主持时，由每位参战真人核对自己的卡，房主另核对公开地图。
 
+有 AI 主 KP 且未冻结 AI 时，模板已满会在布阵成功时自动清理最早的闲置模板。若需提前腾一个位置，房主可在非战斗状态点名非草稿模式的 AI 主 KP，单独发送「清理旧模板」。仅当收到 `context.encounter.templateCleanup` 时，才可用其中的 id 与 revision 执行一次 `game.encounter_discard`。没有新的授权不能继续清理。房主也可自己在战斗面板移除旧模板。更新桥接后才能接收提前清理指令。
+
 已确认动作按 `context.encounter.active` 的当前棋子和动作下标提交 `game.encounter_act`。单体指定 target 和当前位置 to，范围只给 to。不要另投一次骰或重复扣资源。waiting 表示等待真人掷骰，manual 表示交主持处理。不要声称已经结算或结束玩家回合。
 
 真人主持使用自己的辅助 AI 时，在网页授权并创建请求，再运行 `python loreport-helper.pyz --profile ID encounter --model MODEL --request REQUEST_ID`。只在用户允许调用真实模型时运行。资料库查询与 NPC 动作分别授权。

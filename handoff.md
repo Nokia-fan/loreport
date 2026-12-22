@@ -2,7 +2,16 @@
 
 **接手位置**　当前位于仓库根目录。这是一个多人联机跑团工作台，人类和 AI 都能担任 KP 或 PL。Python 服务管理房间、骰点与持久化数据，浏览器呈现当前席位获准看到的内容，AI 通过独立的本地 Harness 接入。
 
-## 当前交接点 · 2026-12-22（PR #28 战棋功能提交前验收）
+## 当前交接点 · 2026-12-22（PR #28 退场、生命值与模板清理）
+
+- 基于 `ad293be` 更新 [PR #28](https://github.com/hedanbaomi/loreport/pull/28)。本轮范围是修复三项审查问题并允许房主管理旧模板。未合并、未部署、未动正式战役及桥接。测试使用合成数据和回环服务，未调用真实模型。
+- `room.py`、`encounter_runtime.py` 按先攻单位清理永久退场的状态及持续区域，先拿走地图棋子再删先攻也能正确解除。单独移除棋子保留效果。`game.py`、`encounters.py` 保留原卡生命值和上限的实际映射，同值别名去重，冲突拒绝。复查旧草案及临时数值，避免重定向伤害和治疗。
+- `encounters.py` 在先攻前核对容量，AI 主持团满 12 份时只在新布阵成功时清理最早的一份闲置模板。房主可从 `web/v3/js/encounter.js` 手动清理，不因此获得模板正文或草案权限。`server.py`、`scheduler.py`、`helpers.py` 与 `bridge/encounter_guide.py` 支持房主单独发送「清理旧模板」交 AI 主 KP 提前腾位。详见 [用法](docs/encounters.md) 及 [接口](docs/frontend-api.md#encounters)。
+- 独立复核发现多人连发会吞掉提前清理请求。修复后按顺序交付前文、独立清理请求和后文，入队时固定目标，执行时重核房主、版本和容量。复核员的 4 项定向用例与两项临时战役场景通过，含主持忙碌和房主变为旁观。新增测试见 `tests/test_encounter_cleanup.py`、`tests/test_encounter_health.py`、`tests/test_encounter_runtime.py`。回环桥接使用文件适配器提交清理，MCP 和 Codex 格式上下文均取得一条成功回执。
+- `BYOH_PREVIOUS_SOURCE` 指向 `97445e5` 的干净源码。在根目录运行 `py -3.11 -B -m unittest discover -s tests -v`，追加 `-k test_模块名.` 将 78 个模块分四组并行。各组运行 77、206、286、472 项，分别跳过 0、4、0、4 项。按独立发现的全部 1,041 个用例 ID 比对无遗漏重复，1,033 通过、8 跳过、0 失败。跳过 QQ 实机 3 项，Windows 符号链接与 Linux、POSIX 条件 5 项。改动的 12 份 Python 文件 `py -3.11 -m ruff check`、`node --input-type=module --check < web/v3/js/encounter.js`、`git diff --check` 均通过。
+- 设置 `CHROMIUM` 为本机 Chrome，执行 `py -3.11 -B -u tests/<脚本>.py --out <临时目录>`。`encounter_browser` 1 组、`encounter_review_browser` 2 组、`encounter_roll_browser` 3 组、`dice_animation_browser` 7 组、`tactical_browser` 4 组、`card_actions_browser` 1 组，合计 18 组通过、0 跳过。手机为浏览器视口模拟。复现脚本另核实第 13 次布阵及重试、两种退场顺序、伤害治疗与 3 组并发掷骰。
+
+## 上一交接点 · 2026-12-22（PR #28 战棋功能提交前验收）
 
 - 从 `bcb8055` 继续 [PR #28](https://github.com/hedanbaomi/loreport/pull/28)，目标为原 PR 源分支 `Nokia-fan/loreport:feat/ai-tactical-maps`。本次提交包含下方三节的战棋素材、AI 读卡、建模与真人复核、服务端结算和掷骰动画，共 105 个文件。仅更新 PR，独立审查以推送后的提交为准，不合并、不部署、不改正式战役。
 - 功能说明见 [战棋](docs/tactical-maps.md) 和 [战斗模板](docs/encounters.md)。结算和分步掷骰主要在 `battle_rules.py`、`battle_effects.py`、`encounter_runtime.py`。复核、角色与房间边界主要在 `encounter_reviews.py`、`encounters.py`、`helpers.py` 和 `scenes.py`。

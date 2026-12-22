@@ -17,7 +17,7 @@ from bridge import client
 from integrations import mcp_stdio
 
 
-def answer(server, memory, admin, root, request, seats):
+def answer(server, memory, admin, root, request, seats, scene_name="潮门"):
     adapter = client.FileAdapter(root / "exchange")
     policy = client.HostPolicy({})
     client.process_once(server, memory, adapter, admin, policy)
@@ -58,7 +58,7 @@ def answer(server, memory, admin, root, request, seats):
         units=units,
         map=dict(
             version=1,
-            name="潮门",
+            name=scene_name,
             rows=[".#...", ".....", "...#."],
             scale=5,
             unit="尺",
@@ -201,6 +201,80 @@ def exercise(browser, base, root, out):
     assert not errors, errors
     print(
         "PASS AI KP encounter: reject, fresh player approvals, separate map approval, free mode"
+    )
+
+    def deploy(name):
+        result = act("game.encounter_request", host=bot["seat"], cards=seats)
+        answer(server, memory, admin, root, result["id"], seats, name)
+        (review,) = view()["game"]["encounters"]["reviews"]
+        for page, part in ((guest, "cards"), (host, "cards"), (host, "map")):
+            data = dict(
+                id=review["id"],
+                revision=review["revision"],
+                part=part,
+                decision="accept",
+            )
+            reply = api(
+                page,
+                base,
+                path + "/action",
+                dict(id=uuid4().hex, op="game.encounter_review", data=data),
+            )
+        assert reply["status"] == "confirmed"
+
+    for name in (
+        "旧桥",
+        "月港",
+        "东市",
+        "信标塔",
+        "渡口",
+        "山道",
+        "旧灯塔",
+        "后巷",
+        "钟楼",
+        "长廊",
+        "南岸",
+    ):
+        deploy(name)
+    saved = host.get_by_test_id("encounter-saved")
+    expect(saved.locator("summary")).to_contain_text("12/12")
+    expect(host.get_by_test_id("encounter-panel")).to_contain_text("下次布阵成功")
+    expect(guest.get_by_test_id("encounter-saved")).to_have_count(0)
+    saved.locator("summary").click()
+    expect(saved.get_by_test_id("encounter-remove")).to_have_count(11)
+    expect(saved).to_contain_text("潮门")
+    for private in ("潮门伏击", "暗哨", "霜箭", "南岸"):
+        expect(saved).not_to_contain_text(private)
+    shot(host, "owner-desktop")
+    old = view()["game"]["encounters"]["templateStorage"]["inactive"][0]
+    deploy("西码头")
+    expect(saved).not_to_contain_text("潮门")
+    expect(saved).to_contain_text("南岸")
+    expect(saved.get_by_test_id("encounter-remove")).to_have_count(11)
+    assert len(view()["scenes"]["items"]) == 13
+    assert old["id"] not in json.dumps(view()["game"]["encounters"]["templateStorage"])
+    host.set_viewport_size({"width": 390, "height": 844})
+    choose_tool(host, "战斗")
+    if not saved.evaluate("el=>el.open"):
+        saved.locator("summary").click()
+    remove = saved.get_by_test_id("encounter-remove").first
+    remove.scroll_into_view_if_needed()
+    expect(remove).to_be_in_viewport()
+    assert saved.evaluate("e=>e.scrollWidth <= e.clientWidth + 1")
+    shot(host, "owner-mobile")
+    host.once("dialog", lambda d: d.dismiss())
+    remove.click()
+    expect(saved.get_by_test_id("encounter-remove")).to_have_count(11)
+    host.once("dialog", lambda d: d.accept())
+    sent, result = command(host, "game.encounter_discard", remove)
+    assert set(sent) == {"id", "revision"} and result["status"] == "discarded"
+    expect(saved.get_by_test_id("encounter-remove")).to_have_count(10)
+    expect(saved).not_to_contain_text("旧桥")
+    expect(saved.locator("summary")).to_contain_text("11/12")
+    assert len(view()["scenes"]["items"]) == 13
+    assert not errors, errors
+    print(
+        "PASS 13 real deployments, AI capacity cleanup, owner-only list and mobile cancel/confirm"
     )
 
 

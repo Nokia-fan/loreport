@@ -519,7 +519,7 @@ await act("game.card_sync", {
 | `game.encounter_prepare` | 管理员提交 `{version:1,name,map?,scene?,units,notes?,request?}`。map 复用 `scene.tactical` 布局，省略 tokens、visibility 和 activate。也可用 scene 复制本团公开战棋地形。二选一。申请限定接单者、卡片清单与版本。返回 `{id,revision,status:"pending"}`，没有布阵或改卡。草案与已保存模板各最多 12 份，单份至多 128 KiB。 |
 | `game.encounter_confirm` | 仅真人管理员提交 `{id,revision}`，复核规则、卡片版本、地形和站位。在自由模式且没有先攻收集或待裁定时布阵。返回 `{id,status:"confirmed",scene}` 或等待手动先攻的 `{id,status:"waiting",stage:"initiative"}`。 |
 | `game.encounter_review` | 没有授权真人主持且主 KP 是 AI 时，参战真人逐席确认自己的卡，房主单独确认公开地图。`{id,revision,part:"cards"或"map",decision:"accept"或"reject",reason?}`。退回理由最多 400 字，仅供指定 AI 下次同组选卡时参考。状态为 waiting、confirmed 或 rejected。 |
-| `game.encounter_discard` | 真人管理员用 `{id,revision}` 丢弃草案或非活动模板。不会删除原卡或原图。 |
+| `game.encounter_discard` | 真人管理员用 `{id,revision}` 丢弃草案或移除闲置模板。非旁观的真人房主可用同一操作只移除本团闲置模板。AI 主 KP 提前清理须持有当前任务的 `templateCleanup`。均不能移除当前模板。不会删除原卡、原图和骰点。 |
 | `game.encounter_act` | 当前可行动的持卡玩家或控制 NPC 的管理员提交 `{id,scene,turn,actor,action,target?,to?}`。actor、target 是棋子 ID，action 为原始动作数组的零起下标。单体指定 target，附带的 to 要仍在目标占格内。区域只传 to 落点。结果状态 resolved、miss、waiting 或 manual。等待与人工裁定都不表示已经扣款。 |
 | `game.encounter_auto` | 真人 PL 提交 `{enabled:boolean}` 切换本人的全部模板骰。默认为 true，AI 和主持没有此权限。 |
 | `game.encounter_roll` | 仅被请求的真人 PL 提交 `{id}`。id 是本人一次性待投 ID。不接受 `rollId`、公式、数值、目标或角色。完成后可能产生新的待投项，按最新投影展示。 |
@@ -527,7 +527,13 @@ await act("game.card_sync", {
 | `game.encounter_rule` | 管理员在自行处理复杂动作后提交 `{id,request,decision:"resolved"或"cancel"}`，只关闭待裁定项。取消同回合未结算动作可返还动作栏。 |
 | `game.encounter_remove_effect` | 管理员用 `{id,effect}` 移除状态或整片区域及其关联束缚。 |
 
-单位共 1 至 32 个。用 `{card,at,side?,art?,size?,hidden?,score?,initiativeRoll?,supplement?,actions?}` 绑定卡，临时 NPC 用 name、core 替代 card、supplement。不能重复绑定，不能把玩家卡设为隐藏。每张存量卡最多补录 40 个缺失整数项。score 表示已知先攻总值，未知时留空。D&D 可给 `initiativeRoll:{advantage?,adjustment?}`。首个 d20 的加值取自卡，adjustment 只包含额外项。CoC 直接按敏捷排序。若没有依据，草案可保存但不能批准。
+服务端在准备先攻前检查模板容量。若本团有 AI 主 KP 且未冻结 AI，保存第 13 份模板时会在布阵成功的同一事务中移除最早的一份闲置模板。未满额、等待投骰或部署失败都不会自动清理。无自动清理条件时，满额须先手动移除。等待先攻时只能移除闲置模板，不能丢弃草案。
+
+`view.game.encounters.templateStorage` 只给有模板管理权限的真人主持及非旁观真人房主，包含 `count`、`limit`、`automatic`。无管理权限的房主另收到按保存顺序排列的 `inactive[]`，每项只有 `id`、`revision` 和可选的 `savedAt`（Unix 秒）、`sceneName`（当前可见的公开场景名）。旧版本模板可缺少后两项。模板名、完整单位表、主持备注与地图正文仍沿用原有授权。
+
+满额且处于自由模式时，房主在场内发送独立口令「清理旧模板」，非草稿模式的 AI 主 KP 可在本次任务内收到 `job.templateCleanup={id,revision}`。自动主持单独调度该指令，按入队时的对象和当前席位、消息版本、容量复核。只有原始目标仍是最早闲置模板才允许提交相同数据的 `game.encounter_discard`。其他任务和辅助 Agent 无此权限。
+
+单位共 1 至 32 个。用 `{card,at,side?,art?,size?,hidden?,score?,initiativeRoll?,supplement?,actions?}` 绑定卡，临时 NPC 用 name、core 替代 card、supplement。不能重复绑定，不能把玩家卡设为隐藏。每张存量卡最多补录 40 个缺失整数项。补录生命值和上限遵守原卡资源映射，忽略与原字段数值相同的别名，拒绝值冲突或新增多个同义字段。score 表示已知先攻总值，未知时留空。D&D 可给 `initiativeRoll:{advantage?,adjustment?}`。首个 d20 的加值取自卡，adjustment 只包含额外项。CoC 直接按敏捷排序。若没有依据，草案可保存但不能批准。
 
 动作最多 80 项，省略 actions 时可沿用卡片 `archive["战棋动作"]` 的 JSON 数组，显式空数组表示未预设动作。必填 name、kind、check。kind 可选 damage、heal、check、buff、debuff、cover、control、zone。check 可选 dnd、coc、save、none、manual。可选项包括 `origin,slot,range,attribute,adjustment,advantage,bonus,dc,dcKey,onSave,formula,area,effect,resource,cost,manual,notes`。精确字段和限制见 [battle_rules.py](../battle_rules.py)。已自动结算的记录带 `autoSettled:true`，禁止再用 game.settle 落账。可见骰点明细仍走 game.rolls。
 
